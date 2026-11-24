@@ -221,6 +221,7 @@ private:
     void DeclareStageModes();
     void MotionBlock(bool outputs);
     void VertexMotion();
+    void UiEdgeStretch();
     void VertexCapture();
     void FragmentMotion();
 

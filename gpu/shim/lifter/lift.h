@@ -200,6 +200,9 @@ struct Input {
     s32 clip_plane_slot = -1;
     bool vertex_motion{};
     bool vertex_capture{};
+    /// bbport: Android's UI edge stretch (EmitUiEdgeStretch) at the end of a hardware vertex
+    /// shader. The bridge sets it exactly when the recompiler emits it.
+    bool ui_edge_stretch{};
 
     PsVgprs ps_addr;
     PsVgprs ps_en;

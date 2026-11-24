@@ -152,12 +152,8 @@ const char* AndroidDecline(const Shader::Info& info, const Shader::RuntimeInfo& 
         return "table plan and flattened data differ in size";
     }
     if (info.hw_stage == HwStage::Vertex) {
-        // UI edge stretch (an output of another aspect ratio than 16:9): EmitUiEdgeStretch in
-        // every hardware vertex shader without clip-space conversion or motion.
-        if (profile.ui_edge_stretch && !rt.hw.vs.clip_disable &&
-            !(info.sw_stage == SwStage::Vertex && rt.hw.vs.motion_vectors)) {
-            return "UI edge stretch";
-        }
+        // UI edge stretch (an output of another aspect ratio than 16:9): the lifter emits
+        // EmitUiEdgeStretch's code itself (Lift_::UiEdgeStretch, Input::ui_edge_stretch).
         // Stock Adreno gl_PerVertex fix: a vertex shader of a rect/quad list writes the whole
         // gl_PerVertex block, and the auxiliary control shader declares only the inputs the
         // recompiled vertex shader writes (vs_param_mask).
@@ -448,6 +444,9 @@ Input MakeInput(const Shader::Info& info, const Shader::RuntimeInfo& rt,
         // bbport: as EmitContext::VertexMotion (a logical vertex shader only).
         in.vertex_motion = info.sw_stage == SwStage::Vertex && vs.motion_vectors;
         in.vertex_capture = false;
+        // bbport: as EmitEpilogue: every hardware vertex shader (a vertex shader, or an
+        // evaluation shader on the vertex stage) without clip-space conversion or motion.
+        in.ui_edge_stretch = profile.ui_edge_stretch && !vs.clip_disable && !in.vertex_motion;
     }
     if (info.hw_stage == HwStage::Fragment) {
         // bbport: Android has no HDR tone curve extension yet (S2-F13): never applied.
