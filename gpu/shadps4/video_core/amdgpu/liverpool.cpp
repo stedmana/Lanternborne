@@ -144,6 +144,23 @@ void Liverpool::ProcessCommands() {
     }
 }
 
+namespace {
+/// bbport (Lantern Engine, S1-F37) BB_SUBMIT_END_TASKS (Android default off; 1: on): see the end
+/// of Liverpool::Process.
+bool SubmitEndTasks() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SUBMIT_END_TASKS");
+        const bool enabled = env && env[0] == '1';
+        if (enabled) {
+            std::printf("GPU: end of decoded work handed to the draw recording thread "
+                        "(BB_SUBMIT_END_TASKS=1)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+} // namespace
+
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
     // bbport BB_GPUCOMM_CPUS (e.g. 7, the Thor's prime core): this thread is in every frame's
@@ -277,9 +294,43 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        // bbport (Lantern Engine, S1-F37) BB_SUBMIT_END_TASKS=1: without honest labels (copy
+        // mode) the end of the decoded work is handed to the draw recording thread in order
+        // instead of this thread draining it (OnSubmit waited 27-35% of the time in dense areas
+        // on desktop, and the recording thread ran dry meanwhile and until the next submission
+        // was decoded). GPU idle comes from the deferred signal chain (SignalAfterHostCopies),
+        // after every fence before it, as the drain and WaitDeferredSignals below gave it; only
+        // if nothing was submitted since (SignalGpuIdle). A hoist window holding it back is
+        // released when the recording thread runs dry (its idle hook). It goes before the
+        // frame's cache work, which no longer delays it.
+        const bool end_tasks =
+            rasterizer && !Vulkan::Rasterizer::HonestLabels() && SubmitEndTasks();
+        if (end_tasks) {
+            struct IdleSignal {
+                Liverpool* self;
+                u64 generation;
+            } signal{this, 0};
+            bool decoded;
+            {
+                std::scoped_lock lk{submit_mutex};
+                decoded = num_submits == 0;
+                signal.generation = submissions_total;
+            }
+            // Not everything decoded: a submission came after the loop; it runs again.
+            if (decoded) {
+                rasterizer->RunInOrder(
+                    [](Vulkan::Rasterizer& r, const u8* data) {
+                        IdleSignal idle;
+                        std::memcpy(&idle, data, sizeof(idle));
+                        r.SignalAfterHostCopies(
+                            [idle] { idle.self->SignalGpuIdle(idle.generation); });
+                    },
+                    &signal, sizeof(signal), BbToggle::PipelinedTasks, false);
+            }
+        }
         if (submit_done) {
             VideoCore::EndCapture();
-            if (rasterizer && rasterizer->PipeSignals()) {
+            if (rasterizer && (rasterizer->PipeSignals() || end_tasks)) {
                 // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
                 // frame (this thread decodes the next one meanwhile instead of waiting for it).
                 static constexpr u8 none = 0;
@@ -297,6 +348,9 @@ void Liverpool::Process(std::stop_token stoken) {
         }
         // BB_SUBMIT_LOCK=decode: a frame ended after its submissions were all decoded.
         SignalDecodedFrames();
+        if (end_tasks) {
+            continue;
+        }
 
         // bbport: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
         // the objects that hold its fence labels. The labels must be written before: the draw
