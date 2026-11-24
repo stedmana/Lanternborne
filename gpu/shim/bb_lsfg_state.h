@@ -29,6 +29,12 @@ enum class Model : u32 {
 /// "lsfg" or "mako".
 const char* ModelName(Model model);
 
+/// The multiplier frame generation runs with now: 0 while it is off, paused (a movie) or failed.
+/// The presenter sets it whenever that changes (Presenter::ApplyFramesCap); the present thread's
+/// frame limit follows it (lantern_pacing_limit.h: the game at the refresh / the multiplier).
+void SetRunning(u32 multiplier);
+u32 Running();
+
 struct State {
     u32 multiplier = 0; ///< 0: off, else 2-4
     Model model = Model::Lsfg;

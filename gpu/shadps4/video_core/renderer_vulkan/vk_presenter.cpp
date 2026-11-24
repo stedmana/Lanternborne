@@ -1017,6 +1017,8 @@ void Presenter::ApplyFramesCap() {
         frames_cap.store(lsfg && !lsfg_paused ? lsfg->FramesCap() : 0, std::memory_order_relaxed);
     }
     free_cv.notify_all();
+    // bbport: the present thread's frame limit follows what runs (lantern_pacing_limit.h).
+    BbLsfgState::SetRunning(lsfg && !lsfg_paused ? lsfg->Multiplier() : 0);
 }
 
 bool Presenter::PresentWithLsfg(Frame* frame, u64 latency_id) {
@@ -1030,6 +1032,7 @@ bool Presenter::PresentWithLsfg(Frame* frame, u64 latency_id) {
                                              frame->ready_semaphore, frame->ready_tick, latency_id);
     if (generated < 0) {
         lsfg.reset(); // off for the rest of the run (said in the log): this frame goes the usual way
+        BbLsfgState::SetRunning(0); // bbport: the frame limit no longer shares the refresh with it
         return false;
     }
     // Every frame of the cycle is queued to the GPU at once, each into a buffer of its own: the

@@ -1928,11 +1928,14 @@ public final class MainActivity extends Activity {
             if (display==null) return;
             android.view.Display.Mode current=display.getMode();
             float best=0;
+            StringBuilder modes=new StringBuilder(); // every refresh at that size: the frame generation mode (BB_DISPLAY_MODES_HZ)
             for (android.view.Display.Mode mode:display.getSupportedModes()) {
                 if (mode.getPhysicalWidth()!=current.getPhysicalWidth() || mode.getPhysicalHeight()!=current.getPhysicalHeight()) continue;
                 best=Math.max(best,mode.getRefreshRate());
+                modes.append(modes.length()>0 ? "," : "").append(String.format(java.util.Locale.ROOT,"%.2f",mode.getRefreshRate()));
             }
             if (best>0) extra.add("BB_DISPLAY_HZ="+String.format(java.util.Locale.ROOT,"%.2f",best));
+            if (modes.length()>0) extra.add("BB_DISPLAY_MODES_HZ="+modes);
         } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display refresh: "+e); }
     }
     private void startGame() {
