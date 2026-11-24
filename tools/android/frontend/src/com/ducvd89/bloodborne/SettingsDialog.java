@@ -103,6 +103,9 @@ final class SettingsDialog {
         {"skip_intro","Skip startup intros","The logos and intro movie at start","0"},
         {"debug_camera","Free camera","Toggle it with Cross + L3","0"},
         {"debug_menu","Debug menu","The game's own debug menu; needs its font files","0"},
+        // Content made from your game files at start (ContentFixes; ported from Lantern Engine).
+        {"effect_fix_ebrietas","Ebrietas effect fix","Fixes the trail of rocks that piles up in Ebrietas's attack (an effect file of "
+            +"another area swapped in). Only with the 1.09 files: a mod that changes them takes their place.","1"},
     };
     /** Cheats: code hooks of the game applied at start (build_patch_parts.py, run-bionic.sh). */
     private static final String[][] CHEATS={
@@ -139,6 +142,12 @@ final class SettingsDialog {
      *  phone with 12 GB of RAM or less. run-bionic.sh turns it into BB_TEXTURE_QUALITY; it applies at the next start. */
     private static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
     private static final String[] TEXTURE_NAMES={"Auto (half up to 12 GB of RAM)","Full","Half","Quarter"};
+
+    /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
+    private static final Map<String,String> MISSING=new LinkedHashMap<>();
+    static {
+        MISSING.put("effect_fix_ebrietas","1");
+    }
 
     private final Activity activity;
     private final File file;
@@ -440,7 +449,7 @@ final class SettingsDialog {
         // (language: 1, English US).
         for (Map.Entry<String,String> e:changed.entrySet()) {
             String old=values.get(e.getKey());
-            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1" : null;
+            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1" : MISSING.get(e.getKey());
             if (!e.getValue().equals(old)) same=false;
         }
         if (same) return;

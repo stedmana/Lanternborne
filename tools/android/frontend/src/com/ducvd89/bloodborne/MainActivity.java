@@ -1611,12 +1611,15 @@ public final class MainActivity extends Activity {
         String gameFolder=gameDir;
         if (gameFolder==null) return null;
         File overlays=new File(BASE,"mod-game");
-        if ("0".equals(setting("mods_enabled"))) {
-            log.add("Mods: off");
+        // The app's own content (ContentFixes), made from the game's files, under the mods; also with the mods off.
+        ContentFixes.Result content=ContentFixes.prepare(new File(gameFolder),new File(BASE,"content"),contentOptions(),log::add);
+        boolean mods=!"0".equals(setting("mods_enabled"));
+        if (!mods) log.add("Mods: off");
+        if (!mods && content.layers.isEmpty()) {
             FsUtil.deleteTree(overlays);
             return gameFolder;
         }
-        String folder=modManager().apply(new File(gameFolder),overlays,log::add);
+        String folder=modManager().apply(new File(gameFolder),overlays,content.layers,mods,log::add);
         if (!folder.equals(gameFolder) && !new File(folder,"eboot.bin").isFile()) {
             log.add("Mods: could not be set up, starting without them");
             FsUtil.deleteTree(overlays);
@@ -1878,6 +1881,12 @@ public final class MainActivity extends Activity {
             .setMessage("The game uses "+driver+" after a restart. Any unsaved progress will be lost.")
             .setNegativeButton("Later",null).setPositiveButton("Restart",(d,w) -> restartGame())
             .setOnDismissListener(d -> immersive()).show();
+    }
+    /** The app's content switches from bbport.ini (ContentFixes): the Ebrietas effect fix (on by default). */
+    private ContentFixes.Options contentOptions() {
+        ContentFixes.Options o=new ContentFixes.Options();
+        o.effectFix=!"0".equals(setting("effect_fix_ebrietas"));
+        return o;
     }
     /** The last value of a bbport.ini setting (as run-bionic.sh reads it), or null. */
     private String setting(String key) {

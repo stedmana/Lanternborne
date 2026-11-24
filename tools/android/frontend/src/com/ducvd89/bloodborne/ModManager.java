@@ -241,11 +241,16 @@ final class ModManager {
      *  game folder itself when there is no mod to apply or it could not be built (the game must start unmodded).
      *  `log` gets the "Mods: ..." lines. Never throws. */
     String apply(File game, File out, Consumer<String> log) {
+        return apply(game, out, new ArrayList<ModLoader.Layer>(), true, log);
+    }
+    /** As apply, with `first` (the app's own content, ContentFixes) merged before the mods, which replace its files;
+     *  `mods` false: the content only (the mods switch is off). */
+    String apply(File game, File out, List<ModLoader.Layer> first, boolean mods, Consumer<String> log) {
         String result = game.getPath();
         try {
             clear(out, game, modsDir);
-            Order order = loadOrder();
-            List<ModLoader.Layer> layers = new ArrayList<>();
+            Order order = mods ? loadOrder() : noMods();
+            List<ModLoader.Layer> layers = new ArrayList<>(first);
             List<String> names = new ArrayList<>();
             for (String name : order.mods) {
                 if (order.disabled.contains(name)) { log.accept("Mods: " + name + ": disabled, skipped"); continue; }
@@ -258,9 +263,19 @@ final class ModManager {
             log.accept("Mods: " + (names.isEmpty() ? "none" : names.size() + " applied: " + join(", ", names)));
             result = built.getPath();
         } catch (Exception e) {
-            log.accept("Mods: failed, starting without mods: " + (e instanceof ModLoader.ModError ? e.getMessage() : String.valueOf(e.getMessage())));
+            String why = e instanceof ModLoader.ModError ? e.getMessage() : String.valueOf(e.getMessage());
+            if (!first.isEmpty()) { // the mods alone, as without the app's content
+                log.accept("Mods: failed with the app's content, trying without it: " + why);
+                return apply(game, out, new ArrayList<ModLoader.Layer>(), mods, log);
+            }
+            log.accept("Mods: failed, starting without mods: " + why);
         }
         return result;
+    }
+    private static Order noMods() {
+        Order o = new Order();
+        o.mods = new ArrayList<>(); o.others = new ArrayList<>(); o.disabled = new HashSet<>();
+        return o;
     }
     private static String join(String sep, List<String> parts) {
         StringBuilder s = new StringBuilder();
