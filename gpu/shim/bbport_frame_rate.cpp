@@ -303,9 +303,12 @@ void Tick(float dt) {
     const float wanted = std::clamp(std::round(ema), 30.0f, top);
     if (code <= 0.0f) code = wanted;
     const bool up = wanted > code;
-    const bool stall = ema < 32.0f; // a 30 FPS stall (a load, a hitch) does not take the steps down
-    if (std::fabs(wanted - code) > code * 0.1f && (up || !stall)) {
-        if (++drift >= (up ? 30 : 120)) {
+    // A 30 FPS stall (a load, a hitch) does not take the steps down at once. bbport: but not forever
+    // (Lantern's rule): a phone held at ~30 FPS under a higher limit would keep the code-immediate
+    // steps at the old rate, those subsystems at half speed. After 600 frames (20 s) it follows.
+    const bool stall = ema < 32.0f;
+    if (std::fabs(wanted - code) > code * 0.1f) {
+        if (++drift >= (up ? 30 : stall ? 600 : 120)) {
             code = wanted;
             drift = 0;
         }

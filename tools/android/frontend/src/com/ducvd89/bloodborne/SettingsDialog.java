@@ -556,6 +556,9 @@ final class SettingsDialog {
                         for (int i=1;i<sizes.size();++i) if (exact!=null && sizes.get(i)[0]==exact[0] && sizes.get(i)[1]==exact[1]) pick=i;
                         if (pick<0) { // the largest output up to the limit, else the smallest
                             for (int i=1;i<sizes.size();++i) if (sizes.get(i)[1]<=limit && (pick<0 || sizes.get(i)[1]>sizes.get(pick)[1])) pick=i;
+                            // outputs() drops the size equal to the display's own (entry 0), so a display whose
+                            // height is within the limit (1080p screen, h1080) finds it only there.
+                            if (!sizes.isEmpty() && sizes.get(0)[1]<=limit && (pick<0 || sizes.get(0)[1]>sizes.get(pick)[1])) pick=0;
                             for (int i=1;i<sizes.size();++i) if (pick<0 || (sizes.get(pick)[1]>limit && sizes.get(i)[1]<sizes.get(pick)[1])) pick=i;
                         }
                     }

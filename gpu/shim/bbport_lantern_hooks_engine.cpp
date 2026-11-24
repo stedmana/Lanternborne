@@ -210,7 +210,9 @@ const char* Install(int& no_slot) {
     }
     const u64 new_private = ps4 ? heap_private + extra : heap_private;
     const char* dmem_env = Env("BB_DMEM_MB");
-    const u64 dmem_mib = *dmem_env ? std::strtoull(dmem_env, nullptr, 10) : PoolPs4Mib;
+    u64 dmem_mib = *dmem_env ? std::strtoull(dmem_env, nullptr, 10) : PoolPs4Mib;
+    // runtime_memory.c's pool_size_bytes: out-of-range values give the PS4's 5056 MiB.
+    if (dmem_mib < PoolPs4Mib || dmem_mib > 16384) dmem_mib = PoolPs4Mib;
     const u64 need = HeapsStart + new_private + heap_b + HeapsAfterB;
     if (!Dump && (dmem_mib == 0 || need > dmem_mib * Mib)) {
         std::snprintf(text, sizeof(text), "the game's 160 MiB (the heaps would need %llu of %llu MiB direct memory)",

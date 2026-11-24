@@ -192,6 +192,7 @@ template <typename F> void Tune(u64 at, bool active, F&& f) {
         if (own) *own = {};
         return;
     }
+    if (!own && !empty) return; // table full: unrecorded, the next call would scale its own value again
     const float source = ours ? own->source : now;
     const float value = f(source);
     Store<float>(at, value);
