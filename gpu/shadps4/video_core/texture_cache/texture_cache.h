@@ -415,6 +415,14 @@ private:
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);
 
+    /// Lantern Engine (GPU hang guard): frees the image's Vulkan objects and slot once the GPU
+    /// is past the work recorded so far.
+    void ReclaimImage(ImageId image_id);
+
+    /// Lantern Engine (GPU hang guard): hands images deleted ImageFreeDelayFrames() collector
+    /// passes ago to ReclaimImage (RunGarbageCollector).
+    void FlushImageGraveyard();
+
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
 
@@ -520,6 +528,18 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    /// Lantern Engine (GPU hang guard): scheduler.CurrentTick() at each of the last 64 collector
+    /// passes (by gc_tick).
+    std::array<u64, 64> sched_tick_at_gc{};
+    /// Lantern Engine (GPU hang guard): unregistered images whose Vulkan objects are kept for a
+    /// few more passes (DeleteImage, FlushImageGraveyard).
+    struct GraveImage {
+        u64 gc_tick;
+        ImageId image_id;
+    };
+    std::deque<GraveImage> image_graveyard;
+    std::mutex graveyard_mutex;
+    u64 gc_recent_kept = 0; ///< images kept because in use (pressure report)
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;

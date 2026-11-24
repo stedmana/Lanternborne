@@ -257,6 +257,38 @@ static u64 MaybeDirtyHash(const Image& image) {
                            image.info.guest_size);
 }
 
+namespace {
+/// Lantern Engine (GPU hang guard): the collector never frees, nor writes back, an image used in
+/// the last this many collector passes, one per guest submission and several a frame
+/// (BB_GC_RECENT_FRAMES, default 48; 0: off). The memo hits that bind most images (texture sets,
+/// binding and target memos) do not touch the LRU, so an image sampled every frame looked idle:
+/// it was freed while in use, re-created and uploaded again, and GPU-written render targets went
+/// through a synchronous write-back each time (stalls of 0.3-2 s in area loads before a
+/// VK_ERROR_DEVICE_LOST in a full-screen blit). The last-resort pass over the critical mark
+/// ignores the recent passes (out of memory otherwise) but still never frees an image the GPU
+/// has not finished with.
+u64 GcRecentFrames() {
+    static const u64 frames = [] {
+        const char* env = std::getenv("BB_GC_RECENT_FRAMES");
+        return std::min<u64>(env && env[0] ? std::strtoull(env, nullptr, 10) : 48, 60);
+    }();
+    return frames;
+}
+/// Lantern Engine (GPU hang guard): a deleted image's Vulkan objects outlive its unregistration
+/// by this many collector passes (submissions), then the GPU's completion of the tick of that
+/// pass (BB_IMAGE_FREE_DELAY_FRAMES; 0: only the GPU tick, as shadPS4). A reference that outlived
+/// the registry change (a memo, a proxy, the upscaler) then reads a still valid image instead of
+/// freed memory. Android: 16 by default (Lantern 32), a few frames past the frames in flight,
+/// to keep the memory peak of area loads on shared-memory phones lower.
+u64 ImageFreeDelayFrames() {
+    static const u64 frames = [] {
+        const char* env = std::getenv("BB_IMAGE_FREE_DELAY_FRAMES");
+        return std::min<u64>(env && env[0] ? std::strtoull(env, nullptr, 10) : 16, 240);
+    }();
+    return frames;
+}
+} // namespace
+
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.hash == 0) {
         // Initialize hash. Lantern Engine: from a copy read by CopySparseMemory (through the
@@ -1527,12 +1559,26 @@ void TextureCache::GarbageCollectImages() {
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
+    bool last_resort = false;
     u64 below_tick = 0;
     size_t num_deletions = 0;
     u32 visited = 0;
+    // Lantern Engine (GPU hang guard): the submission tick GcRecentFrames() passes ago; images
+    // accessed at or after it are in use. 0: the guard is off. Until that many passes have
+    // happened, every image counts as recent.
+    const u64 recent_frames = GcRecentFrames();
+    const u64 recent_tick =
+        recent_frames == 0
+            ? 0
+            : (gc_tick >= recent_frames
+                   ? std::max<u64>(sched_tick_at_gc[(gc_tick - recent_frames) %
+                                                    sched_tick_at_gc.size()],
+                                   1)
+                   : ~0ull);
 
     // emergency: over the critical mark after evicting what was unused for a second.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
+        last_resort = emergency;
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
         const u64 ticks_to_destroy = std::min<u64>(aggresive ? 160 : pressured ? 80 : 16, gc_tick);
@@ -1557,6 +1603,16 @@ void TextureCache::GarbageCollectImages() {
             TexHomeTicketOf(image_id) != 0) {
             lru_cache.Touch(image.lru_id, gc_tick);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        // Lantern Engine (GPU hang guard): in use in the last passes (GcRecentFrames), or by GPU
+        // work not finished yet: kept, whatever its LRU age says.
+        const bool in_flight = !scheduler.IsFree(image.tick_accessed_last);
+        if (in_flight || (!last_resort && recent_tick != 0 &&
+                          image.tick_accessed_last >= recent_tick)) {
+            lru_cache.Touch(image.lru_id, gc_tick);
+            BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
+            ++gc_recent_kept;
             return false;
         }
         const bool download = image.SafeToDownload();
@@ -1614,13 +1670,15 @@ void TextureCache::GarbageCollectImages() {
         const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
-                        "%llu images evicted, %llu written back since the last report\n",
+                        "%llu images evicted, %llu written back, %llu kept as in use since the "
+                        "last report\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
-                        (unsigned long long)gc_evictions, (unsigned long long)gc_downloads);
+                        (unsigned long long)gc_evictions, (unsigned long long)gc_downloads,
+                        (unsigned long long)gc_recent_kept);
             gc_report_time = now;
-            gc_evictions = gc_downloads = 0;
+            gc_evictions = gc_downloads = gc_recent_kept = 0;
         }
     }
 }
@@ -1676,6 +1734,10 @@ void TextureCache::RunGarbageCollector() {
     SCOPE_EXIT {
         ++gc_tick;
     };
+    // Lantern Engine (GPU hang guard): this pass's submission tick (GcRecentFrames), and the
+    // images deleted long enough ago (ImageFreeDelayFrames).
+    sched_tick_at_gc[gc_tick % sched_tick_at_gc.size()] = scheduler.CurrentTick();
+    FlushImageGraveyard();
 
     GarbageCollectImages();
     GarbageCollectSamplers();
@@ -1714,6 +1776,27 @@ void TextureCache::DeleteImage(ImageId image_id) {
         }
     }
 
+    // Lantern Engine (GPU hang guard): kept for ImageFreeDelayFrames() passes first
+    // (FlushImageGraveyard).
+    if (ImageFreeDelayFrames() != 0) {
+        std::scoped_lock lk{graveyard_mutex};
+        image_graveyard.push_back({gc_tick, image_id});
+        return;
+    }
+    ReclaimImage(image_id);
+}
+
+void TextureCache::FlushImageGraveyard() {
+    const u64 delay = ImageFreeDelayFrames();
+    std::scoped_lock lk{graveyard_mutex};
+    while (!image_graveyard.empty() && image_graveyard.front().gc_tick + delay <= gc_tick) {
+        // Deferred again: freed once the GPU has finished everything recorded until now.
+        ReclaimImage(image_graveyard.front().image_id);
+        image_graveyard.pop_front();
+    }
+}
+
+void TextureCache::ReclaimImage(ImageId image_id) {
     // Reclaim image and any image views it references.
     scheduler.DeferOperation([this, image_id] {
         Image& image = slot_images[image_id];
