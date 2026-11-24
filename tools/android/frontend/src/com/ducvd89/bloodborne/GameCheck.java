@@ -37,14 +37,19 @@ final class GameCheck {
     static final String LANCE_60FPS_IMAGE = "bbc91f4dff6bc3118b039464289e39878a8fdfc802a07fab9d5fe84d935a676f";
     /** The game loads these first; a broken extraction damages most files, these among them. */
     static final String CHECKED_FOLDER = "dvdroot_ps4/shader";
+    /** Map archives: every header (*.bhd, *.tpfbhd, ...) needs its data file (*.bdt, *.tpfbdt, ...) beside it, not
+     *  empty. A partial copy (an SD card or USB transfer cut short) loses some: their area loads without textures or
+     *  never finishes loading (the check of Lantern Engine's launcher). */
+    static final String MAP_FOLDER = "dvdroot_ps4/map";
 
     /** What is wrong with a game folder: kind is "missing_update" (base game or an older update), "wrong_eboot"
      *  (param.sfo says 1.09, eboot.bin is another version), "patched_eboot" (the 1.09 eboot.bin with a 60 fps patch
-     *  baked in), "other_title" (another edition), "unreadable" or "damaged_files" (the right game, but its shaders do
-     *  not unpack: a broken extraction). */
+     *  baked in), "other_title" (another edition), "unreadable", "damaged_files" (the right game, but its shaders do
+     *  not unpack: a broken extraction) or "incomplete_copy" (map archives without their data file). */
     static final class Found {
         final String kind, title, version;
-        /** "damaged_files": the shaders that do not unpack (paths relative to the game); else empty. */
+        /** "damaged_files": the shaders that do not unpack; "incomplete_copy": the missing or empty map data files
+         *  (paths relative to the game); else empty. */
         final List<String> files;
         Found(String kind, String title, String version) { this(kind, title, version, new ArrayList<String>()); }
         Found(String kind, String title, String version, List<String> files) { this.kind = kind; this.title = title; this.version = version; this.files = files; }
@@ -276,6 +281,27 @@ final class GameCheck {
         }
     }
 
+    /** The map data files (paths relative to the game, posix) that are missing or empty although their header is
+     *  there: name ending in "bhd" -> the same name ending in "bdt". */
+    static List<String> missingMapData(File game) {
+        List<String> headers = new ArrayList<>(), out = new ArrayList<>();
+        collectHeaders(new File(game, MAP_FOLDER), "", headers);
+        Collections.sort(headers, FsUtil.CODEPOINTS);
+        for (String header : headers) {
+            String data = header.substring(0, header.length() - 3) + "bdt";
+            File f = new File(new File(game, MAP_FOLDER), data);
+            if (!f.isFile() || f.length() == 0) out.add(MAP_FOLDER + "/" + data);
+        }
+        return out;
+    }
+    private static void collectHeaders(File dir, String prefix, List<String> out) {
+        for (String name : FsUtil.names(dir)) {
+            File f = new File(dir, name);
+            if (f.isDirectory()) collectHeaders(f, prefix + name + "/", out);
+            else if (name.length() > 3 && name.endsWith("bhd")) out.add(prefix + name);
+        }
+    }
+
     /** Whether BB_SKIP_GAME_CHECK=1 asks to skip the check. */
     static boolean skipped() { return "1".equals(System.getenv("BB_SKIP_GAME_CHECK")); }
 
@@ -293,7 +319,9 @@ final class GameCheck {
             if (imageHash == null) imageHash = imageSha256(game);
             if (imageHash.equals(supported)) {
                 List<String> broken = brokenFiles(game, CHECKED_FOLDER);
-                return broken.isEmpty() ? null : new Found("damaged_files", title, version, broken);
+                if (!broken.isEmpty()) return new Found("damaged_files", title, version, broken);
+                List<String> missing = missingMapData(game);
+                return missing.isEmpty() ? null : new Found("incomplete_copy", title, version, missing);
             }
         } catch (IOException | Unreadable e) {
             return new Found("unreadable", title, version);
@@ -329,6 +357,15 @@ final class GameCheck {
                     + " do not unpack, and the game would hang while loading them." + list
                     + "\n\nThe PKG was damaged or incomplete, or the install was cut short. Delete the game folder, copy the base "
                     + "game PKG and the 1.09 update PKG again (a fresh download), and install both again.";
+            }
+            case "incomplete_copy": {
+                StringBuilder list = new StringBuilder();
+                for (int i = 0; i < found.files.size() && i < 5; ++i) list.append("\n- ").append(found.files.get(i));
+                if (found.files.size() > 5) list.append("\n- and ").append(found.files.size() - 5).append(" more");
+                return f + " The game copy is incomplete: " + found.files.size() + " of the map archives in " + MAP_FOLDER
+                    + " are missing or empty, so their areas would load without textures or never finish loading." + list
+                    + "\n\nCopy the game folder again from your dump (base game with the 1.09 update merged in), or install "
+                    + "the PKGs again; check that the copy finishes and that the storage has enough free space.";
             }
             default: return f;
         }
