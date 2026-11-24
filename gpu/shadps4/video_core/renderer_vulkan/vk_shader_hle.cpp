@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdlib>
+#include <vector>
+
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -142,6 +148,105 @@ struct CopyControl {
 };
 static_assert(sizeof(CopyControl) == 12);
 
+namespace {
+/// bbport (Lantern Engine, S1-F42): one batch of the copy shader's ranges: the end of its ranges
+/// and their bounds.
+struct CopyBatch {
+    u32 end;
+    vk::DeviceSize src_min, src_max, dst_min, dst_max;
+};
+
+/// The batches of the greedy merge below: consecutive ranges while both their source and their
+/// destination bounds stay within `max_distance` bytes.
+void FindBatches(std::span<const vk::BufferCopy> copies, vk::DeviceSize max_distance,
+                 std::vector<CopyBatch>& batches) {
+    batches.clear();
+    for (u32 i = 0; i < copies.size();) {
+        CopyBatch batch{0, copies[i].srcOffset, copies[i].srcOffset + copies[i].size,
+                        copies[i].dstOffset, copies[i].dstOffset + copies[i].size};
+        for (++i; i < copies.size(); ++i) {
+            const auto& [src_offset, dst_offset, size] = copies[i];
+            const auto src_min = std::min(batch.src_min, src_offset);
+            const auto src_max = std::max(batch.src_max, src_offset + size);
+            if (src_max - src_min > max_distance) {
+                break;
+            }
+            const auto dst_min = std::min(batch.dst_min, dst_offset);
+            const auto dst_max = std::max(batch.dst_max, dst_offset + size);
+            if (dst_max - dst_min > max_distance) {
+                break;
+            }
+            batch = {0, src_min, src_max, dst_min, dst_max};
+        }
+        batch.end = i;
+        batches.push_back(batch);
+    }
+}
+
+/// bbport (Lantern Engine, S1-F42): the guest lists its ranges in its own order and batches merge
+/// only neighbours in it, so a shuffled list takes a batch (two ObtainBuffer calls and a dispatch)
+/// per few ranges. `grouped` gets them by destination window of 2^window_shift bytes (windows in
+/// order of first appearance, the guest's order within each). False, and nothing reordered, when
+/// that could change the result: source and destination overlap in guest memory, or a range
+/// crosses a window (ranges that may overlap then share a window and keep their order). The
+/// hardware runs the ranges as unordered threads of one dispatch anyway.
+bool GroupByDestination(std::span<const vk::BufferCopy> copies, u32 window_shift, VAddr src_base,
+                        VAddr dst_base, std::vector<vk::BufferCopy>& grouped) {
+    constexpr u32 Slots = 512;
+    constexpr u32 MaxGroups = 256;
+    std::array<u64, Slots> windows;
+    windows.fill(~0ull);
+    std::array<u16, Slots> ids;
+    std::array<u32, MaxGroups + 1> starts{};
+    thread_local std::vector<u16> group_of;
+    group_of.resize(copies.size());
+    u32 groups = 0;
+    u64 last_window = ~0ull;
+    u16 last_id = 0;
+    vk::DeviceSize src_min = ~0ull, src_max = 0, dst_min = ~0ull, dst_max = 0;
+    for (u32 i = 0; i < copies.size(); ++i) {
+        const auto& [src_offset, dst_offset, size] = copies[i];
+        const u64 window = dst_offset >> window_shift;
+        if (((dst_offset + size - 1) >> window_shift) != window) {
+            return false;
+        }
+        src_min = std::min(src_min, src_offset);
+        src_max = std::max(src_max, src_offset + size);
+        dst_min = std::min(dst_min, dst_offset);
+        dst_max = std::max(dst_max, dst_offset + size);
+        if (window != last_window) {
+            u32 slot = static_cast<u32>((window * 0x9E3779B97F4A7C15ull) >> 55);
+            while (windows[slot] != ~0ull && windows[slot] != window) {
+                slot = (slot + 1) & (Slots - 1);
+            }
+            if (windows[slot] == ~0ull) {
+                if (groups == MaxGroups) {
+                    return false;
+                }
+                windows[slot] = window;
+                ids[slot] = static_cast<u16>(groups++);
+            }
+            last_window = window;
+            last_id = ids[slot];
+        }
+        group_of[i] = last_id;
+        ++starts[last_id + 1];
+    }
+    if (groups < 2 ||
+        (src_base + src_min < dst_base + dst_max && dst_base + dst_min < src_base + src_max)) {
+        return false;
+    }
+    for (u32 g = 1; g <= groups; ++g) {
+        starts[g] += starts[g - 1];
+    }
+    grouped.resize(copies.size());
+    for (u32 i = 0; i < copies.size(); ++i) {
+        grouped[starts[group_of[i]]++] = copies[i];
+    }
+    return true;
+}
+} // namespace
+
 static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
                                  Rasterizer& rasterizer, std::span<const u8> control) {
     auto& runtime = rasterizer.GetRuntime();
@@ -212,6 +317,40 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         const char* env = std::getenv("BB_COPY_MERGE_KB");
         return env ? vk::DeviceSize(std::strtoull(env, nullptr, 10)) * 1024 : vk::DeviceSize(64_KB);
     }();
+    // bbport (Lantern Engine, S1-F42; BB_HLE_COPY_GROUP=0 turns it off): the ranges regrouped by
+    // destination window when that gives fewer batches (the batching below is FindBatches).
+    // Worth a try with a few batches or more (each costs a few microseconds, the grouping a few
+    // nanoseconds per range); paused for a while after attempts that did not help. This runs on
+    // one thread at a time (the draw recording thread, or the GPU command thread after a drain).
+    // Lantern's single-dispatch merge (BB_HLE_COPY_MERGE) is not ported: it produced rainbow
+    // noise.
+    static const bool group_on = [] {
+        const char* env = std::getenv("BB_HLE_COPY_GROUP");
+        return !(env && env[0] == '0');
+    }();
+    if (group_on && copies.size() >= 4 && !BbToggle::Disabled(BbToggle::MultiCopyShader)) {
+        static std::vector<CopyBatch> batches, grouped_batches;
+        static std::vector<vk::BufferCopy> grouped;
+        static u32 grouping_misses = 0, grouping_pause = 0;
+        FindBatches(copies, MaxDistanceForMerge, batches);
+        const size_t in_order = batches.size();
+        const u32 window_shift =
+            static_cast<u32>(std::bit_width(std::max<u64>(MaxDistanceForMerge, 2)) - 1);
+        if (in_order < 4) {
+            // nothing to gain
+        } else if (grouping_pause) {
+            --grouping_pause;
+        } else if (GroupByDestination(copies, window_shift, src_buf_sharp.base_address,
+                                      dst_buf_sharp.base_address, grouped) &&
+                   (FindBatches(grouped, MaxDistanceForMerge, grouped_batches),
+                    grouped_batches.size() < in_order)) {
+            copies.swap(grouped);
+            grouping_misses = 0;
+        } else if (++grouping_misses >= 4) {
+            grouping_misses = 0;
+            grouping_pause = 64;
+        }
+    }
     u32 batch_start = 0;
     u32 batch_end = 0;
 
