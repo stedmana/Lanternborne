@@ -1608,6 +1608,7 @@ public final class MainActivity extends Activity {
      *  links (ModManager.apply), or the game folder itself without mods. null when no game folder is chosen (the launch
      *  script then uses its own). Never throws: the game must start unmodded. Appends the "Mods: ..." lines to `log`. */
     private String prepareMods(java.util.List<String> log) {
+        online.setRulesetTokens(new java.util.ArrayList<String>()); // vanilla until the content below is in
         String gameFolder=gameDir;
         if (gameFolder==null) return null;
         File overlays=new File(BASE,"mod-game");
@@ -1620,6 +1621,8 @@ public final class MainActivity extends Activity {
             return gameFolder;
         }
         String folder=modManager().apply(new File(gameFolder),overlays,content.layers,mods,log::add);
+        // Lamp2Lamp changes the game for the others too: The Hunter's Dream matches players by it (BB_THD_RULESET).
+        if (!folder.equals(gameFolder)) online.setRulesetTokens(content.rulesetTokens);
         if (!folder.equals(gameFolder) && !new File(folder,"eboot.bin").isFile()) {
             log.add("Mods: could not be set up, starting without them");
             FsUtil.deleteTree(overlays);
@@ -1883,11 +1886,15 @@ public final class MainActivity extends Activity {
             .setOnDismissListener(d -> immersive()).show();
     }
     /** The app's content switches from bbport.ini (ContentFixes): the Ebrietas effect fix (on by default), jump on its own
-     *  button (off by default). */
+     *  button and Lamp2Lamp (off by default). Lamp2Lamp's patch files: the mods folder, else the runtime's content/. */
     private ContentFixes.Options contentOptions() {
         ContentFixes.Options o=new ContentFixes.Options();
         o.effectFix=!"0".equals(setting("effect_fix_ebrietas"));
         o.jumpButton="1".equals(setting("jump_button"));
+        String l2l=setting("lamp2lamp");
+        o.lamp2lamp="2".equals(l2l) ? 2 : "1".equals(l2l) ? 1 : 0;
+        o.patchFolders.add(modManager().modsDir());
+        o.patchFolders.add(new File(BASE,"content-patches"));
         return o;
     }
     /** The last value of a bbport.ini setting (as run-bionic.sh reads it), or null. */

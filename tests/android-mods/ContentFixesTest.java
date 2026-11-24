@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.zip.Deflater;
 
 /** Host-JDK tests of ContentFixes with made-up files (the real ones are the game's): the DCX container, the BND4
- *  replacement and that a damaged or wrong input leaves the item off. */
+ *  replacement and the Lamp2Lamp (L2LP) delta, and that a damaged or wrong input leaves the item off. */
 public final class ContentFixesTest {
     static byte[] bytes(int n, int seed) {
         byte[] b = new byte[n];
@@ -22,6 +22,24 @@ public final class ContentFixesTest {
         return b;
     }
     static byte[] le32(long v) { return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt((int)v).array(); }
+
+    /** An L2LP patch of one file: copies and an insert, as tools/make_lamp2lamp.py writes them. */
+    static byte[] l2lp(String name, byte[] base, byte[] target, List<long[]> copies, byte[] inserted) throws Exception {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        body.write(le32(1));
+        byte[] n = name.getBytes(StandardCharsets.UTF_8);
+        body.write(new byte[]{(byte)n.length, 0}); body.write(n);
+        body.write(ContentFixes.digest().digest(base)); body.write(ContentFixes.digest().digest(target));
+        body.write(le32(target.length)); body.write(le32(copies.size() + 1));
+        for (long[] c : copies) { body.write(le32(c[0])); body.write(le32(c[1])); }
+        body.write(le32(0xFFFFFFFFL)); body.write(le32(inserted.length)); body.write(inserted);
+        byte[] raw = body.toByteArray();
+        Deflater d = new Deflater(9); d.setInput(raw); d.finish();
+        byte[] buf = new byte[raw.length + 1024]; int size = d.deflate(buf); d.end();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write("L2LP".getBytes(StandardCharsets.US_ASCII)); out.write(le32(raw.length)); out.write(buf, 0, size);
+        return out.toByteArray();
+    }
 
     public static void main(String[] args) throws Exception {
         test("dcx round trip", () -> {
@@ -54,6 +72,54 @@ public final class ContentFixesTest {
             byte[] out = ContentFixes.replaceBinderFile(b, ContentFixes.EFFECT_NAME, other);
             yes(Arrays.equals(other, ContentFixes.binderFile(out, ContentFixes.EFFECT_NAME)));
             eq(0, (out.length - other.length) % 16);
+        });
+        test("lamp2lamp patch applies and is kept", () -> {
+            File root = temp(), game = new File(root, "game"), cache = new File(root, "cache");
+            String rel = "dvdroot_ps4/map/mapstudio/m00_00_00_00.msb.dcx";
+            byte[] base = bytes(4000, 6);
+            write(new File(game, rel), ContentFixes.dcxPack(base));
+            byte[] inserted = "lamp".getBytes(StandardCharsets.US_ASCII);
+            ByteArrayOutputStream t = new ByteArrayOutputStream();
+            t.write(base, 0, 1000); t.write(base, 2000, 500); t.write(inserted);
+            byte[] target = t.toByteArray();
+            List<long[]> copies = new ArrayList<>();
+            copies.add(new long[]{0, 1000}); copies.add(new long[]{2000, 500});
+            File patch = new File(root, "mods/" + ContentFixes.LAMP2LAMP);
+            write(patch, l2lp(rel, base, target, copies, inserted));
+            ContentFixes.Options o = new ContentFixes.Options();
+            o.effectFix = false; o.lamp2lamp = 1; o.patchFolders.add(new File(root, "mods"));
+            List<String> log = new ArrayList<>();
+            ContentFixes.Result r = ContentFixes.prepare(game, cache, o, log::add);
+            eq(1, r.layers.size(), log.toString());
+            eq(list("patch.lamp2lamp"), r.rulesetTokens);
+            File made = new File(cache, "lamp2lamp/" + rel);
+            yes(Arrays.equals(target, ContentFixes.dcxUnpack(read(made))));
+            long time = made.lastModified();
+            Thread.sleep(20);
+            r = ContentFixes.prepare(game, cache, o, log::add);
+            eq(1, r.layers.size());
+            eq(time, made.lastModified(), "kept, not made again");
+            // The overlay takes the layer like a mod.
+            ModLoader.Layout layout = ModLoader.contentRoot(new File(cache, "lamp2lamp"));
+            yes(layout != null);
+            if (File.separatorChar == '/') eq(1, ModLoader.modFiles(new File(cache, "lamp2lamp")).size()); // posix paths
+            // Another game file: off, and nothing applied.
+            write(new File(game, rel), ContentFixes.dcxPack(bytes(4000, 9)));
+            log.clear();
+            r = ContentFixes.prepare(game, cache, o, log::add);
+            eq(0, r.layers.size());
+            eq(0, r.rulesetTokens.size());
+            contains(log.toString(), "is not the 1.09 file");
+            no(new File(cache, "lamp2lamp").exists());
+        });
+        test("lamp2lamp missing patch", () -> {
+            File root = temp();
+            ContentFixes.Options o = new ContentFixes.Options();
+            o.effectFix = false; o.lamp2lamp = 2; o.patchFolders.add(new File(root, "mods"));
+            List<String> log = new ArrayList<>();
+            ContentFixes.Result r = ContentFixes.prepare(new File(root, "game"), new File(root, "cache"), o, log::add);
+            eq(0, r.layers.size());
+            contains(log.toString(), "lamp2lamp.bin is missing");
         });
         test("effect fix and jump key leave other files alone", () -> {
             File root = temp(), game = new File(root, "game"), cache = new File(root, "cache");

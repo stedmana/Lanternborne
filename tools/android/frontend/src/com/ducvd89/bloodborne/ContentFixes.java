@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from Lantern Engine by Awaken (engine/start/assets.cpp: PrepareEffectFixes, PrepareJumpKey), changed for the
-// Android app (Java, cached by file size and time).
+// Ported from Lantern Engine by Awaken (engine/start/assets.cpp: PrepareEffectFixes, PrepareJumpKey,
+// PrepareLamp2Lamp), changed for the Android app (Java, cached by file size and time).
 package com.ducvd89.bloodborne;
 
 import java.io.ByteArrayOutputStream;
@@ -27,6 +27,8 @@ import java.util.zip.Inflater;
  *  - Ebrietas effect fix: frpg_sfxbnd_m24_02 and m29a get the m36 effect f001454436.fxr as f001251720.fxr (the
  *    "rock pile-up" trail of Ebrietas's attack).
  *  - Jump on its own button: c0000.hks, L3 jumps and the dodge button always dodges.
+ *  - Lamp2Lamp (and its warps to bosses) by Disschorde (https://www.nexusmods.com/bloodborne/mods/455): an L2LP
+ *    delta (Lantern's tools/make_lamp2lamp.py) applied to the player's 1.09 files.
  *
  *  Each one is a folder with dvdroot_ps4 inside under `cache`, made once and kept while its inputs keep their size
  *  and time. No Android classes, so it is tested on a desktop JDK. */
@@ -36,15 +38,21 @@ final class ContentFixes {
     /** A content problem: the message is logged and that item stays off. */
     static final class FixError extends IOException { FixError(String message) { super(message); } }
 
-    /** What to make (bbport.ini: effect_fix_ebrietas, jump_button). */
+    /** What to make (bbport.ini: effect_fix_ebrietas, jump_button, lamp2lamp). */
     static final class Options {
         boolean effectFix = true, jumpButton = false;
+        /** 0 off, 1 Lamp2Lamp, 2 Lamp2Lamp with warps to bosses. */
+        int lamp2lamp = 0;
+        /** Folders searched for lamp2lamp.bin and lamp2lamp-bosses.bin, in order. */
+        List<File> patchFolders = new ArrayList<>();
     }
-    /** The layers to merge under the mods. */
+    /** The layers to merge under the mods, and The Hunter's Dream ruleset tokens of what was applied. */
     static final class Result {
         final List<ModLoader.Layer> layers = new ArrayList<>();
+        final List<String> rulesetTokens = new ArrayList<>();
     }
 
+    static final String LAMP2LAMP = "lamp2lamp.bin", LAMP2LAMP_BOSSES = "lamp2lamp-bosses.bin";
     /** Raised when the made files would differ for the same inputs: the cached ones are made again. */
     private static final String VERSION = "1";
 
@@ -52,6 +60,7 @@ final class ContentFixes {
     static Result prepare(File game, File cache, Options options, Consumer<String> log) {
         Result result = new Result();
         File effects = new File(cache, "effect-fixes"), jump = new File(cache, "jump-key");
+        File l2l = new File(cache, "lamp2lamp"), l2lBosses = new File(cache, "lamp2lamp-bosses");
         if (options.effectFix) {
             try {
                 List<String> notes = new ArrayList<>();
@@ -78,7 +87,36 @@ final class ContentFixes {
                 log.accept("Content: jump on its own button off: " + e.getMessage());
             }
         } else FsUtil.deleteTree(jump);
+        if (options.lamp2lamp > 0) {
+            boolean bosses = options.lamp2lamp >= 2;
+            try {
+                File core = findPatch(LAMP2LAMP, options.patchFolders);
+                File boss = bosses ? findPatch(LAMP2LAMP_BOSSES, options.patchFolders) : null;
+                if (core == null || (bosses && boss == null))
+                    throw new FixError((core == null ? LAMP2LAMP : LAMP2LAMP_BOSSES) + " is missing (put it in the mods folder)");
+                lamp2lamp(game, core, l2l);
+                if (bosses) lamp2lamp(game, boss, l2lBosses);
+                else FsUtil.deleteTree(l2lBosses);
+                result.layers.add(new ModLoader.Layer("Lamp2Lamp", l2l));
+                if (bosses) result.layers.add(new ModLoader.Layer("Lamp2Lamp: warp to bosses", l2lBosses));
+                // Lantern Engine's ruleset tokens (start/online_rules.h): the switch the player chose.
+                result.rulesetTokens.add(bosses ? "patch.lamp2lamp-bosses" : "patch.lamp2lamp");
+                log.accept("Content: Lamp2Lamp by Disschorde on" + (bosses ? ", with warps to bosses" : ""));
+            } catch (IOException | RuntimeException e) {
+                log.accept("Content: Lamp2Lamp off: " + e.getMessage());
+            }
+        }
         return result;
+    }
+
+    /** `name` in the first of `folders` that has it, else null. */
+    static File findPatch(String name, List<File> folders) {
+        for (File folder : folders) {
+            if (folder == null) continue;
+            File f = FsUtil.child(folder, name);
+            if (f.isFile()) return f;
+        }
+        return null;
     }
 
     // ---- bytes ----
@@ -338,5 +376,107 @@ final class ContentFixes {
         if (!sha256(script).equals(JUMP_OUTPUT_SHA)) throw new FixError("The action script does not match the verified result");
         writeFile(destination, script);
         return null;
+    }
+
+    // ---- Lamp2Lamp (L2LP delta) ----
+
+    /** One file of an L2LP patch: its game path, the 1.09 and the result's SHA-256, and where its operations are. */
+    private static final class Row {
+        String name, input, output; long length; int count, operations;
+    }
+    /** The patch's body, read with bounds checks. */
+    private static final class Reader {
+        final byte[] body; final ByteBuffer l; int at;
+        Reader(byte[] body) { this.body = body; this.l = le(body); }
+        int take(long count) throws FixError {
+            if (count < 0 || count > body.length - at) throw new FixError("damaged Lamp2Lamp patch file");
+            int here = at; at += (int)count; return here;
+        }
+        long u32() throws FixError { return l.getInt(take(4)) & 0xffffffffL; }
+        int u16() throws FixError { return l.getShort(take(2)) & 0xffff; }
+        String hex() throws FixError { int p = take(32); return ContentFixes.hex(Arrays.copyOfRange(body, p, p + 32)); }
+    }
+
+    /** Applies an L2LP patch to the game's files into `root` (dvdroot_ps4/...); kept while the patch and the files it
+     *  changes are the same. */
+    static void lamp2lamp(File game, File patch, File root) throws IOException {
+        byte[] file = Files.readAllBytes(patch.toPath());
+        if (file.length < 8 || !startsWith(file, 0, "L2LP")) throw new FixError("not a Lamp2Lamp patch file: " + patch.getName());
+        long size = le(file).getInt(4) & 0xffffffffL;
+        if (size > (256L << 20)) throw new FixError("damaged Lamp2Lamp patch file");
+        byte[] body = new byte[(int)size];
+        Inflater z = new Inflater();
+        try {
+            z.setInput(file, 8, file.length - 8);
+            int made = 0;
+            while (!z.finished() && made < body.length) {
+                int n = z.inflate(body, made, body.length - made);
+                if (n == 0 && (z.needsInput() || z.needsDictionary())) break;
+                made += n;
+            }
+            if (made != body.length || !z.finished()) throw new FixError("damaged Lamp2Lamp patch file");
+        } catch (DataFormatException e) {
+            throw new FixError("damaged Lamp2Lamp patch file");
+        } finally { z.end(); }
+        Reader r = new Reader(body);
+        long rowCount = r.u32();
+        if (rowCount > 100000) throw new FixError("damaged Lamp2Lamp patch file");
+        List<Row> rows = new ArrayList<>();
+        StringBuilder state = new StringBuilder(VERSION + " " + sha256(file));
+        for (long i = 0; i < rowCount; ++i) {
+            Row row = new Row();
+            int nameLength = r.u16();
+            int p = r.take(nameLength);
+            row.name = new String(body, p, nameLength, StandardCharsets.UTF_8);
+            if (!row.name.startsWith("dvdroot_ps4/") || row.name.contains("..") || row.name.contains("\\"))
+                throw new FixError("damaged Lamp2Lamp patch file");
+            row.input = r.hex();
+            row.output = r.hex();
+            row.length = r.u32();
+            long count = r.u32();
+            if (count > body.length) throw new FixError("damaged Lamp2Lamp patch file");
+            row.count = (int)count;
+            row.operations = r.at;
+            for (int k = 0; k < row.count; ++k) {
+                long where = r.u32(), length = r.u32();
+                if (where == 0xFFFFFFFFL) r.take(length);
+            }
+            File source = gameFile(game, row.name);
+            if (!source.isFile()) throw new FixError(row.name + " is missing from the game");
+            state.append('\n').append(row.name).append(' ').append(stamp(source));
+            rows.add(row);
+        }
+        if (r.at != body.length) throw new FixError("damaged Lamp2Lamp patch file");
+        File complete = new File(root, "complete");
+        String wanted = sha256(state.toString().getBytes(StandardCharsets.UTF_8));
+        if (wanted.equals(readStamp(complete))) return;
+        FsUtil.deleteTree(root);
+        try {
+            for (Row row : rows) {
+                byte[] raw = dcxUnpack(Files.readAllBytes(gameFile(game, row.name).toPath()));
+                if (!sha256(raw).equals(row.input)) throw new FixError(row.name + " is not the 1.09 file");
+                if (row.length > (64L << 20)) throw new FixError("damaged Lamp2Lamp patch file");
+                ByteArrayOutputStream result = new ByteArrayOutputStream((int)row.length);
+                r.at = row.operations;
+                for (int k = 0; k < row.count; ++k) {
+                    long where = r.u32(), length = r.u32();
+                    if (where == 0xFFFFFFFFL) {
+                        int data = r.take(length);
+                        result.write(body, data, (int)length);
+                    } else {
+                        if (where > raw.length || length > raw.length - where) throw new FixError("damaged Lamp2Lamp patch file");
+                        result.write(raw, (int)where, (int)length);
+                    }
+                    if (result.size() > row.length) throw new FixError("damaged Lamp2Lamp patch file");
+                }
+                byte[] made = result.toByteArray();
+                if (!sha256(made).equals(row.output)) throw new FixError(row.name + " does not match the verified result");
+                writeFile(new File(root, row.name), dcxPack(made));
+            }
+            SafeWrite.write(complete, wanted + "\n");
+        } catch (IOException | RuntimeException e) {
+            FsUtil.deleteTree(root);
+            throw e;
+        }
     }
 }

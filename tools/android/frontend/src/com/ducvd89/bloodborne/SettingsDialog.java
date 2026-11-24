@@ -109,6 +109,9 @@ final class SettingsDialog {
         {"jump_button","Jump on its own button","L3 jumps and the dodge button always dodges (the game's action script). "
             +"Handy on the touch controls. A mod that changes the action script takes its place.","0"},
     };
+    /** Lamp2Lamp by Disschorde (ContentFixes): lamp2lamp=0 off, 1 warps between lamps, 2 also warps to bosses. */
+    private static final String[] LAMP2LAMP_VALUES={"0","1","2"};
+    private static final String[] LAMP2LAMP_NAMES={"Off","Warp between lamps","Warp between lamps and to bosses"};
     /** Cheats: code hooks of the game applied at start (build_patch_parts.py, run-bionic.sh). */
     private static final String[][] CHEATS={
         {"cheat_health","Infinite health","Your HP refills to full every frame","0"},
@@ -148,7 +151,7 @@ final class SettingsDialog {
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
-        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("jump_button","0");
+        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
     }
 
     private final Activity activity;
@@ -480,6 +483,15 @@ final class SettingsDialog {
             note.setText(GAME_PATCHES[i][2]); note.setPadding(0,0,0,dp(6));
             box.addView(note);
         }
+        heading(box,"Lamp2Lamp");
+        final RadioGroup lamps=choices(box,LAMP2LAMP_NAMES,indexOf(LAMP2LAMP_VALUES,get("lamp2lamp","0"),0));
+        TextView lampNote=new TextView(activity); lampNote.setTextSize(12); lampNote.setAlpha(0.65f);
+        lampNote.setText("Lamp2Lamp by Disschorde (nexusmods.com/bloodborne/mods/455): lit lamps offer the other lamps of the same "
+            +"headstone and the Hunter's Dream. With bosses, most boss lamps move to the front of their arena. Made from your "
+            +"1.09 files with lamp2lamp.bin (and lamp2lamp-bosses.bin) from a Lantern Engine release, put in the mods folder. "
+            +"The new lamp text is English only. Online, The Hunter's Dream matches you with players who use it too.");
+        lampNote.setPadding(0,0,0,dp(6));
+        box.addView(lampNote);
         heading(box,"Language");
         final RadioGroup langs=choices(box,LANG_NAMES,indexOf(LANG_VALUES,get("language","1"),0));
         TextView restartNote=new TextView(activity); restartNote.setTextSize(13); restartNote.setAlpha(0.7f);
@@ -493,6 +505,7 @@ final class SettingsDialog {
                 Map<String,String> changed=new LinkedHashMap<>();
                 for (int i=0;i<GAME_PATCHES.length;++i)
                     if (toggles[i]!=null) changed.put(GAME_PATCHES[i][0],toggles[i].isChecked() ? "1" : "0");
+                changed.put("lamp2lamp",LAMP2LAMP_VALUES[Math.max(0,checkedIndex(lamps))]);
                 changed.put("language",LANG_VALUES[Math.max(0,checkedIndex(langs))]);
                 apply(changed);
             }).show();
