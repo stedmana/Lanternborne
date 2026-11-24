@@ -819,14 +819,30 @@ bool Presenter::SubmitToSwapchain(const PresentSource& source) {
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
-        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-        const vk::MemoryBarrier clear_done{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        };
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        // Lantern Engine: the black bars are only needed where the fitted blit leaves part of the
+        // image uncovered; a frame of the display image's aspect (the usual case) overwrites every
+        // pixel, and the full-screen clear plus its barrier were one more full-resolution write
+        // each present (costly on a tiler). BB_PRESENT_ALWAYS_CLEAR=1: always clear.
+        static const bool always_clear = [] {
+            const char* env = std::getenv("BB_PRESENT_ALWAYS_CLEAR");
+            return env && env[0] == '1';
+        }();
+        const vk::Rect2D fit = FitImage(s32(source.width), s32(source.height), s32(extent.width),
+                                        s32(extent.height));
+        const bool covers = fit.offset.x == 0 && fit.offset.y == 0 &&
+                            fit.extent.width == extent.width && fit.extent.height == extent.height;
+        if (always_clear || !covers) {
+            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black,
+                                   color_range);
+            const vk::MemoryBarrier clear_done{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                   vk::PipelineStageFlagBits::eTransfer,
+                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
+        }
         cmdbuf.blitImage(source.image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
                          vk::ImageLayout::eTransferDstOptimal,
                          MakeImageBlitFit(source.width, source.height, extent.width, extent.height),
