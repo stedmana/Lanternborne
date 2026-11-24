@@ -476,6 +476,18 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
             });
             cmdbuf.copyBufferToImage(handle, dst_image, vk::ImageLayout::eTransferDstOptimal,
                                      upload);
+            // Lantern Engine: reuse the staging range for the next mip only after the previous
+            // upload read it (write-after-read; tile GPUs reorder transfers aggressively).
+            const vk::MemoryBarrier2 consumed{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1u,
+                .pMemoryBarriers = &consumed,
+            });
         }
     });
 
