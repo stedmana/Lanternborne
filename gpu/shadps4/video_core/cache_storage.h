@@ -10,6 +10,7 @@
 #include <functional>
 #include <span>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,6 +58,9 @@ public:
         return IsFolder() ? cache_path : std::filesystem::path{};
     }
     bool SaveNow(BlobType type, const std::string& name, std::span<const u8> data);
+    /// bbport (app pause, bb_present SAVE): waits until the writes queued so far are on disk, at
+    /// most `timeout`. True when they are (or nothing was queued); the cache stays open.
+    bool WaitForWrites(std::chrono::milliseconds timeout);
     void Remove(BlobType type, const std::string& name);
     void ReadAhead();
 

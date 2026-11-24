@@ -166,6 +166,58 @@ void PipelineCache::SaveAllForShutdown() {
     }
 }
 
+bool PipelineCache::SaveAllNow(std::chrono::milliseconds wait) {
+    const auto start = std::chrono::steady_clock::now();
+    bool wrote = false;
+    {
+        std::scoped_lock lock{Registry().mutex};
+        for (auto* cache : Registry().caches) {
+            wrote = cache->SaveDriverCacheNow() || wrote;
+        }
+    }
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    const bool records = Storage::DataBase::Instance().WaitForWrites(
+        std::max(std::chrono::milliseconds{0}, wait - spent));
+    std::printf("GPU cache: saved for the app's pause (%s, record writes %s) in %lld ms\n",
+                wrote ? "driver cache written" : "driver cache unchanged",
+                records ? "done" : "still running", static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start).count()));
+    std::fflush(stdout);
+    return wrote;
+}
+
+/// bbport: the driver cache now, whatever the in-play rules (interval, count, compiles) say: the
+/// app is about to stop the process. Only when the in-play saver runs (BB_DRIVER_CACHE_SAVE) and
+/// has not stopped, failed or lost the device, and only with pipelines new since the last save.
+/// Counts as an in-play save (the saver's next one starts from here).
+bool PipelineCache::SaveDriverCacheNow() {
+    if (!driver_cache_save_in_play || driver_cache_device_lost.load(std::memory_order_relaxed) ||
+        driver_cache_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::scoped_lock lock{DriverCacheSaveMutex()};
+    auto& saves = driver_cache_saves;
+    const u64 through = driver_cache_created.load(std::memory_order_acquire);
+    if (saves.closed || saves.failed != 0 || through == saves.saved_through) {
+        return false;
+    }
+    const u64 now = SteadyNowNs();
+    const auto snapshot = SnapshotDriverCache();
+    if (snapshot.status != DriverCacheRead::Read) {
+        return false;
+    }
+    const auto file_data = DriverCache::Encode(snapshot.payload, DriverIdentity(instance));
+    if (file_data.empty() || !Storage::ReplaceCacheFile(DriverCachePath(instance), file_data)) {
+        return false; // the file stays as it was; the in-play saver tries again later
+    }
+    saves.saved_through = through;
+    saves.last_save_ns = now;
+    ++saves.saved;
+    return true;
+}
+
 void PipelineCache::CreateNativeCache() {
     std::vector<u8> file_data;
     std::span<const u8> initial_data;

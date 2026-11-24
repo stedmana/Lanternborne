@@ -67,6 +67,8 @@ public final class MainActivity extends Activity {
      *  background or another window is on top, and continued (SIGCONT) when none of those holds. gamePid is the child's
      *  pid (0: no game); pauseLock guards these fields and `stopped` (signals are sent only on a change of it). */
     private static final int SIGSTOP=19, SIGCONT=18;
+    /** How long the game may take to save before it is stopped or ended (BbPresent.requestSave). */
+    private static final int SAVE_WAIT_MS=300;
     private final Object pauseLock=new Object();
     private int gamePid;
     private RumbleBridge rumble;
@@ -427,7 +429,9 @@ public final class MainActivity extends Activity {
         TextView about=text("Bloodborne for Android"+version,12,0xff8e9097);
         about.setPadding(dp(24),dp(8),dp(14),0);
         drawer.addView(about,new LinearLayout.LayoutParams(-1,-2));
-        TextView credit=text("by ducvd89@gmail.com\ngithub.com/ducvd89/Bloodborne-Android",10,0xff6f7178);
+        // Lantern Engine's NOTICE asks for its credit wherever its work is used (ContentFixes, pacing, caches).
+        TextView credit=text("by ducvd89@gmail.com\ngithub.com/ducvd89/Bloodborne-Android"
+            +"\nWith work from Lantern Engine by Awaken",10,0xff6f7178);
         credit.setPadding(dp(24),dp(2),dp(14),dp(14));
         drawer.addView(credit,new LinearLayout.LayoutParams(-1,-2));
         screen.addView(drawer,frame(dp(320),-1,Gravity.LEFT));
@@ -951,6 +955,9 @@ public final class MainActivity extends Activity {
     private void applyPause() {
         synchronized (pauseLock) {
             boolean hold=userPaused || backgrounded || notTop, stop=hold && gamePid>0 && !onlineGame;
+            // Into the background: the system may end the stopped game, so it saves its pipeline caches first
+            // (at most SAVE_WAIT_MS; Lantern Engine S1-F81). A player pause or a window on top stops it at once.
+            if (stop && !stopped && backgrounded) BbPresent.requestSave(SAVE_WAIT_MS);
             if (stop && !stopped) { pad.reset(); android.os.Process.sendSignal(gamePid,SIGSTOP); }
             else if (!stop && stopped) android.os.Process.sendSignal(gamePid,SIGCONT);
             stopped=stop;
@@ -2092,6 +2099,10 @@ public final class MainActivity extends Activity {
                         out.println(OnlineSettings.scrub(line)); out.flush();
                         if (!driverTrouble && driverTrouble(line)) driverTrouble=true;
                         if (line.startsWith("STOP:")) stopLine=line; // the native code's own reason (a miss, a library for another game build)
+                        final String precache=precacheNotice(line);
+                        if (precache!=null) main.post(() -> {
+                            if (!destroyed && game==launched && !playing && !hadError) { status.setText(precache); status.setVisibility(View.VISIBLE); }
+                        });
                     }
                     int code=launched.waitFor();
                     if (game==launched) {
@@ -2108,6 +2119,21 @@ public final class MainActivity extends Activity {
                 }
             },"Bloodborne-log"); log.setDaemon(true); log.start();
         } catch (Exception ex) { error(ex.toString()); }
+    }
+    /** The start notice for the game's pipeline warm-up ("GPU cache: precache <done> of <total>", Lantern Engine S1-F81):
+     *  a text bar with the share built, or null for any other line. Shown until the first frame (pollFrames). */
+    static String precacheNotice(String line) {
+        if (!line.startsWith("GPU cache: precache ")) return null;
+        String[] words=line.substring("GPU cache: precache ".length()).trim().split(" ");
+        if (words.length!=3 || !words[1].equals("of")) return null;
+        long done, total;
+        try { done=Long.parseLong(words[0]); total=Long.parseLong(words[2]); } catch (NumberFormatException e) { return null; }
+        if (total<=0 || done<0) return null;
+        done=Math.min(done,total);
+        int percent=(int)(done*100/total), filled=(int)(done*20/total);
+        StringBuilder bar=new StringBuilder("Preparing shaders\n");
+        for (int i=0;i<20;i++) bar.append(i<filled ? '\u2588' : '\u2591');
+        return bar.append("  ").append(percent).append(" %  (").append(done).append(" of ").append(total).append(')').toString();
     }
     /** Whether a game log line points at the GPU driver: the GPU lost the device (a hang or a driver fault), the
      *  driver did not load or start (vk_driver_loader, vk_instance), or a native crash inside the Vulkan driver
@@ -2128,6 +2154,8 @@ public final class MainActivity extends Activity {
     private void stopGame() {
         Process p=game; game=null;
         releasePause(true);
+        // The game is killed next: it saves its pipeline caches first (a stopped one was just continued).
+        if (p!=null) BbPresent.requestSave(SAVE_WAIT_MS);
         playing=false; gameState(false,android.app.GameState.MODE_NONE);
         if (p!=null) { p.destroyForcibly(); try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
     }

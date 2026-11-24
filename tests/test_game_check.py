@@ -94,6 +94,26 @@ class GameCheckTests(unittest.TestCase):
         self.assertEqual(game_check.broken_files(game),
                          [f'{game_check.CHECKED_FOLDER}/gxshader.shaderbnd.dcx'])
 
+    def test_incomplete_map_copy(self):
+        # As GameCheck.java (S5-43): a map header without its data file, or with an empty one.
+        game = self.game('CUSA03173', '01.09')
+        maps = game / game_check.MAP_FOLDER / 'm10' / 'm10_00_00_00'
+        maps.mkdir(parents=True)
+        (maps / 'a.tpfbhd').write_bytes(b'h')
+        (maps / 'a.tpfbdt').write_bytes(b'data')
+        (maps / 'b.bhd').write_bytes(b'h')
+        (maps / 'c.bhd').write_bytes(b'h')
+        (maps / 'c.bdt').write_bytes(b'')
+        with mock.patch.object(game_check, 'SUPPORTED_IMAGE', game_check.image_sha256(game)):
+            self.assertEqual(game_check.problem(game)[0], 'incomplete_copy')
+            self.assertEqual(game_check.missing_map_data(game),
+                             [f'{game_check.MAP_FOLDER}/m10/m10_00_00_00/b.bdt',
+                              f'{game_check.MAP_FOLDER}/m10/m10_00_00_00/c.bdt'])
+            (maps / 'b.bdt').write_bytes(b'data')
+            (maps / 'c.bdt').write_bytes(b'data')
+            self.assertIsNone(game_check.problem(game))
+        self.assertIn('incomplete', game_check.explain('incomplete_copy', 'CUSA03173', '01.09'))
+
     def test_other_compressions_are_not_checked(self):
         game = self.game('CUSA03173', '01.09')
         data = bytearray(dcx(b'x' * 100))

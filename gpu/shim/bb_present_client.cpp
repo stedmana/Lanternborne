@@ -4,6 +4,7 @@
 
 #include <android/hardware_buffer.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -11,10 +12,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <thread>
 
 #include "bb_present_proto.h"
+#include "bbport_vblank_lock.h"
 
 namespace BbPresent {
 
@@ -23,7 +28,85 @@ const char* SocketPath() {
     const char* path = std::getenv("BB_PRESENT_SOCKET");
     return path && *path ? path : nullptr;
 }
+
+/// bbport (save on pause): the connected client, for the save thread's answer (SAVED goes out
+/// under the client's send_mutex, never between a BUFFER message and its buffer).
+std::mutex live_mutex;
+Client* live = nullptr;
+
+std::atomic<bool (*)()> save_handler{nullptr};
+
+/// BB_SAVE_ON_PAUSE=0: HELLO does not ask for SAVE (the app then stops the game at once).
+bool SaveOnPause() {
+    const char* env = std::getenv("BB_SAVE_ON_PAUSE");
+    return !(env && env[0] == '0');
+}
+
+/// The save thread: runs the handler for the newest SAVE request and answers it. Started at the
+/// first request, it lives as long as the process (it only waits between requests).
+struct SaveWorker {
+    std::mutex mutex;
+    std::condition_variable wake;
+    unsigned long long wanted = 0, done = 0;
+    bool started = false;
+};
+SaveWorker& Saver() {
+    static auto* worker = new SaveWorker; // never destroyed: the thread may outlive static destructors
+    return *worker;
+}
+
+void RequestSave(unsigned long long id) {
+    auto& worker = Saver();
+    {
+        std::scoped_lock lock{worker.mutex};
+        worker.wanted = id;
+        if (!worker.started) {
+            worker.started = true;
+            std::thread([&worker] {
+                pthread_setname_np(pthread_self(), "bb:SaveNow");
+                for (;;) {
+                    unsigned long long request;
+                    {
+                        std::unique_lock lock{worker.mutex};
+                        worker.wake.wait(lock, [&] { return worker.wanted != worker.done; });
+                        request = worker.wanted;
+                    }
+                    const auto handler = save_handler.load(std::memory_order_acquire);
+                    const bool wrote = handler ? handler() : false;
+                    {
+                        std::scoped_lock lock{worker.mutex};
+                        worker.done = request;
+                    }
+                    AnswerSave(request, wrote);
+                }
+            }).detach();
+        }
+    }
+    worker.wake.notify_one();
+}
 } // namespace
+
+void AnswerSave(unsigned long long id, bool wrote) {
+    std::scoped_lock lock{live_mutex};
+    if (!live) {
+        return; // the connection is gone: nobody waits for the answer
+    }
+    std::scoped_lock send_lock{live->send_mutex};
+    if (live->fd < 0) {
+        return;
+    }
+    bb_present_msg saved = bb_present_make(BB_PRESENT_SAVED);
+    saved.frame = id;
+    saved.flags = wrote ? 1u : 0u;
+    const int result = bb_present_send(live->fd, &saved, -1);
+    if (result != 0) {
+        std::printf("Present: answering SAVE failed: %s\n", std::strerror(-result));
+    }
+}
+
+void Client::SetSaveHandler(bool (*handler)()) {
+    save_handler.store(handler, std::memory_order_release);
+}
 
 Client::~Client() {
     Disconnect();
@@ -85,6 +168,13 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
     hello.format = format;
     hello.count = count;
     hello.flags = fifo ? BB_PRESENT_FLAG_FIFO : 0;
+    // Optional parts (bb_present_proto.h): an app without them answers without the bits.
+    if (save_handler.load(std::memory_order_acquire) && SaveOnPause()) {
+        hello.flags |= BB_PRESENT_FLAG_SAVE;
+    }
+    if (BbVblankLock::Enabled()) {
+        hello.flags |= BB_PRESENT_FLAG_VSYNC;
+    }
     if (!SendRaw(&hello, -1)) {
         Disconnect();
         return false;
@@ -108,7 +198,7 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
         Disconnect();
         return false;
     }
-    if ((answer.flags & BB_PRESENT_FLAGS_KNOWN) != hello.flags) {
+    if ((answer.flags & BB_PRESENT_FLAG_FIFO) != (hello.flags & BB_PRESENT_FLAG_FIFO)) {
         // Same protocol version, so the app knows the flag: it only answers what it will do.
         std::printf("Present: the app does not show frames the way asked (flags %#x, answered %#x)\n",
                     hello.flags, answer.flags);
@@ -118,6 +208,19 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
                 count, width, height,
                 (answer.flags & BB_PRESENT_FLAG_FIFO) ? "VSync on (every frame shown for a refresh)"
                                                       : "VSync off (newest frame shown)");
+    if (hello.flags & (BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC)) {
+        std::printf("Present: save on pause %s, vsync times %s\n",
+                    (answer.flags & BB_PRESENT_FLAG_SAVE)  ? "on"
+                    : (hello.flags & BB_PRESENT_FLAG_SAVE) ? "off (the app does not know it)"
+                                                           : "off",
+                    (answer.flags & BB_PRESENT_FLAG_VSYNC)  ? "from the app"
+                    : (hello.flags & BB_PRESENT_FLAG_VSYNC) ? "off (the app does not know them)"
+                                                            : "off");
+    }
+    {
+        std::scoped_lock lock{live_mutex};
+        live = this;
+    }
     return true;
 }
 
@@ -244,7 +347,12 @@ int Client::WaitRelease(Release& out, int timeout_ms) {
             if (received_fd >= 0) {
                 close(received_fd);
             }
-            continue; // not for us; the protocol has no other app -> game messages
+            if (msg.type == BB_PRESENT_SAVE) {
+                RequestSave(msg.frame); // answered by the save thread (SAVED)
+            } else if (msg.type == BB_PRESENT_VSYNC) {
+                BbVblankLock::Feed(static_cast<std::int64_t>(msg.frame));
+            }
+            continue; // anything else: not for us (a newer app's message)
         }
         out.generation = msg.generation;
         out.index = msg.index;
@@ -255,6 +363,13 @@ int Client::WaitRelease(Release& out, int timeout_ms) {
 }
 
 void Client::Disconnect() {
+    {
+        std::scoped_lock lock{live_mutex};
+        if (live == this) {
+            live = nullptr;
+        }
+    }
+    std::scoped_lock send_lock{send_mutex}; // the save thread's answer goes out under it
     if (fd >= 0) {
         bb_present_msg bye = bb_present_make(BB_PRESENT_BYE);
         bb_present_send(fd, &bye, -1);

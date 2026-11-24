@@ -472,6 +472,21 @@ final class SettingsDialog {
         vsyncNote.setText("Every frame is shown for at least one screen refresh: smoother pacing, a little more latency. "
             +"Off: the newest frame is shown, frames finished within the same refresh are skipped.");
         box.addView(vsyncNote);
+        // From Lantern Engine (run-bionic.sh: low_latency, fast_loading, vblank_pacing).
+        heading(box,"Pacing");
+        final Switch lowLatency=toggle(box,"Low latency","1".equals(get("low_latency","0")));
+        TextView lowLatencyNote=new TextView(activity); lowLatencyNote.setTextSize(13); lowLatencyNote.setAlpha(0.7f);
+        lowLatencyNote.setText("At most one frame waits to be shown: less input lag, a little less frame rate.");
+        box.addView(lowLatencyNote);
+        final Switch fastLoading=toggle(box,"Fast loading screens","1".equals(get("fast_loading","1")));
+        TextView fastLoadingNote=new TextView(activity); fastLoadingNote.setTextSize(13); fastLoadingNote.setAlpha(0.7f);
+        fastLoadingNote.setText("Loading screens run at 30 FPS: less heat, more CPU time for loading.");
+        box.addView(fastLoadingNote);
+        final Switch vblankPacing=toggle(box,"Lock frames to the screen's refresh (experimental)","1".equals(get("vblank_pacing","0")));
+        TextView vblankNote=new TextView(activity); vblankNote.setTextSize(13); vblankNote.setAlpha(0.7f);
+        vblankNote.setText("With an FPS limit that divides the screen's refresh rate, frames are timed to the screen's refreshes "
+            +"(Android 10 or newer). Off if it makes pacing worse.");
+        box.addView(vblankNote);
 
         heading(box,"CPU cores the game may use");
         final Switch[] cores=new Switch[CORE_NAMES.length];
@@ -597,6 +612,9 @@ final class SettingsDialog {
                 changed.put("frame_generation",frameGen.isChecked() && checkedIndex(upscalers)==FSR3 && !lossless ? "1" : "0");
                 changed.put("speed_floor",speedFloor.isChecked() ? "20" : "30");
                 changed.put("vsync",vsync.isChecked() ? "1" : "0");
+                changed.put("low_latency",lowLatency.isChecked() ? "1" : "0");
+                changed.put("fast_loading",fastLoading.isChecked() ? "1" : "0");
+                changed.put("vblank_pacing",vblankPacing.isChecked() ? "1" : "0");
                 changed.put("thor_cpus",cpuList(cores));
                 changed.put("preset",String.valueOf(Math.max(0,checkedIndex(presets))));
                 changed.put("sharpen",sharpen.isChecked() ? "1" : "0");

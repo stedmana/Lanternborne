@@ -58,13 +58,25 @@ public:
 
     void Disconnect();
 
+    /// bbport (Lantern S1-F81, save on pause): what the game does for the app's SAVE (it stops or
+    /// ends the game next): returns true when something was written. Set once by the renderer
+    /// (vk_swapchain_ahb.cpp: the pipeline caches); runs on a thread of its own, never the one
+    /// that reads the socket. With a handler and BB_SAVE_ON_PAUSE not 0, HELLO asks for
+    /// BB_PRESENT_FLAG_SAVE.
+    static void SetSaveHandler(bool (*handler)());
+
 private:
     bool SendRaw(const void* msg, int fd);
     int fd{-1};
     std::mutex send_mutex; ///< a BUFFER message and its buffer go out as one pair
     u32 hello_count{};
     bool fifo_mode{false}; ///< the mode the app was last told (HELLO or MODE)
+
+    friend void AnswerSave(unsigned long long id, bool wrote);
 };
+
+/// The save thread's answer (SAVED) on the connected client, if any.
+void AnswerSave(unsigned long long id, bool wrote);
 
 } // namespace BbPresent
 #endif

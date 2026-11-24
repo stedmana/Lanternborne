@@ -32,6 +32,7 @@
 #include "lantern_pacing_limit.h"
 #include "lantern_pacing_stats.h"
 #include "lantern_vblank_watch.h"
+#include "bbport_vblank_lock.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1304,22 +1305,75 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             LanternPacing::WaitUntil(LanternPacing::Clock::time_point(std::chrono::nanoseconds(deadline)), true);
         });
     }
+    // bbport (Lantern S4-3, BB_VBLANK_PACING=1, off by default): with the display's vblanks
+    // learned from the app's vsync times (bbport_vblank_lock.h) and a precise limit that is a
+    // whole share of the refresh, the flip period is exactly k refreshes and the slots sit a
+    // sixteenth of a period + 300 us after a vblank (Lantern's lock_to_display), so a flip does
+    // not land just after a latch deadline and show a refresh late.
+    const bool vblank_lock = BbVblankLock::Enabled();
+    bool vblank_locked = false;
+    std::int64_t locked_vblank_ns = 0;
+    int vblank_reports = 0;
+    const auto lock_to_vblank = [&] {
+        if (!vblank_lock) {
+            return;
+        }
+        if (!precise) {
+            vblank_locked = false; // follow_limit set the period again
+            return;
+        }
+        const auto vblank = BbVblankLock::Current();
+        unsigned refreshes = 0;
+        double hz = 0;
+        if (vblank) {
+            hz = 1e9 / double(vblank->period_ns);
+            refreshes = LanternVblankWatch::LockRefreshes(hz, hz, frame_limit);
+        }
+        if ((refreshes != 0) != vblank_locked && vblank_reports < 8) {
+            ++vblank_reports;
+            if (refreshes) {
+                std::printf("VideoOut: flips locked to the display's vblanks (%.3f Hz, %u refresh%s a frame)\n",
+                            hz, refreshes, refreshes == 1 ? "" : "es");
+            } else {
+                std::printf("VideoOut: flips keep their own clock (%s)\n",
+                            vblank ? "the limit is not a whole share of the refresh"
+                                   : "no steady vsync times from the app");
+            }
+            std::fflush(stdout);
+        }
+        if (!refreshes) {
+            if (vblank_locked) {
+                flips.SetPeriod(frame_period);
+            }
+            vblank_locked = false;
+            return;
+        }
+        vblank_locked = true;
+        locked_vblank_ns = vblank->period_ns;
+        const std::chrono::nanoseconds refresh{vblank->period_ns};
+        flips.SetPeriod(refresh * refreshes);
+        const auto offset = std::min<std::chrono::nanoseconds>(
+            flips.Period() / 16 + std::chrono::microseconds(300), refresh / 2);
+        flips.Align(LanternPacing::Clock::time_point(std::chrono::nanoseconds(vblank->last_ns)), refresh,
+                    offset);
+    };
     const auto publish_grid = [&] {
         Lantern::Meter::SetFlipCap(frame_limit); // the effective limit (meter, ADPF)
         if (!frame_limit || !LanternFrameClock::Enabled()) {
             LanternFrameClock::Clear();
             return;
         }
-        const double hz = LanternPacingLimit::DisplayHz();
+        const double hz = vblank_locked ? 1e9 / double(locked_vblank_ns) : LanternPacingLimit::DisplayHz();
         const unsigned refreshes = LanternVblankWatch::LockRefreshes(hz, hz, frame_limit);
         const auto anchor = precise ? flips.Slot() : next_flip;
         LanternFrameClock::Publish(
             std::chrono::duration_cast<std::chrono::nanoseconds>(anchor.time_since_epoch()).count(),
-            frame_period.count(), refreshes ? std::int64_t(1e9 / hz) : 0);
+            (vblank_locked ? flips.Period() : frame_period).count(), refreshes ? std::int64_t(1e9 / hz) : 0);
     };
     const auto slot_taken = [&](std::chrono::steady_clock::time_point now) {
         if (precise) {
             flips.Taken(now);
+            lock_to_vblank();
         } else {
             next_flip = next_slot(next_flip, now);
         }

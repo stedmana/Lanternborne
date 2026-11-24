@@ -24,6 +24,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/gpu_cache_identity.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -570,6 +571,23 @@ struct ShaderSettings {
 };
 } // namespace
 
+namespace {
+/// bbport (Lantern S1-F81): the warm-up's progress for the app's start notice: MainActivity shows
+/// "GPU cache: precache <done> of <total>" lines as a bar while the game has shown no frame. At most
+/// every 250 ms, and the last one always. Called with PipelineCache::progress_mutex held.
+void PrintPrecacheProgress(const PrecacheProgress& progress, bool last) {
+    static std::chrono::steady_clock::time_point printed{};
+    const auto now = std::chrono::steady_clock::now();
+    if (progress.total == 0 || (!last && now - printed < std::chrono::milliseconds(250))) {
+        return;
+    }
+    printed = now;
+    std::printf("GPU cache: precache %u of %u\n", std::min(progress.loaded + progress.rejected, progress.total),
+                progress.total);
+    std::fflush(stdout);
+}
+} // namespace
+
 void PipelineCache::WarmUp() {
     // bbport (Lantern S1-F81): progress for a loading screen (GetPrecacheProgress).
     {
@@ -581,6 +599,7 @@ void PipelineCache::WarmUp() {
             std::scoped_lock lock{progress_mutex};
             precache_progress.rejected = precache_progress.total - precache_progress.loaded;
             precache_progress.complete = true;
+            PrintPrecacheProgress(precache_progress, true);
         }
     } complete;
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
@@ -619,6 +638,7 @@ void PipelineCache::WarmUp() {
         Storage::DataBase::Instance().FinishPreload();
 
         save_profile();
+        GpuCacheIdentity::Started(Storage::DataBase::Instance().FolderPath()); // bbport (Lantern S5-2)
         return;
     }
     const bool versions_match =
@@ -646,11 +666,20 @@ void PipelineCache::WarmUp() {
         // and every later session compiled every shader again (stutters on each new area).
         // Start a fresh cache for this build and GPU instead.
         LOG_WARNING(Render, "Pipeline cache isn't compatible with current compiler/system: rebuilding it");
+        // bbport (Lantern S5-2): BB_GPU_CACHE_KEEP_STALE=1 keeps the old records aside for a recompile.
+        GpuCacheIdentity::MoveAside(Storage::DataBase::Instance().FolderPath(),
+                                    !versions_match            ? "cache versions changed"
+                                    : cached_profile != profile ? "another GPU profile"
+                                                                : "shader settings changed");
         Storage::DataBase::Instance().Clear();
         Storage::DataBase::Instance().FinishPreload();
         save_profile();
+        GpuCacheIdentity::Started(Storage::DataBase::Instance().FolderPath());
         return;
     }
+    // bbport (Lantern S5-2): the records load; a cache built by another shader compiler is marked
+    // for the offline recompile to come (gpu_cache_identity.h).
+    GpuCacheIdentity::Used(Storage::DataBase::Instance().FolderPath());
 
     auto& database = Storage::DataBase::Instance();
     const auto names = database.ListBlobs(Storage::BlobType::PipelineKey);
@@ -661,6 +690,7 @@ void PipelineCache::WarmUp() {
     const auto count = [](bool loaded) {
         std::scoped_lock lock{progress_mutex};
         loaded ? ++precache_progress.loaded : ++precache_progress.rejected;
+        PrintPrecacheProgress(precache_progress, false);
     };
     u32 num_damaged{};
 
@@ -891,6 +921,7 @@ void PipelineCache::WarmUp() {
         database.Clear();
         database.FinishPreload();
         save_profile();
+        GpuCacheIdentity::Started(database.FolderPath());
         std::scoped_lock lock{progress_mutex};
         precache_progress.loaded = 0;
         return;

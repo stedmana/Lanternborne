@@ -32,6 +32,26 @@ int main(void) {
     assert(bb_present_send(sv[0], &mode, -1) == 0);
     assert(bb_present_recv(sv[1], &r, &fd, 0) == 0 && fd == -1);
     assert(r.type == BB_PRESENT_MODE && r.version == 3 && (r.flags & BB_PRESENT_FLAGS_KNOWN) == BB_PRESENT_FLAG_FIFO);
+    /* Optional parts (still version 3): SAVE / SAVED / VSYNC and their HELLO flags. An app that knows only FIFO
+     * answers a HELLO asking for all of them with FIFO alone. */
+    assert((BB_PRESENT_FLAGS_KNOWN & (BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC)) ==
+           (BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC));
+    assert(((BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC) & BB_PRESENT_FLAG_FIFO) ==
+           BB_PRESENT_FLAG_FIFO);
+    bb_present_msg save = bb_present_make(BB_PRESENT_SAVE);
+    save.frame = 5;
+    assert(bb_present_send(sv[0], &save, -1) == 0);
+    assert(bb_present_recv(sv[1], &r, &fd, 0) == 0 && fd == -1 && r.type == BB_PRESENT_SAVE && r.frame == 5);
+    bb_present_msg vsync = bb_present_make(BB_PRESENT_VSYNC);
+    vsync.frame = 987654321ull;
+    assert(bb_present_send_nowait(sv[0], &vsync) == 0);
+    assert(bb_present_recv(sv[1], &r, &fd, 0) == 0 && r.type == BB_PRESENT_VSYNC && r.frame == 987654321ull);
+    /* A full socket drops a VSYNC instead of waiting. */
+    int sent = 0, rc;
+    while ((rc = bb_present_send_nowait(sv[0], &vsync)) == 0) sent++;
+    assert(rc == -EAGAIN && sent > 0);
+    while (bb_present_recv(sv[1], &r, &fd, MSG_DONTWAIT) == 0) sent--;
+    assert(sent == 0);
     close(sv[0]);
     assert(bb_present_recv(sv[1], &r, &fd, 0) == -ECONNRESET);
     puts("bb_present_proto: ok");

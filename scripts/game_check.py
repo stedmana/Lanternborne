@@ -31,6 +31,10 @@ SUPPORTED_IMAGE = '071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a0444
 LANCE_60FPS_IMAGE = 'bbc91f4dff6bc3118b039464289e39878a8fdfc802a07fab9d5fe84d935a676f'
 # The game loads these first; a broken extraction damages most files, these among them.
 CHECKED_FOLDER = 'dvdroot_ps4/shader'
+# Map archives: every header (*.bhd, *.tpfbhd, ...) needs its data file (*.bdt, *.tpfbdt, ...) beside it, not empty.
+# A partial copy (an SD card or USB transfer cut short) loses some: their area loads without textures or never
+# finishes loading (the check of Lantern Engine's launcher; GameCheck.java does the same on the phone).
+MAP_FOLDER = 'dvdroot_ps4/map'
 
 
 def image_sha256(game):
@@ -63,12 +67,27 @@ def broken_files(game, folder=CHECKED_FOLDER):
     return [str(f.relative_to(root)) for f in sorted((root / folder).rglob('*.dcx')) if dcx_broken(f)]
 
 
+def missing_map_data(game):
+    """The map data files (paths relative to the game, posix) that are missing or empty although their header is
+    there: a name ending in 'bhd' -> the same name ending in 'bdt'."""
+    root = Path(game) / MAP_FOLDER
+    headers = sorted(f.relative_to(root).as_posix() for f in root.rglob('*')
+                     if len(f.name) > 3 and f.name.endswith('bhd') and f.is_file()) if root.is_dir() else []
+    out = []
+    for header in headers:
+        data = header[:-3] + 'bdt'
+        f = root / data
+        if not f.is_file() or f.stat().st_size == 0:
+            out.append(f'{MAP_FOLDER}/{data}')
+    return out
+
+
 def problem(game, image_hash=None):
     """None for the supported game, else (kind, title, version): kind is 'missing_update' (base
     game or an older update), 'wrong_eboot' (param.sfo says 1.09, eboot.bin is another version),
     'patched_eboot' (the 1.09 eboot.bin with a 60 fps patch baked in), 'other_title' (another
-    edition), 'unreadable' or 'damaged_files' (the right game, but its shaders do not unpack: a
-    broken extraction)."""
+    edition), 'unreadable', 'damaged_files' (the right game, but its shaders do not unpack: a
+    broken extraction) or 'incomplete_copy' (map archives without their data file)."""
     if os.environ.get('BB_SKIP_GAME_CHECK') == '1':
         return None
     from prepare import sfo
@@ -80,7 +99,9 @@ def problem(game, image_hash=None):
     try:
         image_hash = image_hash or image_sha256(game)
         if image_hash == SUPPORTED_IMAGE:
-            return ('damaged_files', title, version) if broken_files(game) else None
+            if broken_files(game):
+                return 'damaged_files', title, version
+            return ('incomplete_copy', title, version) if missing_map_data(game) else None
     except (OSError, ValueError, IndexError, StopIteration, KeyError):
         return 'unreadable', title, version
     if image_hash == LANCE_60FPS_IMAGE:
@@ -114,6 +135,10 @@ def explain(kind, title, version):
                          'tool left parts of compressed sectors stale (LibOrbisPkg PkgTool on '
                          '.NET 6 or newer, issue #81): extract the game and the 1.09 update again '
                          'with a fixed tool. scripts/game_check.py GAME_DIR checks every file.',
+        'incomplete_copy': f'{found} The game copy is incomplete: map archives in {MAP_FOLDER} are missing '
+                           'their data files (or they are empty), so their areas would load without textures '
+                           'or never finish loading. Copy the game folder again from your dump (base game with '
+                           'the 1.09 update merged in) and check that the copy finishes.',
     }[kind]
 
 

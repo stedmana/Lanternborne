@@ -13,6 +13,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_swapchain_ahb.h"
 
 namespace Vulkan {
@@ -68,6 +69,11 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
             (semaphore_props.externalSemaphoreFeatures & vk::ExternalSemaphoreFeatureFlagBits::eImportable),
         "The Vulkan driver cannot export and import sync-file semaphores (SYNC_FD): the AHB "
         "swapchain cannot synchronize with the app");
+    // bbport (Lantern S1-F81): the app asks for a save before it stops (background) or ends the
+    // game (bb_present SAVE): the pipeline caches' new driver data and queued records go to disk.
+    // The app waits 300 ms at most; this keeps within 250.
+    BbPresent::Client::SetSaveHandler(
+        [] { return PipelineCache::SaveAllNow(std::chrono::milliseconds{250}); });
     if (BbPresent::Client::Configured()) {
         if (!client.Connect(window.GetWidth(), window.GetHeight(), AhbFormat, image_count,
                             BbPresent::Client::VsyncRequested() || lsfg_multiplier >= 2)) {
