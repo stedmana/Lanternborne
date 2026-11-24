@@ -59,7 +59,7 @@ public final class MainActivity extends Activity {
     private TouchControllerOverlay controllerOverlay;
     private CameraInput cameraInput;
     private KeyboardMouse keyboardMouse;
-    private LinearLayout cameraItem, keyboardItem;
+    private LinearLayout cameraItem, keyboardItem, iconsItem;
     private PadBridge pad;
     private AudioBridge audio;
     private volatile Process game;
@@ -397,6 +397,11 @@ public final class MainActivity extends Activity {
             keyboardMouse.setEnabled(!keyboardMouse.enabled());
             refreshDrawer();
         });
+        iconsItem=menuItem("ic_gamepad","Button icons","",() -> {
+            getSharedPreferences("bloodborne",MODE_PRIVATE).edit().putBoolean("pad_icons_xbox",!xboxIcons()).apply();
+            refreshDrawer();
+            if (gameRunning()) toast("Button icons change when the game starts again (Restart game)");
+        });
 
         section("Storage");
         folderItem=menuItem("ic_folder","Game folder","",() -> { closeDrawer(); askGameFolder(true); });
@@ -556,6 +561,7 @@ public final class MainActivity extends Activity {
         setDetail(remapItem,ButtonRemapDialog.summary(getSharedPreferences("bloodborne",MODE_PRIVATE)));
         setDetail(cameraItem,CameraInput.summary(this));
         setDetail(keyboardItem,KeyboardMouse.summary(this));
+        setDetail(iconsItem,xboxIcons() ? "Xbox" : "PlayStation (the game's)");
         setDetail(saveLocationItem,customSaves()==null ? "App storage" : customSaves());
         setDetail(folderItem,gameDir==null ? "Not chosen" : gameDir);
         updatePauseUi();
@@ -734,6 +740,10 @@ public final class MainActivity extends Activity {
     }
     private boolean controllerEnabled() {
         return getSharedPreferences("bloodborne",MODE_PRIVATE).getBoolean("controller_overlay",false);
+    }
+    /** The game's button icons drawn as an Xbox pad's (BB_PAD_ICONS=xbox at the next start); off by default. */
+    private boolean xboxIcons() {
+        return getSharedPreferences("bloodborne",MODE_PRIVATE).getBoolean("pad_icons_xbox",false);
     }
     /** The game takes input now: it runs, is not paused, and no menu or text dialog is over it (the gyroscope and the
      *  captured mouse). Main thread. */
@@ -2057,6 +2067,7 @@ public final class MainActivity extends Activity {
             int[] display=SettingsDialog.displaySize(this);
             new SettingsDialog(this,new File(BASE,"bbport.ini"),this::restartGame).set("display_size",display[0]+"x"+display[1]);
             extra.add("BB_SCREEN_W="+(w>0 ? w : 1280)); extra.add("BB_SCREEN_H="+(h>0 ? h : 720));
+            if (xboxIcons()) extra.add("BB_PAD_ICONS=xbox"); // bbport_pad_icons.cpp
             addDisplayRefresh(extra);
             // The last run's log stays as android-game.prev.log (one generation): a crash log survives the restart.
             File gameLog=new File(BASE,"logs/android-game.log"), previous=new File(BASE,"logs/android-game.prev.log");
