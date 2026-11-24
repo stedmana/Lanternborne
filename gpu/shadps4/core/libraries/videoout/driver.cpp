@@ -24,6 +24,7 @@
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
 #include "lantern_pacing.h"
+#include "lantern_pacing_limit.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1205,7 +1206,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const char* env = std::getenv("BB_PACE_CATCHUP");
         return env && env[0] == '1';
     }();
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+    // bbport: Lantern Engine's cap to the display's refresh (lantern_pacing_limit.h, BB_DISPLAY_HZ
+    // from the app; BB_CAP_TO_REFRESH=0 keeps the limit).
+    const u32 frame_limit = LanternPacingLimit::LimitFromSettings(
+        EmulatorSettings.GetFrameLimit(), EmulatorSettings.IsUncappedVblank());
     const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
                                           : std::chrono::nanoseconds(0);
     auto next_flip = std::chrono::steady_clock::now();
