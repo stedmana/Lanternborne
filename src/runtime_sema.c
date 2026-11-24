@@ -25,12 +25,27 @@ typedef struct Sema {
     struct Sema *next;
 } Sema;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static Sema *registry;
+/* Live semaphores, chained by `next` in buckets by id. IDs are handed out in sequence, so id % BUCKETS spreads
+ * them evenly: a wait or signal walks one short chain instead of every semaphore. */
+enum { BUCKETS=1024 };
+static Sema *buckets[BUCKETS];
 static uint32_t next_id=1;
 static size_t created, deleted, acquired, signaled, timed_out;
+static Sema **bucket(uint32_t id) { return &buckets[id%BUCKETS]; }
 static Sema *find(uint32_t id) {
-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
+    for (Sema *s=*bucket(id);s;s=s->next) if (s->id==id) return s;
     return NULL;
+}
+/* BB_TRACE_SEMA (deadlock diagnosis): logs creations and blocking waits. Read once. */
+static int trace_sema(void) {
+    static int enabled=-1;
+    int value=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if (value<0) {
+        const char *v=getenv("BB_TRACE_SEMA");
+        value=v && *v && *v!='0';
+        __atomic_store_n(&enabled,value,__ATOMIC_RELAXED);
+    }
+    return value;
 }
 static void host_check(int e) {
     if (e) { fprintf(stderr,"STOP: semaphore host error %d\n",e); exit(21); }
@@ -49,8 +64,9 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     pthread_mutex_lock(&lock);
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
-    s->next=registry; registry=s; *out=s->id; ++created;
-    printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
+    Sema **head=bucket(s->id);
+    s->next=*head; *head=s; *out=s->id; ++created;
+    if (trace_sema()) printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -66,7 +82,7 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     else {
         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
            PS4 priority scheduler, host threads run at equal priority. */
-        if (getenv("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+        if (trace_sema()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
         Waiter w={.need=need};
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
@@ -147,7 +163,7 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
 }
 static ABI int32_t sem_delete(uint32_t id) {
     pthread_mutex_lock(&lock);
-    Sema **p=&registry;
+    Sema **p=bucket(id);
     while (*p && (*p)->id!=id) p=&(*p)->next;
     if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
     Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
