@@ -2004,7 +2004,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
-        BindIndexBuffer();
+        ResolveIndexBuffer(0, true);
+        EmitIndexBuffer();
     }
 
     // bbport BB_UMA: what these bindings are (the buffer cache may share their memory).
@@ -2926,7 +2927,7 @@ void Rasterizer::EmitIndexBuffer() {
     });
 }
 
-void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+void Rasterizer::ResolveIndexBuffer(u32 index_offset, bool indirect) {
     BB_SECTION(ResolveIndexBuffer);
     const auto& regs = Regs();
 
@@ -2938,7 +2939,16 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         regs.index_base_address.Address<VAddr>() + index_offset * index_size;
 
     // Bind index buffer.
-    const u32 index_buffer_size = regs.num_indices * index_size;
+    u32 index_count = regs.num_indices;
+    if (indirect) {
+        // bbport (Lantern Engine, S1-F27): an indirect draw's index count is in GPU memory;
+        // NUM_INDICES may be another draw's (smaller) count. The buffer's own size
+        // (INDEX_BUFFER_SIZE) bounds what it can read: the larger of the two is synced, so no
+        // indices are left stale. A stale or garbage size register is not trusted past 4M.
+        const u32 capacity = regs.max_index_size <= (4u << 20) ? regs.max_index_size : 0u;
+        index_count = std::max(index_count, capacity);
+    }
+    const u32 index_buffer_size = index_count * index_size;
     const auto [buffer, offset] = [&] {
         const BbUma::ClassScope index_class{BbUma::Class::Index}; // bbport BB_UMA
         return buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);

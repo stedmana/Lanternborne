@@ -439,7 +439,8 @@ private:
     /// (vertex_binds, index_bind) and recording the binds.
     void ResolveVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
     void EmitVertexBuffers();
-    void ResolveIndexBuffer(u32 index_offset);
+    /// `indirect`: the index count is in GPU memory; the index buffer's own size bounds it.
+    void ResolveIndexBuffer(u32 index_offset, bool indirect = false);
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);
