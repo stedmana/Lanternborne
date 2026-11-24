@@ -13,6 +13,8 @@
 // - Respawn delay (Lantern src/respawn_patch.h, BB_RESPAWN_DELAY_FIX; BB_FIX_RESPAWN_DELAY=0 off): the death/respawn load
 //   waits at least 12 s (vmovss xmm0, [12.0] at 0x1938b64). The slot loads 0 instead (Lantern's vxorps) and continues
 //   after the instruction; the load's own readiness checks stay.
+// - Render guard (Lantern render_guard.cpp; BB_FIX_RENDER_GUARD=0 off): the render-target bind (0x21c2100) skips a pass
+//   whose colour or depth target has no surface (left after memory pressure) instead of binding it.
 #include "bbport_lantern_hooks.h"
 #include "bbport_hook_sites.h"
 #include "../../src/guest_cpu.h"
@@ -165,6 +167,49 @@ const char* Install(int& no_slot) {
                                    {image_base + Minimum + 8});
 }
 } // namespace Respawn
+
+// ---- Render guard (Lantern Engine render_guard.cpp) ----
+namespace RenderGuard {
+/// The render-target bind (Lantern: 0x25c2100, an address with the eboot's 0x400000 base): rdx the colour target,
+/// rsi the depth target.
+constexpr u64 Bind = 0x21c2100;
+constexpr std::array<u8, 20> BindEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                          0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x68, 0x01, 0x00, 0x00};
+/// The surface target's width (mov rax, [rdi + 0x40]; movzx eax, word [rax + 0x44]): its vtable at +0x48 tells a
+/// target that draws into a surface (+0x40) apart from other kinds.
+constexpr u64 SurfaceWidth = 0x219f870;
+constexpr std::array<u8, 8> SurfaceWidthCode = {0x48, 0x8b, 0x47, 0x40, 0x0f, 0xb7, 0x40, 0x44};
+constexpr u64 WidthSlot = 0x48, Surface = 0x40;
+
+std::atomic<int> skipped{0};
+
+bool Surfaceless(u64 target) {
+    if (!Plausible(target)) return false;
+    const u64 vtable = Load<u64>(target);
+    if (!Plausible(vtable) || Load<u64>(vtable + WidthSlot) != image_base + SurfaceWidth) return false;
+    return Load<u64>(target + Surface) == 0;
+}
+
+/// At the bind's entry: a pass whose colour or depth target has no surface is skipped (returns 0).
+std::uint32_t BindTarget(void*, GuestRegsEx* r) {
+    const u64 color = r->gpr[GUEST_RDX], depth = r->gpr[GUEST_RSI];
+    if (!color) return GUEST_HOOK_CONTINUE;
+    const bool no_color = Surfaceless(color);
+    if (!no_color && !Surfaceless(depth)) return GUEST_HOOK_CONTINUE;
+    if (Say(skipped)) {
+        std::printf("Lantern fixes: a render pass's %s target has no surface; pass skipped (%d so far)\n", no_color ? "colour" : "depth",
+                    skipped.load(std::memory_order_relaxed));
+    }
+    r->gpr[GUEST_RAX] = 0;
+    return GUEST_HOOK_RETURN;
+}
+
+const char* Install(int& no_slot) {
+    if (Off("BB_FIX_RENDER_GUARD")) return "off (BB_FIX_RENDER_GUARD=0)";
+    if (!Matches(SurfaceWidth, SurfaceWidthCode) || !Matches(Bind, BindEntry)) return "off (the render-target bind is not 1.09's)";
+    return BbLanternHooks::Install(Bind, BindEntry.data(), 6, BindTarget, nullptr, no_slot);
+}
+} // namespace RenderGuard
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -174,7 +219,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     int no_slot = 0;
     const char* jobs = JobSlots::Install(no_slot);
     const char* respawn = Respawn::Install(no_slot);
-    std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s%s\n", jobs, respawn,
+    const char* guard = RenderGuard::Install(no_slot);
+    std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s%s\n", jobs, respawn, guard,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
