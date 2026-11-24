@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_set>
 #include "common/hash.h"
@@ -16,7 +18,9 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 11u; // UI edge stretch in vertex shaders (Profile::ui_edge_stretch)
+// 12: the Lantern Engine port (shader settings record in the profile, S3-30; recompiler changes
+// ported with it). Any version change rebuilds the whole cache once (WarmUp).
+static constexpr u32 ShaderBinaryVersion = 12u;
 static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 } // namespace Serialization
@@ -425,6 +429,32 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
     return true;
 }
 
+namespace {
+/// bbport (Lantern S3-30): settings outside Shader::Profile that change the compiled shaders,
+/// saved after the profile: a cache built with other values is rebuilt, not reused (its shaders
+/// would read guest memory another way). A "BCS1" record: its words are the settings' values.
+struct ShaderSettings {
+    static constexpr std::array<const char*, 1> Names = {"BB_DIRECT_MEMORY_ACCESS"};
+    std::array<u32, 1 + Names.size()> words{};
+
+    static ShaderSettings Current() {
+        ShaderSettings settings;
+        settings.words[0] = 0x31534342u; // "BCS1"
+        settings.words[1] = u32(EmulatorSettings.IsDirectMemoryAccessEnabled());
+        return settings;
+    }
+    /// The first setting that differs, or null.
+    const char* FirstDifference(const ShaderSettings& other) const {
+        for (size_t i = 0; i < Names.size(); ++i) {
+            if (words[1 + i] != other.words[1 + i]) {
+                return Names[i];
+            }
+        }
+        return nullptr;
+    }
+};
+} // namespace
+
 void PipelineCache::WarmUp() {
     // bbport (Lantern S1-F81): progress for a loading screen (GetPrecacheProgress).
     {
@@ -451,10 +481,14 @@ void PipelineCache::WarmUp() {
                                                Serialization::ShaderMetaVersion,
                                                Serialization::PipelineKeyVersion};
     constexpr size_t header_size = sizeof(cache_versions);
+    const auto settings = ShaderSettings::Current();
+    constexpr size_t settings_size = sizeof(settings.words);
     const auto save_profile = [&] {
-        std::vector<u8> current(header_size + sizeof(profile));
+        std::vector<u8> current(header_size + sizeof(profile) + settings_size);
         std::memcpy(current.data(), cache_versions.data(), header_size);
         std::memcpy(current.data() + header_size, &profile, sizeof(profile));
+        std::memcpy(current.data() + header_size + sizeof(profile), settings.words.data(),
+                    settings_size);
         Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
                                            std::move(current));
     };
@@ -469,13 +503,27 @@ void PipelineCache::WarmUp() {
         save_profile();
         return;
     }
-    const bool versions_match = profile_data.size() == header_size + sizeof(Shader::Profile) &&
+    const bool versions_match =
+        profile_data.size() == header_size + sizeof(Shader::Profile) + settings_size &&
         std::memcmp(profile_data.data(), cache_versions.data(), header_size) == 0;
     Shader::Profile cached_profile{};
+    ShaderSettings cached_settings{};
     if (versions_match) {
         std::memcpy(&cached_profile, profile_data.data() + header_size, sizeof(cached_profile));
+        std::memcpy(cached_settings.words.data(),
+                    profile_data.data() + header_size + sizeof(cached_profile), settings_size);
     }
-    if (!versions_match || cached_profile != profile) {
+    const char* changed_setting =
+        versions_match && cached_settings.words[0] == settings.words[0]
+            ? settings.FirstDifference(cached_settings)
+            : nullptr;
+    if (changed_setting) {
+        std::printf("GPU cache: the saved shaders were built with another %s; rebuilding the cache\n",
+                    changed_setting);
+        std::fflush(stdout);
+    }
+    if (!versions_match || cached_profile != profile ||
+        cached_settings.words[0] != settings.words[0] || changed_setting) {
         // bbport: upstream closed the cache for the session here, so it was never rewritten
         // and every later session compiled every shader again (stutters on each new area).
         // Start a fresh cache for this build and GPU instead.
