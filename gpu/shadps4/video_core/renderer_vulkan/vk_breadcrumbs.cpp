@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
+#include "video_core/renderer_vulkan/vk_breadcrumbs_note.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
@@ -122,13 +123,45 @@ u32 ReadMarker(u32 stream) {
     return newest;
 }
 
+/// Lantern Engine (S1-F77): the device-loss note, logs/gpu-markers.armed (next to the failed
+/// shaders folder, else <user>/../logs). A device loss or a stuck GPU writes it; the next 3 starts
+/// turn the timestamp-query breadcrumbs on as BB_BREADCRUMBS=1 would.
+std::filesystem::path NotePrimary() {
+    return Arming::NotePath(std::getenv("BB_FAILED_SHADER_DIR"), std::getenv("BB_GPU_USER_DIR"));
+}
+std::filesystem::path NoteFallback() {
+    return Arming::FallbackNotePath(std::getenv("BB_GPU_USER_DIR"), NotePrimary());
+}
+
+void ArmNextStarts(Arming::Trigger trigger) {
+    static std::atomic_flag armed = ATOMIC_FLAG_INIT;
+    if (!Arming::ArmsNextStarts(trigger) || armed.test_and_set()) {
+        return;
+    }
+    const char* env = std::getenv("BB_BREADCRUMBS");
+    if (env && env[0] == '1') {
+        return; // already on every start
+    }
+    const auto result = Arming::Arm(NotePrimary(), NoteFallback());
+    std::printf("GPU breadcrumbs: %s, markers on for the next %u starts%s\n",
+                trigger == Arming::Trigger::DeviceLost ? "device lost" : "GPU stuck",
+                Arming::kArmedStarts,
+                result == Arming::ArmResult::Failed ? " (could not write the note)" : "");
+}
+
 void Init(const Instance& instance) {
     const char* env = std::getenv("BB_BREADCRUMBS");
     if (env && env[0] == '0') {
         return;
     }
+    const auto start = Arming::Start(Arming::ParseOverride(env), NotePrimary(), NoteFallback());
+    if (start.decision.reason != Arming::Reason::Default &&
+        start.decision.reason != Arming::Reason::ForcedOn) {
+        std::printf("GPU breadcrumbs: %s (%u more armed starts)\n",
+                    Arming::ReasonText(start.decision.reason), start.decision.starts_left);
+    }
     if (!instance.IsBufferMarkerSupported()) {
-        if (env && env[0] == '1') {
+        if (start.decision.on) {
             InitTimestamps(instance);
             return;
         }
@@ -359,6 +392,7 @@ void Report(const char* title, const char* where);
 
 void ReportDeviceLost(const char* where) {
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    ArmNextStarts(Arming::Trigger::DeviceLost);
     if (enabled && !reported.test_and_set()) {
         Report("at device lost", where);
     }
@@ -366,6 +400,7 @@ void ReportDeviceLost(const char* where) {
 
 void ReportStuck(const char* where) {
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    ArmNextStarts(Arming::Trigger::GpuStuck);
     if (enabled && !reported.test_and_set()) {
         Report("while the GPU makes no progress", where);
     }
