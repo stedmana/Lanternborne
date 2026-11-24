@@ -26,6 +26,15 @@
 //   (0x20368c0) waits on a plain load with YIELD and swaps only to take the word or to count in as a sleeper (the game
 //   swaps on every turn). The budget is in the game's own counter (guest_cpu_tsc, as its rdtsc). Lantern's node cache
 //   is not ported (it needs host-function stubs in a stand-in allocator vtable the game calls through).
+// - Camera timing (Lantern camera_timing.cpp; BB_CAMERA_TIMING=1, off as in Lantern): nine places in the follow camera
+//   blend by a rate per 30 FPS frame; the rate r becomes 1 - (1 - r)^(dt * 30) with the frame's step time (Lantern
+//   used its eased frame time; the port has the step's, BbFrameRate::StepTime). Only with the frame rate hooks on;
+//   all sites or none. The lock-on distance rate (0x143c30f) is a value slot that loads the scaled rate instead of
+//   Lantern's swap-and-restore of the field, so the camera's memory is never changed.
+// - Effect timing (Lantern effect_timing.cpp; BB_EFFECT_TIMING=1, diagnostics): the status-effect update (0x18bc980)
+//   counts updates and effect time per character and caller; a report every 10 s.
+// - Ground trace (Lantern ground_trace.cpp; BB_GROUND_TRACE=1, diagnostics): the ground probe (0x1a4a730) logs the
+//   hunter's position, velocity, slope and ground flags on each frame it moves (40000 lines at most).
 #include "bbport_lantern_hooks_engine.h"
 #include "bbport_cpu.h"
 #include "bbport_frame_rate.h"
@@ -81,6 +90,14 @@ template <typename T> T Read(u64 at, T fallback = T{}) {
 }
 u64 Global(u64 offset) {
     return Load<u64>(image_base + offset);
+}
+float Lane(const GuestRegsEx* r, unsigned xmm, unsigned lane = 0) {
+    float v;
+    std::memcpy(&v, r->ymm[xmm] + 4 * lane, 4);
+    return v;
+}
+void SetLane(GuestRegsEx* r, unsigned xmm, unsigned lane, float v) {
+    std::memcpy(r->ymm[xmm] + 4 * lane, &v, 4);
 }
 bool Matches(u64 offset, const u8* code, std::size_t length) {
     return offset + length <= image_size && std::memcmp(reinterpret_cast<const void*>(image_base + offset), code, length) == 0;
@@ -615,6 +632,203 @@ const char* Install(int& no_slot) {
 }
 } // namespace JobLock
 
+// ---- Camera timing (Lantern Engine camera_timing.cpp) ----
+namespace CameraTiming {
+enum class Take : u8 {
+    Rate,  ///< xmm[n] lane 0 is the rate
+    Rates, ///< xmm[n] holds the rate in its four lanes (lane 0 scaled, broadcast)
+    Step,  ///< xmm[n] lane 0 is multiplied by the rate at [r13 + field] next: scaled by its ratio
+    Load,  ///< `vmovss xmm10, [r13 + field]` (9 bytes): loads the scaled rate instead, then the next instruction
+};
+struct Site {
+    u64 offset;
+    Take take;
+    unsigned xmm;
+    u64 field;
+    std::size_t length; ///< the instruction at the site
+    std::array<u8, 21> code; ///< Lantern's checked bytes (hook_entries.h), zero-padded
+    std::size_t check;
+};
+constexpr Site Sites[] = {
+    {0x143ae7e, Take::Rate, 4, 0, 4,
+     {0xc5, 0xf2, 0x5c, 0xca, 0xc5, 0xf2, 0x59, 0xcc, 0xc5, 0xea, 0x58, 0xc9, 0xc4, 0xc1, 0x7a, 0x11, 0x8d, 0x88, 0x01, 0x00, 0x00}, 21},
+    {0x143baa0, Take::Rates, 3, 0, 4,
+     {0xc5, 0xe8, 0x59, 0xd3, 0xc5, 0xd8, 0x58, 0xe2, 0xc4, 0xc1, 0x78, 0x29, 0xa5, 0x90, 0x00, 0x00, 0x00}, 17},
+    {0x143c30f, Take::Load, 10, 0x240, 9,
+     {0xc4, 0x41, 0x7a, 0x10, 0x95, 0x40, 0x02, 0x00, 0x00, 0xc4, 0xc1, 0x2a, 0x59, 0xc3}, 14},
+    {0x143c78d, Take::Rate, 5, 0, 4,
+     {0xc5, 0xea, 0x5c, 0xe3, 0xc5, 0xf8, 0x50, 0xcc, 0xc1, 0xe1, 0x1f, 0x81, 0xc9, 0xdb, 0x0f, 0x49, 0x40}, 17},
+    {0x143cef0, Take::Step, 0, 0x1a8, 9,
+     {0xc4, 0xc1, 0x7a, 0x59, 0x85, 0xa8, 0x01, 0x00, 0x00, 0xc5, 0xf2, 0x58, 0xc0, 0xc5, 0xf8, 0x50, 0xc0}, 17},
+    {0x143e7ef, Take::Rates, 1, 0, 4,
+     {0xc5, 0xf8, 0x59, 0xc1, 0xc5, 0xd8, 0x58, 0xc0, 0xc5, 0xf8, 0x28, 0xa5, 0xb0, 0xfd, 0xff, 0xff}, 16},
+    {0x143f97e, Take::Step, 0, 0x23c, 9,
+     {0xc4, 0xc1, 0x7a, 0x59, 0x85, 0x3c, 0x02, 0x00, 0x00, 0xc5, 0xda, 0x58, 0xd0, 0xc5, 0xfa, 0x11, 0x95, 0xc8, 0xfd, 0xff, 0xff}, 21},
+    {0x143fa9f, Take::Step, 1, 0x23c, 9,
+     {0xc4, 0xc1, 0x72, 0x59, 0x8d, 0x3c, 0x02, 0x00, 0x00, 0xc5, 0xda, 0x58, 0xc9, 0xc5, 0xf8, 0x2e, 0xc1}, 17},
+};
+/// Lantern's LockDone site (its swap's restore; not needed with the Load slot): checked as part of the 1.09 code.
+constexpr u64 LockDone = 0x143c31d;
+constexpr std::array<u8, 16> LockDoneCode = {0xc5, 0x92, 0x58, 0xc0, 0xc5, 0xf8, 0x50, 0xc0, 0xc1, 0xe0, 0x1f, 0x0d, 0xdb, 0x0f, 0x49, 0x40};
+constexpr float GameStep = 1.0f / 30.0f;
+
+/// A blend rate per 30 FPS frame, for this frame's time.
+float ForFrame(float rate) {
+    if (!(rate > 0.0f) || rate >= 1.0f) return rate;
+    const float frame = BbFrameRate::StepTime();
+    if (!(frame > 0.0f) || frame >= GameStep) return rate;
+    return 1.0f - std::pow(1.0f - rate, frame / GameStep);
+}
+
+std::uint32_t Apply(void* context, GuestRegsEx* r) {
+    const Site& s = *static_cast<const Site*>(context);
+    switch (s.take) {
+    case Take::Rate: SetLane(r, s.xmm, 0, ForFrame(Lane(r, s.xmm))); break;
+    case Take::Rates: {
+        const float v = ForFrame(Lane(r, s.xmm));
+        for (unsigned lane = 0; lane < 4; ++lane) SetLane(r, s.xmm, lane, v);
+        break;
+    }
+    case Take::Step: {
+        const float field = Load<float>(r->gpr[GUEST_R13] + s.field);
+        if (field > 0.0f) SetLane(r, s.xmm, 0, Lane(r, s.xmm) * (ForFrame(field) / field));
+        break;
+    }
+    case Take::Load: {
+        const float v = ForFrame(Load<float>(r->gpr[GUEST_R13] + s.field));
+        std::memset(r->ymm[s.xmm], 0, sizeof(r->ymm[s.xmm])); // a VEX scalar load clears the rest of the register
+        SetLane(r, s.xmm, 0, v);
+        r->rip = image_base + s.offset + s.length;
+        return GUEST_HOOK_JUMP;
+    }
+    }
+    return GUEST_HOOK_CONTINUE;
+}
+
+const char* Install(int& no_slot) {
+    if (!On("BB_CAMERA_TIMING")) return "off (BB_CAMERA_TIMING=1 turns it on)";
+    if (!Dump && !BbFrameRate::Unlocked()) return "off (the frame rate hooks are off)";
+    if (!Matches(LockDone, LockDoneCode)) return "off (the camera's code is not 1.09's)";
+    for (const Site& s : Sites) {
+        if (!Matches(s.offset, s.code.data(), s.check)) return "off (the camera's code is not 1.09's)";
+    }
+    for (const Site& s : Sites) {
+        if (!BbHookSites::Available(image_base + s.offset)) {
+            ++no_slot;
+            return "inactive (no hook slots)"; // all or none
+        }
+    }
+    int set = 0;
+    for (const Site& s : Sites) {
+        const bool load = s.take == Take::Load;
+        const u64 next = image_base + s.offset + s.length;
+        if (load ? BbHookSites::Slot(image_base + s.offset, image_base, s.length, Apply, const_cast<Site*>(&s), {next})
+                 : BbHookSites::Slot(image_base + s.offset, image_base, s.length, Apply, const_cast<Site*>(&s))) {
+            ++set;
+        }
+    }
+    return set == int(std::size(Sites)) ? "on" : "partly installed";
+}
+} // namespace CameraTiming
+
+// ---- Effect timing (Lantern Engine effect_timing.cpp; diagnostics) ----
+namespace EffectTiming {
+/// The status-effect advance (rdi: the character, xmm0: the step). Lantern: 0x1cbc980 (an eboot vaddr).
+constexpr u64 Advance = 0x18bc980;
+constexpr std::array<u8, 17> AdvanceEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                             0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58};
+struct Caller {
+    u64 calls = 0;
+    double seconds = 0;
+    std::unordered_set<u64> chrs;
+};
+std::mutex mutex;
+std::unordered_map<u64, Caller> callers;
+std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+std::uint32_t OnAdvance(void*, GuestRegsEx* r) {
+    const float dt = Lane(r, 0);
+    const u64 chr = r->gpr[GUEST_RDI];
+    const u64 ret = Read<u64>(r->gpr[GUEST_RSP]);
+    const u64 site = ret > image_base && ret < image_base + image_size ? ret - image_base : 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    Caller& caller = callers[site];
+    ++caller.calls;
+    caller.seconds += dt;
+    caller.chrs.insert(chr);
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - since).count();
+    if (elapsed >= 10.0) {
+        for (const auto& [at, c] : callers) {
+            const double chrs = double(c.chrs.size());
+            std::printf("Lantern diagnostics: effect timing: from +%#llx, %.1f updates a second per character, %.2f s of effect time a "
+                        "second per character (%zu characters, %.4f s a step)\n",
+                        static_cast<unsigned long long>(at), double(c.calls) / chrs / elapsed, c.seconds / chrs / elapsed,
+                        c.chrs.size(), c.calls ? c.seconds / double(c.calls) : 0.0);
+        }
+        callers.clear();
+        since = now;
+    }
+    return GUEST_HOOK_CONTINUE;
+}
+
+const char* Install(int& no_slot) {
+    if (!On("BB_EFFECT_TIMING")) return "off";
+    return BbLanternEngineHooks::Install(Advance, AdvanceEntry.data(), AdvanceEntry.size(), EntryLength, OnAdvance, nullptr, no_slot);
+}
+} // namespace EffectTiming
+
+// ---- Ground trace (Lantern Engine ground_trace.cpp; diagnostics) ----
+namespace GroundTrace {
+/// The ground probe (rdi: the character's proxy, rsi: the step, its time at +8).
+constexpr u64 Probe = 0x1a4a730;
+constexpr std::array<u8, 20> ProbeEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                           0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x09, 0x00, 0x00};
+constexpr u64 WorldChrMan = 0x553e878;
+constexpr u32 MaxLines = 40000;
+
+std::atomic<u32> lines{0};
+const auto start = std::chrono::steady_clock::now();
+std::mutex mutex;
+float last_y = 0.0f;
+u64 last_proxy = 0;
+
+std::uint32_t OnProbe(void*, GuestRegsEx* r) {
+    const u64 proxy = r->gpr[GUEST_RDI], step = r->gpr[GUEST_RSI];
+    const u64 local = Read<u64>(Global(WorldChrMan) + 0x60);
+    if (!proxy || !local || Read<u64>(proxy + 8) != local) return GUEST_HOOK_CONTINUE;
+    std::lock_guard<std::mutex> lock(mutex);
+    const float x = Read<float>(proxy + 0x1e0), y = Read<float>(proxy + 0x1e4), z = Read<float>(proxy + 0x1e8);
+    if (proxy == last_proxy && std::fabs(y - last_y) < 1e-5f && std::fabs(Read<float>(proxy + 0x1a4)) < 1e-5f) {
+        const float vx = Read<float>(proxy + 0x250), vz = Read<float>(proxy + 0x258);
+        if (vx * vx + vz * vz < 1e-6f) return GUEST_HOOK_CONTINUE;
+    }
+    last_proxy = proxy;
+    last_y = y;
+    const u32 n = lines.fetch_add(1, std::memory_order_relaxed);
+    if (n >= MaxLines) {
+        if (n == MaxLines) std::printf("Lantern diagnostics: ground trace: %u lines written; the rest of the session is not traced\n", MaxLines);
+        return GUEST_HOOK_CONTINUE;
+    }
+    const u64 display = Read<u64>(Read<u64>(proxy + 0x218) + 0x38);
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("Ground: t %.4f dt %.5f pos %.4f %.4f %.4f snap %.4f move %.4f shown %.4f vel %.3f %.3f %.3f "
+                "slide %.3f %.3f %.3f slope %.1f flag %u grounded %u touched %u riding %u radius %.3f reach %.3f %.3f w %.3f\n",
+                t, double(Read<float>(step + 8)), double(x), double(y), double(z), double(Read<float>(proxy + 0x274)),
+                double(Read<float>(proxy + 0x2e4)), display ? double(Read<float>(display + 0x74)) : -9999.0,
+                double(Read<float>(proxy + 0x250)), double(Read<float>(proxy + 0x254)), double(Read<float>(proxy + 0x258)),
+                double(Read<float>(proxy + 0x1a0)), double(Read<float>(proxy + 0x1a4)), double(Read<float>(proxy + 0x1a8)),
+                double(Read<float>(proxy + 0x1bc)), unsigned(Read<u8>(proxy + 0x1b8)), unsigned(Read<u8>(proxy + 0x212)),
+                unsigned(Read<u8>(proxy + 0x321)), unsigned(Read<u8>(proxy + 0x328)), double(Read<float>(proxy + 0x358)),
+                double(Read<float>(proxy + 0x294)), double(Read<float>(proxy + 0x298)), double(Read<float>(proxy + 0x31c)));
+    return GUEST_HOOK_CONTINUE;
+}
+
+const char* Install(int& no_slot) {
+    if (!On("BB_GROUND_TRACE")) return "off";
+    return BbLanternEngineHooks::Install(Probe, ProbeEntry.data(), ProbeEntry.size(), EntryLength, OnProbe, nullptr, no_slot);
+}
+} // namespace GroundTrace
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -626,8 +840,12 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* own = OwnWorld::Install(no_slot);
     const char* barrier = Barrier::Install(no_slot);
     const char* lock = JobLock::Install(no_slot);
-    std::printf("Lantern engine hooks: GX range allocator %s; own-world type repair %s; main jobs barrier %s; job lock %s%s\n",
-                gx, own, barrier, lock,
+    const char* camera = CameraTiming::Install(no_slot);
+    const char* effects = EffectTiming::Install(no_slot);
+    const char* ground = GroundTrace::Install(no_slot);
+    std::printf("Lantern engine hooks: GX range allocator %s; own-world type repair %s; main jobs barrier %s; job lock %s; camera "
+                "timing %s; effect timing %s; ground trace %s%s\n",
+                gx, own, barrier, lock, camera, effects, ground,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternEngineHooks

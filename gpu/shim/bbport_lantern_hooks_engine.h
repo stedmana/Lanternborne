@@ -10,6 +10,9 @@
 //   BB_FIX_OWN_WORLD     own-world character type repair (on, except with BBSC seamless co-op; 0 off, 1 on)
 //   BB_MAIN_JOBS_BARRIER =1: the main thread takes the GX workers' queued jobs at the barrier (off)
 //   BB_JOB_LOCK          =1: the job system's adaptive mutex spins on a plain load (off)
+//   BB_CAMERA_TIMING     =1: the follow camera's blend rates follow the frame time (off)
+//   BB_EFFECT_TIMING     =1: status-effect update census, a report every 10 s (diagnostics, off)
+//   BB_GROUND_TRACE      =1: the hunter's ground probe, a line per moving frame (diagnostics, off)
 #pragma once
 
 #include <cstdint>

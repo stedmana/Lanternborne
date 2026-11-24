@@ -25,4 +25,7 @@ bool Unlocked();
 /// down while the game stalls near 30 FPS; a live per-frame value shook the player on elevators). 0 before the first
 /// frame and while the hooks are off.
 float HeldStepRate();
+/// This frame's step time in seconds (what the main step gets: measured, clamped), 0 before the first frame and while the
+/// hooks are off (Lantern Engine camera_timing.cpp scales the follow camera's blend rates by it).
+float StepTime();
 } // namespace BbFrameRate
