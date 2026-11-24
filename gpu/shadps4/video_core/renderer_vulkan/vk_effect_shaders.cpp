@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "video_core/host_shaders/gtao_frag.h"
+#include "video_core/host_shaders/native_motion_blur_frag.h"
 #include "video_core/renderer_vulkan/vk_visual_effects.h"
 
 namespace Vulkan::EffectShaders {
@@ -55,6 +56,16 @@ std::span<const u32> Replacement(const Shader::Info& info, const Shader::Profile
             return GTAO_FRAG;
         }
         Declined("GTAO", info, profile, start);
+    } else if (info.pgm_hash == MotionBlurHash && fx.motion_blur_hq) {
+        if (Fits(info, profile, start, 1, 2, 2)) {
+            static std::atomic<bool> printed{false};
+            if (!printed.exchange(true, std::memory_order_relaxed)) {
+                std::printf("Motion blur quality: up to 8 adaptive samples per side in place of 2\n");
+                std::fflush(stdout);
+            }
+            return NATIVE_MOTION_BLUR_FRAG;
+        }
+        Declined("Motion blur quality", info, profile, start);
     }
     return {};
 }

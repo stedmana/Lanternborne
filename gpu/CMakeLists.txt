@@ -129,6 +129,8 @@ add_host_shader(depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
 add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
 # bbport (Lantern Engine S1-F83): GTAO in place of the game's SSAO (Regular only; High is desktop-only).
 add_host_shader(gtao.frag gtao_frag)
+# bbport (Lantern Engine S1-F91): the game's motion blur with up to 16 adaptive samples.
+add_host_shader(native_motion_blur.frag native_motion_blur_frag MB_MAX_HALF_SAMPLES=8)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)

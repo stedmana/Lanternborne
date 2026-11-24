@@ -15,6 +15,7 @@
 namespace Vulkan::EffectShaders {
 
 inline constexpr u64 SsaoHash = 0xcbbca5dc; ///< the game's SSAO pixel shader (S1-F83)
+inline constexpr u64 MotionBlurHash = 0x29e06868; ///< the game's motion blur pixel shader (S1-F91)
 
 /// The host shader to create in place of this program's SPIR-V, or empty for the game's own.
 /// `start` is where the stage's bindings begin (before EmitSPIRV advanced them).

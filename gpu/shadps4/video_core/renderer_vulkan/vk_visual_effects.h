@@ -19,8 +19,8 @@ struct Switches {
     bool gtao = false;
     /// BB_FX_GTAO_STRENGTH (0..1, default 1): blends GTAO toward no occlusion.
     float gtao_strength = 1.0f;
-    /// BB_FX_MOTION_BLUR_HQ=1 (S1-F91): the game's motion blur with up to 16 adaptive samples
-    /// in place of its 2. Same BB_NATIVE_SHADERS=1 requirement as GTAO.
+    /// BB_FX_MOTION_BLUR_HQ=1 (S1-F91): the game's motion blur with up to 8 adaptive samples per side
+    /// (Lantern: 16) in place of its 2. Same BB_NATIVE_SHADERS=1 requirement as GTAO.
     bool motion_blur_hq = false;
 };
 
