@@ -23,6 +23,7 @@
 #include "bbport_fault.h"
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
+#include "lantern_pacing.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1213,8 +1214,29 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return catch_up ? std::max(slot + frame_period, at - frame_period)
                         : std::max(slot, at) + frame_period;
     };
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+    // bbport: Lantern Engine's precise pacing (lantern_pacing.h; BB_PRECISE_PACING=0 turns it
+    // off): with a frame limit the slots are a Cadence (a flip on time moves the slot by exactly
+    // one period, one more than a quarter period late starts the slots again from it: no drift and
+    // no saw), a flip may be taken a sixteenth of a period early, and the wait for a slot sleeps
+    // and then spins at most 200 us (the spin margin is learned from the sleeps' overshoot).
+    const bool precise = frame_limit != 0 && LanternPacing::Enabled();
+    LanternPacing::Cadence flips{frame_period};
+    const auto slot_ready = [&](std::chrono::steady_clock::time_point now) {
+        return precise ? flips.Ready(now) : now >= next_flip;
+    };
+    const auto slot_taken = [&](std::chrono::steady_clock::time_point now) {
+        if (precise) {
+            flips.Taken(now);
+        } else {
+            next_flip = next_slot(next_flip, now);
+        }
+    };
+    /// When a flip may be taken (precise: a sixteenth of a period before the slot).
+    const auto slot_opens = [&] {
+        return precise ? flips.Slot() - flips.Period() / 16 : next_flip;
+    };
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS, precise pacing %s\n",
+                EmulatorSettings.GetVblankFrequency(), frame_limit, precise ? "on" : "off");
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -1244,11 +1266,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         const auto now = std::chrono::steady_clock::now();
-        const bool flip_slot = !frame_limit || now >= next_flip;
+        const bool flip_slot = !frame_limit || slot_ready(now);
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
             if (request && frame_limit) {
-                next_flip = next_slot(next_flip, now);
+                slot_taken(now);
             }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
@@ -1300,16 +1322,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     break; // next vblank
                 }
             }
-            if (std::chrono::steady_clock::now() < next_flip) {
-                if (next_flip >= tick_deadline) {
+            if (const auto opens = slot_opens(); std::chrono::steady_clock::now() < opens) {
+                if (opens >= tick_deadline) {
                     break;
                 }
-                std::this_thread::sleep_until(next_flip);
+                if (precise) {
+                    LanternPacing::WaitUntil(opens, true);
+                } else {
+                    std::this_thread::sleep_until(opens);
+                }
             }
             const auto now = std::chrono::steady_clock::now();
             const auto request = receive_request();
             if (request) {
-                next_flip = next_slot(next_flip, now);
+                slot_taken(now);
                 Flip(request);
                 FRAME_END;
             }
