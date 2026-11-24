@@ -213,7 +213,7 @@ final class LogReport {
     private static void copyLines(BufferedReader r,Writer w,int[] removed) throws IOException {
         for (String line; (line=r.readLine())!=null;) {
             if (SECRET_LINE.matcher(line).find()) { ++removed[0]; w.write("[line left out: looks like a secret]\n"); }
-            else { w.write(OnlineSettings.scrub(line)); w.write('\n'); } // the online account's password and token, if one got in
+            else { w.write(LogScrub.line(OnlineSettings.scrub(line))); w.write('\n'); } // the online account's password and token, if one got in
         }
     }
 
@@ -228,7 +228,7 @@ final class LogReport {
             try (BufferedReader r=new BufferedReader(new InputStreamReader(p.getInputStream(),StandardCharsets.UTF_8))) {
                 for (String line; (line=r.readLine())!=null;) {
                     if (SECRET_LINE.matcher(line).find()) { ++removed[0]; continue; }
-                    line=OnlineSettings.scrub(line);
+                    line=LogScrub.line(OnlineSettings.scrub(line)); // paths, addresses, URLs, save ids
                     lines.addLast(line); bytes+=line.length()+1;
                     while (bytes>LOGCAT_CAP && lines.size()>1) { bytes-=lines.pollFirst().length()+1; cut=true; }
                 }
