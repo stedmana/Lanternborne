@@ -611,11 +611,26 @@ void Menu() {
         "Эффекты включаются и выключаются патчами игры при запуске (patches/Bloodborne.xml). "
         "Размытие в движении и тени от динамических источников заметно нагружают GPU."));
 
+    // Lantern Engine's live graphics (bbport_lantern_hooks.cpp, native hook slots): the sun shadows' reach, and motion
+    // blur / SSAO / the game's AA switched off without a restart.
+    ImGui::SeparatorText(BbSettings::MenuText("Live graphics", "Графика на лету"));
+    Slider(BbSettings::MenuText("Shadow distance", "Дальность теней"), s.shadow_distance, 0.25f, 2.0f);
+    Hint(BbSettings::MenuText(
+        "The sun shadows' cascade distances (1.00 = the game's). Shorter is faster on phone GPUs. Applies at once "
+        "when the native code was rebuilt with a Rebuild Tool that has this hook; otherwise nothing changes.",
+        "Дальность каскадов теней от солнца (1.00 — как в игре). Меньше — быстрее на GPU телефона. Применяется сразу, "
+        "если нативный код пересобран Rebuild Tool с этим хуком; иначе ничего не меняется."));
+    const auto live_effect = [&](int e) {
+        const std::string_view key = BbSettings::Effects[e].key;
+        return s.live_effects && s.startup_effects[e] && !s.effects[e] &&
+               (key == "effect_motion_blur" || key == "effect_ssao" || key == "effect_game_aa");
+    };
+
     bool restart =
         s.object_motion != s.startup_object_motion || s.model_lod != s.startup_model_lod ||
         s.live_resolution != s.startup_live_resolution || BbSettings::ResolutionNeedsRestart();
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        restart |= s.effects[e] != s.startup_effects[e];
+        restart |= s.effects[e] != s.startup_effects[e] && !live_effect(e);
     }
     if (restart) {
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",

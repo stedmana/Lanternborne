@@ -20,17 +20,24 @@
 //   cannot reach: above 30 FPS they ran fast. Value slots store the step of the rate the game holds
 //   (BbFrameRate::HeldStepRate, not the frame's own time: Lantern saw elevators shake with live values). Only with the
 //   frame rate hooks on; all sites or none.
+// - Live graphics (Lantern graphics.cpp): before each view (0x229e990) the renderer's SSAO, motion blur and AA switches
+//   follow the settings (BbSettings effects: turning one off applies at once; BB_LIVE_EFFECTS=0 off), and the sun
+//   shadow setup (0xeac210) scales the cascade distances by BbSettings shadow_distance (0.25 .. 2; shorter cascades,
+//   fewer shadow draws; BB_LIVE_SHADOW_DISTANCE=0 off).
 #include "bbport_lantern_hooks.h"
 #include "bbport_frame_rate.h"
+#include "bbport_settings.h"
 #include "bbport_hook_sites.h"
 #include "../../src/guest_cpu.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace BbLanternHooks {
 namespace {
@@ -404,6 +411,112 @@ const char* Install(int& no_slot) {
     return text;
 }
 } // namespace FrameSteps
+
+// ---- Live graphics: SSAO / AA / motion blur switches, shadow distance (Lantern Engine graphics.cpp) ----
+namespace Graphics {
+/// The view render (rdi .. r9; r9 the renderer, whose bytes +0x2968 SSAO, +0x2969 motion blur, +0x296a AA switch the passes).
+constexpr u64 RenderView = 0x229e990;
+constexpr std::array<u8, 20> RenderViewEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                                0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x0e, 0x00, 0x00};
+constexpr u64 SsaoSwitch = 0x2968, BlurSwitch = 0x2969, AaSwitch = 0x296a;
+/// The sun shadow setup (rsi: the block whose cascade distances are at +0x38, +0x3c, +0x44, +0x48).
+constexpr u64 ShadowSetup = 0xeac210;
+constexpr std::array<u8, 19> ShadowSetupEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48,
+                                                 0x83, 0xec, 0x18, 0x49, 0x89, 0xf6, 0x48, 0x89, 0xfb};
+constexpr u64 ShadowDistances[] = {0x38, 0x3c, 0x44, 0x48};
+/// The effects' indices in BbSettings::Effects.
+constexpr int MotionBlur = 2, Ssao = 3, GameAa = 4;
+
+struct Renderer {
+    u64 at = 0;
+    u8 ssao = 0, blur = 0, aa = 0; ///< the game's own switches (what the start-up patches left)
+};
+std::array<Renderer, 8> renderers;
+std::mutex renderer_mutex;
+
+/// Before each view: a switch the game has on stays on only while its setting is on (the game's own value comes back).
+std::uint32_t BeforeRenderView(void*, GuestRegsEx* r) {
+    const u64 at = r->gpr[GUEST_R9];
+    if (!Plausible(at)) return GUEST_HOOK_CONTINUE;
+    std::lock_guard<std::mutex> lock(renderer_mutex);
+    Renderer* own = nullptr;
+    for (auto& x : renderers) {
+        if (x.at == at) {
+            own = &x;
+            break;
+        }
+    }
+    if (!own) {
+        for (auto& x : renderers) {
+            if (x.at) continue;
+            x = {at, Load<u8>(at + SsaoSwitch), Load<u8>(at + BlurSwitch), Load<u8>(at + AaSwitch)};
+            own = &x;
+            break;
+        }
+        if (!own) return GUEST_HOOK_CONTINUE;
+    }
+    const auto& s = BbSettings::Get();
+    Store<u8>(at + SsaoSwitch, own->ssao && s.effects[Ssao].load(std::memory_order_relaxed));
+    Store<u8>(at + BlurSwitch, own->blur && s.effects[MotionBlur].load(std::memory_order_relaxed));
+    Store<u8>(at + AaSwitch, own->aa && s.effects[GameAa].load(std::memory_order_relaxed));
+    return GUEST_HOOK_CONTINUE;
+}
+
+/// What the hook wrote where, so that a value the game left alone is scaled from its own source again, not compounded.
+struct Written {
+    u64 at = 0;
+    float source = 0.0f, value = 0.0f;
+};
+std::array<Written, 256> written;
+std::mutex written_mutex;
+
+void Tune(u64 at, bool active, float k) {
+    const float now = Load<float>(at);
+    if (!std::isfinite(now)) return;
+    std::lock_guard<std::mutex> lock(written_mutex);
+    Written* own = nullptr;
+    Written* empty = nullptr;
+    for (auto& w : written) {
+        if (w.at == at) {
+            own = &w;
+            break;
+        }
+        if (!empty && !w.at) empty = &w;
+    }
+    const bool ours = own && now == own->value;
+    if (!active) {
+        if (ours) Store<float>(at, own->source);
+        if (own) *own = {};
+        return;
+    }
+    const float source = ours ? own->source : now;
+    const float value = source * k;
+    Store<float>(at, value);
+    if (Written* slot = own ? own : empty) *slot = {at, source, value};
+}
+
+std::uint32_t BeforeShadowSetup(void*, GuestRegsEx* r) {
+    const u64 block = r->gpr[GUEST_RSI];
+    if (!Plausible(block)) return GUEST_HOOK_CONTINUE;
+    float k = BbSettings::Get().shadow_distance.load(std::memory_order_relaxed);
+    k = std::isfinite(k) ? std::clamp(k, 0.25f, 2.0f) : 1.0f;
+    for (const u64 at : ShadowDistances) Tune(block + at, k != 1.0f, k);
+    return GUEST_HOOK_CONTINUE;
+}
+
+const char* InstallEffects(int& no_slot) {
+    if (Off("BB_LIVE_EFFECTS")) return "off (BB_LIVE_EFFECTS=0)";
+    if (!Matches(RenderView, RenderViewEntry)) return "off (the view render is not 1.09's)";
+    const char* what = BbLanternHooks::Install(RenderView, RenderViewEntry.data(), 6, BeforeRenderView, nullptr, no_slot);
+    if (std::strcmp(what, "on") == 0) BbSettings::Get().live_effects = true;
+    return what;
+}
+const char* InstallShadows(int& no_slot) {
+    if (Off("BB_LIVE_SHADOW_DISTANCE")) return "off (BB_LIVE_SHADOW_DISTANCE=0)";
+    if (!Matches(ShadowSetup, ShadowSetupEntry)) return "off (the shadow setup is not 1.09's)";
+    return BbLanternHooks::Install(ShadowSetup, ShadowSetupEntry.data(), 6, BeforeShadowSetup, nullptr, no_slot);
+}
+} // namespace Graphics
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -415,8 +528,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* respawn = Respawn::Install(no_slot);
     const char* guard = RenderGuard::Install(no_slot);
     const char* steps = FrameSteps::Install(no_slot);
+    const char* effects = Graphics::InstallEffects(no_slot);
+    const char* shadows = Graphics::InstallShadows(no_slot);
     std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s, fixed steps at the held "
-                "frame rate %s%s\n", jobs, respawn, guard, steps,
+                "frame rate %s, live SSAO/AA/motion blur switches %s, shadow distance %s%s\n", jobs, respawn, guard, steps,
+                effects, shadows,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
