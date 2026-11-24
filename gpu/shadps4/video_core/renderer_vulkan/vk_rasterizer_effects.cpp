@@ -9,6 +9,7 @@
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_ssgi.h"
 #include "video_core/renderer_vulkan/vk_visual_effects.h"
 
 namespace Vulkan {
@@ -36,6 +37,36 @@ u32 PackedOffsets(const Shader::PushData& push) {
 void Rasterizer::EffectsBeforeTargets(const GraphicsPipeline* pipeline) {
     if (contact_shadow) {
         contact_shadow->Flush(FragmentHash(pipeline) == ShadowBlurHash);
+    }
+}
+
+void Rasterizer::EffectsAfterTargets(const GraphicsPipeline* pipeline) {
+    if (!ssgi) {
+        return;
+    }
+    // S1-F89: the G-buffer pass (5+ targets; target 0 albedo, target 2 normals) and the AO target
+    // (only known when GTAO replaced the game's SSAO, as in Lantern).
+    if (std::popcount(pipeline->GetGraphicsKey().mrt_mask) >= 5 && db_desc.first) {
+        ssgi->OnGBufferDraw(db_desc.first, cb_descs[2].first, cb_descs[0].first);
+    }
+    if (cb_descs[0].first && EffectShaders::GtaoActive() &&
+        FragmentHash(pipeline) == EffectShaders::SsaoHash) {
+        ssgi->OnAoDraw(cb_descs[0].first);
+    }
+}
+
+void Rasterizer::EffectsBlendedScene() {
+    if (ssgi) {
+        ssgi->OnOpaqueScene(cb_descs[0].first, db_desc.first, upscaler->Jitter());
+    }
+}
+
+void Rasterizer::EffectsOnFrameStart() {
+    if (contact_shadow) {
+        contact_shadow->Drop();
+    }
+    if (ssgi) {
+        ssgi->OnFrameEnd();
     }
 }
 

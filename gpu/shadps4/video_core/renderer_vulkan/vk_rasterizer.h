@@ -41,6 +41,7 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 class ContactShadow;
+class ScreenSpaceGI;
 
 class Rasterizer {
 public:
@@ -548,8 +549,12 @@ private:
     /// called only while `effects_wanted` (a BB_FX_* switch is on, vk_visual_effects.h).
     void EffectsBeforeBind(const GraphicsPipeline* pipeline);
     void EffectsBeforeTargets(const GraphicsPipeline* pipeline); // before this draw's targets
+    void EffectsAfterTargets(const GraphicsPipeline* pipeline);  // this draw's targets known
+    void EffectsBlendedScene();                                  // the transparents start
+    void EffectsOnFrameStart();                                  // the display pass
     const bool effects_wanted = VisualEffects::AnyDrawHooks();
     std::unique_ptr<ContactShadow> contact_shadow; // S1-F87, only with BB_FX_CONTACT_SHADOWS/PCSS
+    std::unique_ptr<ScreenSpaceGI> ssgi;           // S1-F89, only with BB_FX_SSGI
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
 

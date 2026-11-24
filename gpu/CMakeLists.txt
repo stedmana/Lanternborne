@@ -134,6 +134,11 @@ add_host_shader(native_motion_blur.frag native_motion_blur_frag MB_MAX_HALF_SAMP
 # bbport (Lantern Engine S1-F87): contact shadows / PCSS, about half Lantern's taps and steps (Adreno).
 add_host_shader(contact_shadow.comp contact_shadow_comp BLOCKER_TAPS=16 FILTER_NEAR=8 FILTER_MID=12
                 FILTER_FAR=16 CONTACT_STEPS=12)
+# bbport (Lantern Engine S1-F89): screen-space indirect light, gathered at half resolution.
+add_host_shader(ssgi.comp ssgi_prep_comp PREP=1)
+add_host_shader(ssgi.comp ssgi_gather_comp GATHER=1)
+add_host_shader(ssgi.comp ssgi_denoise_comp DENOISE=1)
+add_host_shader(ssgi.comp ssgi_composite_comp COMPOSITE=1)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)

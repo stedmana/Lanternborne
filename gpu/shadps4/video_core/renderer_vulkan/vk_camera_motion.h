@@ -70,6 +70,21 @@ public:
     [[nodiscard]] std::array<u32, 2> RenderSize() const noexcept {
         return render_size;
     }
+    /// Lantern Engine (S1-F88/F89): the camera of the G-buffer pass in progress (OnConstants),
+    /// before it becomes the frame's camera: projection x/y/z scale and z offset (x/y signed by
+    /// the G-buffer viewport), world to view and back (3x4 rows). Zero / invalid before one.
+    [[nodiscard]] std::array<float, 4> PassProjection() const noexcept {
+        return pass_has_camera ? pass_camera.proj : std::array<float, 4>{};
+    }
+    struct Matrices {
+        std::array<float, 12> view{}, inv_view{}, prev_view{};
+        std::array<float, 4> proj{}, prev_proj{};
+        bool valid = false;
+    };
+    [[nodiscard]] Matrices PassMatrices() const noexcept {
+        return {pass_camera.view, pass_camera.inv_view, {}, pass_camera.proj, {},
+                pass_has_camera && pass_camera.valid};
+    }
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;

@@ -47,6 +47,10 @@ public:
     /// Records the pass for the mask queued by OnShadowDraw/OnBlurDraw, before the next draw's
     /// targets (`native_blur`: the next draw is the game's blur of that mask: wait for it).
     void Flush(bool native_blur = false);
+    /// The frame ended with a mask still queued: forget it (its bindings are this frame's).
+    void Drop() {
+        pending = {};
+    }
 
     /// Logs (a few times) why a shadow-resolve draw was left alone, and keeps the game's mask.
     static void Declined(const char* why);
