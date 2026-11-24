@@ -39,10 +39,11 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file. */
 /* pins: operations using the descriptor right now (pin/unpin). A close marks the file closing (new operations
  * see EBADF) and waits for the pins to go before it closes the host descriptor and frees the slot: a close racing
- * a read can no longer close, or let an open reuse, the host descriptor the read is using. */
+ * a read can no longer close, or let an open reuse, the host descriptor the read is using.
+ * regular: a regular file (fstat at open): read_retrying reads those to the end of the request. */
 typedef struct {
     int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp;
-    unsigned pins; int closing;
+    unsigned pins; int closing, regular;
 } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
@@ -227,14 +228,14 @@ static File *get(int fd) {
 }
 /* A guest descriptor held for one operation: file NULL for stdio (0-2, host = fd) and for a bad descriptor
  * (host -1). The File stays valid, and its host descriptor open, until unpin. */
-typedef struct { File *file; int host; } Pinned;
+typedef struct { File *file; int host, regular; } Pinned;
 static Pinned pin(int fd) {
-    if (fd>=0 && fd<3) return (Pinned){NULL,fd};
+    if (fd>=0 && fd<3) return (Pinned){NULL,fd,0};
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (f) ++f->pins;
     pthread_mutex_unlock(&lock);
-    return f ? (Pinned){f,f->host} : (Pinned){NULL,-1};
+    return f ? (Pinned){f,f->host,f->regular} : (Pinned){NULL,-1,0};
 }
 static void unpin(Pinned p) {
     if (!p.file) return;
@@ -357,7 +358,8 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    const int have_stat=!fstat(host,&s);
+    if (have_stat && S_ISDIR(s.st_mode)) dir=list_directory(path);
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
@@ -366,7 +368,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         if (temp) unlink(temp);
         free(commit); free(temp); return -EMFILE;
     }
-    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp};
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.regular=!dir && have_stat && S_ISREG(s.st_mode)};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -431,11 +433,9 @@ static void touch_for_write(void *buffer,uint64_t size) {
  * (unified memory arms many more traps: the game stopped with its own exception, exit 23, while an
  * area streamed in). So the rest is read too, the pages touched again, until the request is full,
  * the file ends (0) or a real error; EFAULT with nothing read is retried a few times as before. */
-static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int positional) {
-    struct stat st;
-    /* Only a regular file is read to the end of the request: a pipe, socket or device returns what
-     * it has, and asking it for more would block. */
-    const int regular=!fstat(h,&st) && S_ISREG(st.st_mode);
+static ssize_t read_retrying(int h,int regular,void *buffer,uint64_t size,int64_t offset,int positional) {
+    /* Only a regular file (known since the open: no fstat per read) is read to the end of the request: a
+     * pipe, socket or device returns what it has, and asking it for more would block. */
     uint64_t done=0;
     int faults=0;
     while (done<size) {
@@ -497,7 +497,7 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size); /* no granule promotion freezes the pages meanwhile */
     touch_for_write(buffer,size);
-    ssize_t n=read_retrying(h,buffer,size,0,0);
+    ssize_t n=read_retrying(h,p.regular,buffer,size,0,0);
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,0,0,n);
     runtime_memory_io_end(guard);
     const int err=errno;
@@ -515,7 +515,7 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
-    ssize_t n=read_retrying(h,buffer,size,offset,1);
+    ssize_t n=read_retrying(h,p.regular,buffer,size,offset,1);
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,offset,1,n);
     runtime_memory_io_end(guard);
     const int err=errno;
