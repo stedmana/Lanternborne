@@ -10,6 +10,9 @@
 //   its pool and keeps it at job + 0x120 until it gives it back (0x1068075). A job that retries, or is destroyed
 //   (0x1067960) while it holds one, never gave it back: the pool ran dry and the next jobs waited for ever (cutscene
 //   freezes). At both entries a slot still held is returned to the pool through the game's own release (0x1056990).
+// - Respawn delay (Lantern src/respawn_patch.h, BB_RESPAWN_DELAY_FIX; BB_FIX_RESPAWN_DELAY=0 off): the death/respawn load
+//   waits at least 12 s (vmovss xmm0, [12.0] at 0x1938b64). The slot loads 0 instead (Lantern's vxorps) and continues
+//   after the instruction; the load's own readiness checks stay.
 #include "bbport_lantern_hooks.h"
 #include "bbport_hook_sites.h"
 #include "../../src/guest_cpu.h"
@@ -128,6 +131,40 @@ const char* Install(int& no_slot) {
     return job == destroy ? job : "partly installed";
 }
 } // namespace JobSlots
+
+// ---- Respawn delay (Lantern Engine src/respawn_patch.h) ----
+namespace Respawn {
+/// cmp byte [r12 + 0xe4], 0; je +10; vmovss xmm0, [rip + 12.0]; jmp +4; vxorps xmm0, xmm0, xmm0;
+/// vmovss [r12 + 0x278], xmm0; mov dword [r12 + 0x27c], 15.0
+constexpr u64 Init = 0x1938b59;
+constexpr std::array<u8, 47> InitCode = {0x41, 0x80, 0xbc, 0x24, 0xe4, 0x00, 0x00, 0x00, 0x00, 0x74, 0x0a, 0xc5,
+                                         0xfa, 0x10, 0x05, 0x5c, 0xf5, 0xfe, 0x02, 0xeb, 0x04, 0xc5, 0xf8, 0x57,
+                                         0xc0, 0xc4, 0xc1, 0x7a, 0x11, 0x84, 0x24, 0x78, 0x02, 0x00, 0x00, 0x41,
+                                         0xc7, 0x84, 0x24, 0x7c, 0x02, 0x00, 0x00, 0x00, 0x00, 0x70, 0x41};
+constexpr u64 Minimum = 0x1938b64;  ///< the vmovss of the 12 s minimum (8 bytes)
+constexpr u64 Twelve = 0x49280c8;
+constexpr std::array<u8, 4> TwelveBits = {0x00, 0x00, 0x40, 0x41};
+/// The load's readiness checks (kept): vucomiss xmm1, xmm2; ja ...; test r15b, r15b; je ...
+constexpr u64 Ready = 0x193a581;
+constexpr std::array<u8, 19> ReadyCode = {0xc5, 0xf8, 0x2e, 0xca, 0x0f, 0x87, 0x53, 0x06, 0x00, 0x00,
+                                          0x45, 0x84, 0xff, 0x0f, 0x84, 0x4a, 0x06, 0x00, 0x00};
+
+/// Instead of `vmovss xmm0, [12.0]`: xmm0 = 0 (the whole register, as the VEX load clears the rest), then the `jmp` after it.
+std::uint32_t NoMinimum(void*, GuestRegsEx* r) {
+    std::memset(r->ymm[0], 0, sizeof(r->ymm[0]));
+    r->rip = image_base + Minimum + 8;
+    return GUEST_HOOK_JUMP;
+}
+
+const char* Install(int& no_slot) {
+    if (Off("BB_FIX_RESPAWN_DELAY")) return "off (BB_FIX_RESPAWN_DELAY=0)";
+    if (!Matches(Twelve, TwelveBits) || !Matches(Ready, ReadyCode) || !Matches(Init, InitCode)) {
+        return "off (the death load's code is not 1.09's)";
+    }
+    return BbLanternHooks::Install(Minimum, InitCode.data() + (Minimum - Init), 8, NoMinimum, nullptr, no_slot,
+                                   {image_base + Minimum + 8});
+}
+} // namespace Respawn
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -136,7 +173,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     if (size < 0x5600000) return;
     int no_slot = 0;
     const char* jobs = JobSlots::Install(no_slot);
-    std::printf("Lantern fixes: Havok job slots %s%s\n", jobs,
+    const char* respawn = Respawn::Install(no_slot);
+    std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s%s\n", jobs, respawn,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
