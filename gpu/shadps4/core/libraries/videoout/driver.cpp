@@ -27,6 +27,7 @@
 #include "bbport_settings.h"
 #include "lantern_frame_clock.h"
 #include "lantern_meter.h"
+#include "bbport_freeze.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
 #include "lantern_pacing_stats.h"
@@ -682,6 +683,7 @@ void VideoOutDriver::Flip(const Request& req) {
             FlipDone(req);
         }
     });
+    BbFreeze::NoteFlip(); // bbport: freeze watchdog (bbport_freeze.h)
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
 
