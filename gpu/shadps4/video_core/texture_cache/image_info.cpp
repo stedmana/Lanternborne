@@ -152,6 +152,13 @@ bool ImageInfo::IsCompatible(const ImageInfo& info) const {
            num_samples == info.num_samples && num_bits == info.num_bits;
 }
 
+std::array<u32, 6> ImageInfo::LayoutKey() const {
+    return {pitch, num_bits, num_samples, u32(tile_mode), u32(array_mode),
+            props.is_volume | props.is_tiled << 1 | props.is_pow2 << 2 | props.is_block << 3 |
+                props.is_depth << 4 | props.has_stencil << 5 | u32(bank_swizzle) << 8 |
+                u32(alt_tile) << 16};
+}
+
 void ImageInfo::UpdateSize() {
     guest_size = 0;
     micro_tiled_mips = 0;

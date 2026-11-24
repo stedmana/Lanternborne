@@ -56,6 +56,9 @@ struct ImageInfo {
     s32 SliceOf(const ImageInfo& info, s32 mip) const;
 
     bool IsCompatible(const ImageInfo& info) const;
+    /// Lantern Engine: the guest memory layout of the image's surface (pitch, texel size,
+    /// samples, tiling and the flags that change it), for comparisons of image descriptions.
+    std::array<u32, 6> LayoutKey() const;
     void UpdateSize();
     /// bbport texture quality: the image without its `skip` largest levels; level 0 is level `skip`
     /// of the guest's. The guest address and size stay (the detiler takes the full description).

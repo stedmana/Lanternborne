@@ -713,8 +713,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     auto& cached = find_image_cache[key_hash % find_image_cache.size()];
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
+    // Lantern Engine: the slot must still be allocated (a freed slot was returned), and the image
+    // must still cover the request's levels and layers with the same guest layout.
     const auto still_exact = [&] {
-        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id) {
+        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id ||
+            !slot_images.is_allocated(cached.image_id)) {
             return false;
         }
         const Image& image = slot_images[cached.image_id];
@@ -722,7 +725,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.guest_info.guest_address == info.guest_address &&
                image.guest_info.guest_size == info.guest_size &&
                image.guest_info.size == info.size &&
-               image.guest_info.pixel_format == info.pixel_format;
+               image.guest_info.pixel_format == info.pixel_format &&
+               image.guest_info.type == info.type &&
+               image.guest_info.resources.Contains(info.resources) &&
+               image.guest_info.LayoutKey() == info.LayoutKey();
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
@@ -730,15 +736,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
+        cached.layout_key == info.LayoutKey() &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
+        // Lantern Engine: the subresource's location adds to the view's own base (a memo hit
+        // overwrote it).
         if (cached.view_mip > 0) {
-            desc.view_info.range.base.level = cached.view_mip;
+            desc.view_info.range.base.level += cached.view_mip;
         }
         if (cached.view_slice > 0) {
-            desc.view_info.range.base.layer = cached.view_slice;
+            desc.view_info.range.base.layer += cached.view_slice;
         }
         AdjustView(image, desc.view_info);
         return cached.image_id;
@@ -843,12 +852,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     image.tick_accessed_last = scheduler.CurrentTick();
     TouchImage(image);
 
-    // If the image requested is a subresource of the image from cache record its location.
+    // If the image requested is a subresource of the image from cache record its location
+    // (added to the view's own base: Lantern Engine).
     if (view_mip > 0) {
-        desc.view_info.range.base.level = view_mip;
+        desc.view_info.range.base.level += view_mip;
     }
     if (view_slice > 0) {
-        desc.view_info.range.base.layer = view_slice;
+        desc.view_info.range.base.layer += view_slice;
     }
     AdjustView(image, desc.view_info);
 
@@ -862,6 +872,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .binding = desc.type,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
+        .layout_key = info.LayoutKey(),
         .generation = registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
         .view_mip = view_mip,

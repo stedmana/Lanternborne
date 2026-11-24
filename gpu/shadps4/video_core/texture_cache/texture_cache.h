@@ -537,6 +537,7 @@ private:
         BindingType binding{};
         u32 levels = 0;
         u32 layers = 0;
+        std::array<u32, 6> layout_key{}; ///< ImageInfo::LayoutKey of the request
         u64 generation = ~0ULL;
         ImageId image_id{};
         int view_mip = -1;
