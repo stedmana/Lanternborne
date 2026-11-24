@@ -21,6 +21,14 @@
 //   (r14d). liverpool.cpp checks every draw packet at that address against it (count, index address and type,
 //   targets, depth, viewport, programs, the user-data registers of sampled draws), and the rasterizer the draw's
 //   resources against GX's slots. A report every 10 s.
+// - Objects (Lantern gx_objects.cpp, BB_GX_OBJECTS=1; BB_GX_TEXTURES=1 also widens texture-cache images to whole GX
+//   textures, the memory part): entry slots at GX's 13 device creators, YEBIS's two texture creators and the swap
+//   chain's creator run the original through guest_cpu_call (Lantern's OriginalStub: a thread_local bypass lets the
+//   slot's second hit continue) and record the object it made; entry slots at the complete and deleting destructor of
+//   each of the seven object vtables record releases. Lantern points those vtable slots at host stubs instead: possible
+//   here too (guest_cpu_host_function gives a guest-callable address, and a host function may call the original
+//   through guest_cpu_call), but a slot needs no data write, also sees direct calls of a destructor, and keeps every
+//   hook of the part in the catalog. With the method slots the objects bound at each draw are checked against the table.
 #include "bbport_lantern_hooks_gx_native.h"
 #include "bbport_hook_sites.h"
 #include "gx/gx_objects.h"
@@ -186,6 +194,165 @@ const char* Install(int& no_slot) {
     return set == 3 ? "on" : set ? "partly installed" : "not installed";
 }
 } // namespace GnmDraws
+
+// ---- GX objects: creators, YEBIS, swap chain, destructors (Lantern Engine gx_objects.cpp) ----
+namespace Objects {
+namespace Gx = BbEngine::GxObjects;
+/// Lantern's entry checks (hook_entries.h): ... push rbx; sub rsp, 0x58 (kGxObjectsPushes58) and the like.
+constexpr std::array<u8, 17> Pushes58 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                         0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x58};
+constexpr std::array<u8, 17> Creator0 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                         0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x68};
+constexpr std::array<u8, 16> Creator1 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01, 0x00, 0x00};
+constexpr std::array<u8, 16> Creator2 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x28, 0x01, 0x00, 0x00};
+constexpr std::array<u8, 16> Creator3 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x58, 0x01, 0x00, 0x00};
+constexpr std::array<u8, 20> Yebis0 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                       0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x4d, 0x89, 0xcd};
+constexpr std::array<u8, 20> Yebis1 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                       0x41, 0x54, 0x53, 0x50, 0x4d, 0x89, 0xce, 0x45, 0x89, 0xc4};
+constexpr u64 SwapChain = 0x26d5e90;
+constexpr std::array<u8, 20> SwapChainEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                               0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x98, 0x01, 0x00, 0x00};
+struct Code {
+    const u8* bytes;
+    std::size_t length;
+};
+template <std::size_t N> constexpr Code Of(const std::array<u8, N>& a) {
+    return {a.data(), N};
+}
+/// The entry checks of Gx::kCreators, in its order.
+constexpr Code CreatorCode[Gx::kCreatorCount] = {Of(Pushes58), Of(Pushes58), Of(Pushes58), Of(Creator0), Of(Pushes58),
+                                                 Of(Pushes58), Of(Pushes58), Of(Creator1), Of(Creator2), Of(Creator2),
+                                                 Of(Creator3), Of(Creator2), Of(Creator2)};
+constexpr Code YebisCode[Gx::kYebisCreatorCount] = {Of(Yebis0), Of(Yebis1)};
+/// The destructors' first bytes (complete, deleting per vtable): the Buffer's complete one starts with
+/// lea rax, [rip + ...] (its base vtable), the others with push rbp; mov rbp, rsp; push ...
+constexpr std::array<u8, 7> BufferComplete = {0x48, 0x8d, 0x05, 0x59, 0x25, 0x1f, 0x03};
+constexpr std::array<u8, 7> PushRbx = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48};          // push rbx; push rax; mov rbx, rdi
+constexpr std::array<u8, 7> PushR14 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53};          // push r14; push rbx
+constexpr std::array<u8, 7> PushR15 = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41};          // push r15; push r14 ...
+constexpr Code DestructorCode[Gx::kVtableCount][2] = {
+    {Of(BufferComplete), Of(PushRbx)}, {Of(PushRbx), Of(PushRbx)}, {Of(PushRbx), Of(PushRbx)}, {Of(PushR14), Of(PushR15)},
+    {Of(PushR14), Of(PushR15)},        {Of(PushR14), Of(PushR15)}, {Of(PushR14), Of(PushR15)}};
+
+/// "Call the original" (Lantern's OriginalStub): a slot callback runs the function's own body by calling its entry
+/// through guest_cpu_call; the slot fires again there, sees this thread's bypass for that address and lets the
+/// original run (CONTINUE). The result goes back as the function's (RETURN, rax). The bypass is taken by the first
+/// re-entry, so a creator the original body calls (even the same one) is watched as usual.
+thread_local u64 bypass = 0;
+bool Bypassed(u64 site) {
+    if (bypass != site) return false;
+    bypass = 0;
+    return true;
+}
+/// Runs the original at `site` with the entry's arguments (six registers and `stack_args` from the guest stack).
+std::int64_t CallOriginal(u64 site, const GuestRegsEx* r, unsigned stack_args) {
+    std::uint64_t args[8] = {r->gpr[GUEST_RDI], r->gpr[GUEST_RSI], r->gpr[GUEST_RDX],
+                             r->gpr[GUEST_RCX], r->gpr[GUEST_R8],  r->gpr[GUEST_R9]};
+    // At the entry rsp points at the return address; the stack arguments follow it.
+    for (unsigned i = 0; i < stack_args && i < 2; ++i) {
+        std::memcpy(&args[6 + i], reinterpret_cast<const void*>(r->gpr[GUEST_RSP] + 8 + 8 * i), 8);
+    }
+    bypass = site;
+    const std::int64_t result = static_cast<std::int64_t>(guest_cpu_call(static_cast<std::uintptr_t>(site), 6 + stack_args, args));
+    bypass = 0; // (taken already, unless the slot did not fire)
+    return result;
+}
+
+/// A creator (rdi the device, rsi where the object goes, rdx its description, rcx CreateBuffer's initial data; a
+/// seventh argument on the stack): the original, then the object it made.
+template <std::size_t C> std::uint32_t OnCreate(void*, GuestRegsEx* r) {
+    const u64 site = image_base + Gx::kCreators[C].offset;
+    if (Bypassed(site)) return GUEST_HOOK_CONTINUE;
+    const std::int64_t result = CallOriginal(site, r, 1);
+    Gx::NoteCreated(C, result, r->gpr[GUEST_RSI], r->gpr[GUEST_RDX], r->gpr[GUEST_RCX]);
+    r->gpr[GUEST_RAX] = static_cast<u64>(result);
+    return GUEST_HOOK_RETURN;
+}
+/// YEBIS's texture creators (rcx the description, r9 where the texture goes; six arguments).
+template <std::size_t C> std::uint32_t OnYebisCreate(void*, GuestRegsEx* r) {
+    const u64 site = image_base + Gx::kYebisCreators[C];
+    if (Bypassed(site)) return GUEST_HOOK_CONTINUE;
+    const std::int64_t result = CallOriginal(site, r, 0);
+    Gx::NoteYebisCreated(C, result, r->gpr[GUEST_R9], r->gpr[GUEST_RCX]);
+    r->gpr[GUEST_RAX] = static_cast<u64>(result);
+    return GUEST_HOOK_RETURN;
+}
+/// The swap chain's creator (rdi the chain; seven arguments).
+std::uint32_t OnSwapChain(void*, GuestRegsEx* r) {
+    const u64 site = image_base + SwapChain;
+    if (Bypassed(site)) return GUEST_HOOK_CONTINUE;
+    const std::int64_t result = CallOriginal(site, r, 1);
+    Gx::NoteSwapChain(r->gpr[GUEST_RDI], result);
+    r->gpr[GUEST_RAX] = static_cast<u64>(result);
+    return GUEST_HOOK_RETURN;
+}
+/// A destructor (rdi the object): observed, then it runs.
+template <std::size_t V> std::uint32_t OnRelease(void*, GuestRegsEx* r) {
+    Gx::NoteRelease(V, r->gpr[GUEST_RDI]);
+    return GUEST_HOOK_CONTINUE;
+}
+
+template <std::size_t... I> constexpr std::array<GuestHookEx, sizeof...(I)> CreateCallbacks(std::index_sequence<I...>) {
+    return {OnCreate<I>...};
+}
+template <std::size_t... I> constexpr std::array<GuestHookEx, sizeof...(I)> YebisCallbacks(std::index_sequence<I...>) {
+    return {OnYebisCreate<I>...};
+}
+template <std::size_t... I> constexpr std::array<GuestHookEx, sizeof...(I)> ReleaseCallbacks(std::index_sequence<I...>) {
+    return {OnRelease<I>...};
+}
+
+struct Site {
+    u64 offset;
+    std::size_t slot_length;
+    GuestHookEx fn;
+};
+
+/// Every site of the part, checked: the creators, YEBIS's, the swap chain and both destructors of every vtable.
+/// Outside the catalog generator the vtables must hold those destructors (relocated: image + offset).
+const char* Install(int& no_slot, bool every_site) {
+    static constexpr auto creates = CreateCallbacks(std::make_index_sequence<Gx::kCreatorCount>{});
+    static constexpr auto yebis = YebisCallbacks(std::make_index_sequence<Gx::kYebisCreatorCount>{});
+    static constexpr auto releases = ReleaseCallbacks(std::make_index_sequence<Gx::kVtableCount>{});
+    std::array<Site, Gx::kCreatorCount + Gx::kYebisCreatorCount + 1 + 2 * Gx::kVtableCount> sites{};
+    std::size_t n = 0;
+    for (std::size_t c = 0; c < Gx::kCreatorCount; ++c) {
+        if (!Matches(Gx::kCreators[c].offset, CreatorCode[c].bytes, CreatorCode[c].length)) return "off (GX's creators are not 1.09's)";
+        sites[n++] = {Gx::kCreators[c].offset, 6, creates[c]};
+    }
+    for (std::size_t c = 0; c < Gx::kYebisCreatorCount; ++c) {
+        if (!Matches(Gx::kYebisCreators[c], YebisCode[c].bytes, YebisCode[c].length)) return "off (YEBIS's creators are not 1.09's)";
+        sites[n++] = {Gx::kYebisCreators[c], 6, yebis[c]};
+    }
+    if (!Matches(SwapChain, SwapChainEntry)) return "off (the swap chain's creator is not 1.09's)";
+    sites[n++] = {SwapChain, 6, OnSwapChain};
+    for (std::size_t v = 0; v < Gx::kVtableCount; ++v) {
+        const Gx::Vtable& t = Gx::kVtables[v];
+        if (!every_site) {
+            u64 slots[2];
+            if (t.offset + sizeof(slots) > image_size) return "off (GX's object tables are not 1.09's)";
+            std::memcpy(slots, reinterpret_cast<const void*>(image_base + t.offset), sizeof(slots));
+            if (slots[0] != image_base + t.complete || slots[1] != image_base + t.deleting) return "off (GX's object tables are not 1.09's)";
+        }
+        for (int d = 0; d < 2; ++d) {
+            const u64 at = d ? t.deleting : t.complete;
+            if (!Matches(at, DestructorCode[v][d].bytes, DestructorCode[v][d].length)) return "off (GX's destructors are not 1.09's)";
+            sites[n++] = {at, at == 0x216ce40 ? std::size_t(7) : std::size_t(4), releases[v]};
+        }
+    }
+    for (const Site& s : sites) {
+        if (!BbHookSites::Available(image_base + s.offset)) {
+            ++no_slot;
+            return "inactive (no hook slot)";
+        }
+    }
+    std::size_t set = 0;
+    for (const Site& s : sites) set += BbHookSites::Slot(image_base + s.offset, image_base, s.slot_length, s.fn, nullptr) ? 1 : 0;
+    // A creator without its slot only goes unseen (its objects count as unknown at draws); nothing breaks.
+    return set == sites.size() ? "on" : set ? "partly installed" : "not installed";
+}
+} // namespace Objects
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -200,14 +367,23 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     int no_slot = 0;
     const char ring = Switch("BB_RING_CONSTANTS");
     const bool want_ring = ring == '1' || ring == '2';
-    const char* pool = every_site || want_ring ? UploadPool::Install(no_slot) : "off";
     const bool want_trace = Switch("BB_GX_TRACE") == '1';
-    if (want_trace) BbEngine::GxTrace::Start(image_base); // before the hooks can call it
-    const char* methods = every_site || want_trace ? Methods::Install(no_slot) : "off";
+    const bool want_textures = Switch("BB_GX_TEXTURES") == '1';
+    const bool want_objects = want_textures || Switch("BB_GX_OBJECTS") == '1';
+    // (The game does not run yet: the table and the trace start after their hooks are set, before any can fire.)
+    const char* objects = every_site || want_objects ? Objects::Install(no_slot, every_site) : "off";
+    const bool objects_on = std::strcmp(objects, "on") == 0;
+    // The texture cache widens only with every creator watched; a partly watched table still counts.
+    if (want_objects && (objects_on || std::strcmp(objects, "partly installed") == 0)) {
+        BbEngine::GxObjects::Start(want_textures && objects_on, !want_trace);
+    }
+    if (want_trace) BbEngine::GxTrace::Start(image_base);
+    const char* pool = every_site || want_ring || want_objects ? UploadPool::Install(no_slot) : "off";
+    const char* methods = every_site || want_trace || want_objects ? Methods::Install(no_slot) : "off";
     const char* writers = every_site || want_trace ? GnmDraws::Install(no_slot) : "off";
-    std::printf("Lantern GX: upload pool %s (ring constants: BB_RING_CONSTANTS=%c); trace (BB_GX_TRACE=%c): GX methods %s, "
-                "Gnm draw writers %s%s\n",
-                pool, want_ring ? ring : '0', want_trace ? '1' : '0', methods, writers,
-                no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
+    std::printf("Lantern GX: upload pool %s (ring constants: BB_RING_CONSTANTS=%c); objects (BB_GX_OBJECTS / BB_GX_TEXTURES=%c) %s; "
+                "trace (BB_GX_TRACE=%c): GX methods %s, Gnm draw writers %s%s\n",
+                pool, want_ring ? ring : '0', want_textures && objects_on ? '1' : '0', objects, want_trace ? '1' : '0', methods,
+                writers, no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternGx
