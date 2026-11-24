@@ -1982,6 +1982,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             scene_targets->CleanupStaleEntries();
         }
         upscaler->OnDisplayPassStart(); // bbport: a scaled frame without UI (cinematics)
+        upscaler->OnDisplayPassHdr(regs.color_buffers[0].Address(), cb_descs[0].first); // Lantern S1-F92 native HDR
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();

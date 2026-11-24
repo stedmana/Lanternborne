@@ -7,6 +7,12 @@ layout (location = 0) in vec2 uv;
 layout (location = 0) out vec4 color;
 
 layout (binding = 0) uniform sampler2D texSampler;
+#ifdef HDR_NATIVE
+// bbport (Lantern Engine S1-F92 native mode, hdr10 == 2): the frame's gain map (hdr_native.comp:
+// how much brighter the game's own scene is where its tonemap compressed the highlights; 1 for
+// midtones, negative where the frame has UI, magnitude 1 there), filtered, over the whole frame.
+layout (binding = 1) uniform sampler2D gainMap;
+#endif
 
 layout (push_constant) uniform settings {
     float gamma;
@@ -80,7 +86,18 @@ void main() {
         vec3 sdr = pow(clamp(gamma(max(color_linear.rgb, vec3(0.0))), 0.0, 1.0), vec3(2.2));
         float peak_white = max(pp.peak / max(pp.paper_white, 1.0), 1.0);
         float white = max(mix(1.0, peak_white, clamp(pp.boost, 0.0, 1.0)), 1.0);
+#ifdef HDR_NATIVE
+        vec3 linear = ExpandHighlights(sdr, white);
+        if (pp.hdr10 == 2u) {
+            // The map keeps the brightest channel within the peak; filtering can step over it by
+            // a little. The UI (negative) keeps gain 1: paper white.
+            float g = textureLod(gainMap, uv, 0.0).r;
+            linear = min(sdr * max(abs(g), 1.0), vec3(peak_white));
+        }
+        vec3 nits = max(BT709_TO_BT2020 * linear, vec3(0.0)) * pp.paper_white;
+#else
         vec3 nits = max(BT709_TO_BT2020 * ExpandHighlights(sdr, white), vec3(0.0)) * pp.paper_white;
+#endif
         color = vec4(PqEncode(nits / 10000.0), 1.0);
     } else if (pp.hdr) {
         color = color_linear;

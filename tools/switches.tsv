@@ -82,6 +82,7 @@ BB_DIRECT_CAMERA	string	native
 BB_DIRECT_MEMORY_ACCESS	string	native
 BB_DIRECT_SEGMENT	bool	native
 BB_DISPLAY	string	native
+BB_DISPLAY_HDR10	string	shell,app
 BB_DISPLAY_HZ	float	native,app
 BB_DISPLAY_MODES_HZ	string	native,app
 BB_DLC	string	native
@@ -216,10 +217,11 @@ BB_GX_QUERY_GUARD	bool	native
 BB_GX_REGION_MB	string	native
 BB_GX_TEXTURES	string	native
 BB_GX_TRACE	string	native
-BB_HDR	string	native
+BB_HDR	string	native,shell
 BB_HDR_BOOST	string	native
+BB_HDR_MODE	string	native
 BB_HDR_PAPER_WHITE	string	native
-BB_HDR_PEAK	string	native,app
+BB_HDR_PEAK	string	native,shell,app
 BB_HEAP_HOOKS	bool	native
 BB_HEAP_SITES	bool	native
 BB_HEAP_SIZE	string	shell

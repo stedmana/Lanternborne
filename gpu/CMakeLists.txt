@@ -131,6 +131,14 @@ add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
 add_host_shader(gtao.frag gtao_frag)
 # bbport (Lantern Engine S1-F91): the game's motion blur with up to 16 adaptive samples.
 add_host_shader(native_motion_blur.frag native_motion_blur_frag MB_MAX_HALF_SAMPLES=8)
+# bbport (Lantern Engine S1-F92 native mode, BB_HDR_MODE=native): the gain map passes and the
+# HDR10 encode that applies it (post_process.frag with HDR_NATIVE; the plain one is unchanged).
+add_host_shader(hdr_native.comp hdr_native_luma_comp LUMA=1)
+add_host_shader(hdr_native.comp hdr_native_stats_comp STATS=1)
+add_host_shader(hdr_native.comp hdr_native_snapshot_comp STATS=1 SNAPSHOT=1)
+add_host_shader(hdr_native.comp hdr_native_exposure_comp EXPOSURE=1)
+add_host_shader(hdr_native.comp hdr_native_gain_comp GAIN=1)
+add_host_shader(post_process.frag post_process_native_frag HDR_NATIVE=1)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)

@@ -2014,6 +2014,8 @@ public final class MainActivity extends Activity {
             if (hdr==null) return;
             boolean hdr10=false;
             for (int type:hdr.getSupportedHdrTypes()) hdr10|=type==android.view.Display.HdrCapabilities.HDR_TYPE_HDR10;
+            // The HDR output setting (hdr_output) applies only on such a display (run-bionic.sh), and needs Android 10+.
+            if (hdr10 && Build.VERSION.SDK_INT>=29) extra.add("BB_DISPLAY_HDR10=1");
             float peak=hdr.getDesiredMaxLuminance();
             if (hdr10 && peak>=100 && peak<=4000) extra.add("BB_HDR_PEAK="+String.format(java.util.Locale.ROOT,"%.0f",peak));
         } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display HDR: "+e); }

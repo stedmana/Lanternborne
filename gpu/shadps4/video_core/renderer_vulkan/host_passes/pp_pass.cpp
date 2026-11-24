@@ -7,6 +7,8 @@
 #include "core/emulator_settings.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/post_process_frag.h"
+#include "video_core/host_shaders/post_process_native_frag.h"
+#include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -168,6 +170,50 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
                           std::span<const vk::PipelineShaderStageCreateInfo>{shaders_ci});
     pipeline = Check<"create post process pipeline">(std::move(pipeline_rv));
 
+    // bbport (Lantern Engine S1-F92): native HDR mode's encode, a second pipeline with the gain
+    // map at binding 1 (post_process.frag with HDR_NATIVE). Made only when the mode is
+    // requested (BB_HDR=1 BB_HDR_MODE=native): otherwise nothing here changes.
+    native_pipeline.reset();
+    native_pipeline_layout.reset();
+    native_desc_set_layout.reset();
+    if (HdrNative::Requested()) {
+        const std::array native_bindings{
+            bindings[0],
+            vk::DescriptorSetLayoutBinding{
+                .binding = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            },
+        };
+        native_desc_set_layout = Check<"create pp native descriptor set layout">(
+            device.createDescriptorSetLayoutUnique({
+                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+                .bindingCount = static_cast<u32>(native_bindings.size()),
+                .pBindings = native_bindings.data(),
+            }));
+        native_pipeline_layout = Check<"create pp native pipeline layout">(
+            device.createPipelineLayoutUnique({
+                .setLayoutCount = 1U,
+                .pSetLayouts = &*native_desc_set_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &push_constants,
+            }));
+        const auto native_fs = CompileSPV(POST_PROCESS_NATIVE_FRAG, device);
+        ASSERT(native_fs);
+        SetObjectName(device, native_fs, "post_process.frag (HDR native)");
+        auto native_stages = shaders_ci;
+        native_stages[1].module = native_fs;
+        auto native_info = pipeline_info;
+        native_info.pStages = native_stages.data();
+        native_info.layout = *native_pipeline_layout;
+        auto native_rv = device.createGraphicsPipelineUnique({}, native_info);
+        ReportPipelineFailure("post_process (HDR native)", native_rv.result,
+                              std::span<const vk::PipelineShaderStageCreateInfo>{native_stages});
+        native_pipeline = Check<"create post process native pipeline">(std::move(native_rv));
+        device.destroyShaderModule(native_fs);
+    }
+
     // Once pipeline is compiled, we don't need the shader module anymore
     device.destroyShaderModule(vs_module);
     device.destroyShaderModule(fs_module);
@@ -184,7 +230,14 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
 }
 
 void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
-                                vk::Extent2D input_size, Frame& frame, Settings settings) {
+                                vk::Extent2D input_size, Frame& frame, Settings settings,
+                                vk::ImageView gain) {
+    // bbport (native HDR): the gain map variant only with a map and its pipeline; else the
+    // plain pass, never told about a map (hdr10 2 is expand mode to it).
+    const bool native = gain && native_pipeline && settings.hdr10 == 2;
+    if (!native && settings.hdr10 == 2) {
+        settings.hdr10 = 1;
+    }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -222,6 +275,11 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
+    const vk::DescriptorImageInfo gain_info{
+        .sampler = *sampler,
+        .imageView = gain,
+        .imageLayout = vk::ImageLayout::eGeneral,
+    };
     const std::array set_writes{
         vk::WriteDescriptorSet{
             .dstSet = VK_NULL_HANDLE,
@@ -231,9 +289,30 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
             .pImageInfo = &image_info,
         },
+        vk::WriteDescriptorSet{
+            .dstSet = VK_NULL_HANDLE,
+            .dstBinding = 1,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .pImageInfo = &gain_info,
+        },
     };
+    const vk::PipelineLayout layout = native ? *native_pipeline_layout : *pipeline_layout;
 
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+    if (native) {
+        // The gain map was written by a compute pass on the draw scheduler's queue (its own
+        // barrier there makes it visible to fragment shaders); this one orders it again
+        // against anything recorded in between.
+        const vk::MemoryBarrier2 gain_ready{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &gain_ready});
+    }
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, native ? *native_pipeline : *pipeline);
 
     const std::array viewports = {
         vk::Viewport{
@@ -252,8 +331,10 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                              },
                          });
 
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
-    cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
+                                vk::ArrayProxy<const vk::WriteDescriptorSet>(native ? 2u : 1u,
+                                                                             set_writes.data()));
+    cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
 
     cmdbuf.beginRendering(rendering_info);

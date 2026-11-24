@@ -13,6 +13,7 @@
 #include "core/libraries/videoout/buffer.h"
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+#include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #ifdef __ANDROID__
 #include "video_core/renderer_vulkan/vk_lsfg.h"
@@ -44,6 +45,11 @@ struct Frame {
     bool is_hdr{false};
     u8 id{};
     u64 latency_id{}; ///< bbport: BB_LSFG_LATENCY record of the game frame (vk_frame_latency.h), 0: none
+    /// bbport (Lantern Engine S1-F92, native HDR): the gain map of the display buffer this frame
+    /// shows, made at its display pass (TemporalUpscaler::TakeHdrGainMap); `hdr_native` while it
+    /// belongs to this frame. Kept with the frame until it is used again (its fence waited).
+    std::unique_ptr<HdrGainMap> hdr_gain;
+    bool hdr_native{false};
 };
 
 enum SchedulerType {
@@ -173,6 +179,13 @@ private:
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     std::mutex passes_mutex; ///< bbport: the passes are recorded on the recording threads
+    /// bbport (Lantern Engine S1-F92): native HDR mode: logs when frames start or stop having a
+    /// gain map (at most every 5 s, with the switches in between). PrepareFrame's thread.
+    void LogHdrNative(bool has_map);
+    int hdr_native_state = -1;  ///< the last frame had a gain map (1) or not (0)
+    int hdr_logged_native = -1; ///< ... as last logged
+    u32 hdr_native_switches = 0;
+    std::chrono::steady_clock::time_point hdr_next_log{};
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
     std::deque<u64> recent_frame_ticks; ///< bbport: BB_FRAMES_AHEAD bound (PrepareFrame)

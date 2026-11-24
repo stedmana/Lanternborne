@@ -53,6 +53,19 @@ final class SettingsDialog {
         }
         return new int[]{Math.max(w,h),Math.min(w,h)};
     }
+    /** The display reports HDR10 (Display.getHdrCapabilities) and the app can tag the game's frames so (Android 10+:
+     *  ASurfaceTransaction_setBufferDataSpace, bbpresent.c): the HDR output setting is offered (Lantern Engine S1-F92).
+     *  MainActivity.addHdrPeak tells run-bionic.sh the same (BB_DISPLAY_HDR10). */
+    static boolean hdr10Display(Activity activity) {
+        if (android.os.Build.VERSION.SDK_INT<29) return false;
+        try {
+            android.view.Display display=android.os.Build.VERSION.SDK_INT>=30 ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+            android.view.Display.HdrCapabilities hdr=display==null ? null : display.getHdrCapabilities();
+            if (hdr==null) return false;
+            for (int type:hdr.getSupportedHdrTypes()) if (type==android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) return true;
+        } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display HDR: "+e); }
+        return false;
+    }
     /** The aspect (width/height) of an aspect_ratio value on a display; missing: auto; unknown values: 16:9. */
     static double aspectOf(String value,int[] display) {
         if (value==null || value.isEmpty()) value="auto";
@@ -208,7 +221,7 @@ final class SettingsDialog {
     static {
         MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
         MISSING.put("sprint_at_once","0"); MISSING.put("messenger_skins","0"); MISSING.put("all_languages","0");
-        MISSING.put("old_hunters_edition","0");
+        MISSING.put("old_hunters_edition","0"); MISSING.put("hdr_output","0");
         for (String[] c:LANTERN_CHOICES) MISSING.put(c[0],c[2]);
     }
     /** The choice of a LANTERN_CHOICES row that holds `value` (compared as numbers: "1.00" is "1"), else the game's own. */
@@ -455,6 +468,17 @@ final class SettingsDialog {
         box.addView(sharpness);
         sharpen.setOnCheckedChangeListener((b,on) -> sharpness.setEnabled(on)); sharpness.setEnabled(sharpen.isChecked());
         final Switch fps=toggle(box,"Show FPS","1".equals(get("show_fps","0")));
+        // HDR output (Lantern Engine S1-F92; run-bionic.sh: hdr_output=1 is BB_HDR=1 while the display reports HDR10).
+        // Offered only on such a display; elsewhere it shows off, locked, and Apply leaves the saved value alone.
+        final boolean hdrDisplay=hdr10Display(activity);
+        final Switch hdr=toggle(box,"HDR output (HDR10, experimental)",hdrDisplay && "1".equals(get("hdr_output","0")));
+        hdr.setEnabled(hdrDisplay);
+        TextView hdrNote=new TextView(activity); hdrNote.setTextSize(13); hdrNote.setAlpha(0.7f);
+        hdrNote.setText(hdrDisplay
+            ? "Highlights (lamps, fire, the moon) brighter than white on this HDR screen; the rest looks as in SDR. "
+              +"Not with Lossless Scaling frame generation (the game then stays SDR)."
+            : "This screen does not report HDR10, or Android is older than 10.");
+        box.addView(hdrNote);
 
         heading(box,"FPS limit");
         final RadioGroup fpsLimit=choices(box,FPS_NAMES,indexOf(FPS_VALUES,get("fps_limit","30"),0));
@@ -623,6 +647,7 @@ final class SettingsDialog {
                 changed.put("sharpen",sharpen.isChecked() ? "1" : "0");
                 changed.put("sharpness",String.format(Locale.ROOT,"%.2f",sharpness.getProgress()/100f));
                 changed.put("show_fps",fps.isChecked() ? "1" : "0");
+                if (hdrDisplay) changed.put("hdr_output",hdr.isChecked() ? "1" : "0");
                 for (int i=0;i<EFFECTS.length;++i) changed.put(EFFECTS[i][0],effects[i].isChecked() ? "1" : "0");
                 changed.put("model_lod",LOD_VALUES[Math.max(0,checkedIndex(lods))]);
                 changed.put("shadow_distance",SHADOW_VALUES[Math.max(0,checkedIndex(shadows))]);
