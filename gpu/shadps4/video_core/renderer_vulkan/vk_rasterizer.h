@@ -188,9 +188,19 @@ public:
     void WaitDeferredSignals() {
         scheduler.WaitDeferredSignals();
     }
+    /// bbport (S1-F38): WaitDeferredSignals for a CPU write of the command processor, only for
+    /// the fences it must follow (Scheduler::WaitDeferredSignalsFor, BB_FENCE_ORDER).
+    void WaitDeferredSignalsFor(VAddr address, u64 size, VAddr src = 0, u64 src_size = 0) {
+        scheduler.WaitDeferredSignalsFor(address, size, src, src_size);
+    }
+    /// bbport (S1-F38): stage A met a WaitRegMem through a fence still deferred: the CPU writes
+    /// after it follow every signal issued before it (in stream order, on the recording thread).
+    void NoteFenceBarrier();
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
-    void SignalAfterHostCopies(std::function<void()> signal) {
-        scheduler.SignalAfterHostCopies(std::move(signal));
+    /// `label`, `label_size`: the guest memory the signal writes (an EOP label); none: a signal
+    /// later guest-visible writes must not overtake at all (WaitDeferredSignalsFor, S1-F38).
+    void SignalAfterHostCopies(std::function<void()> signal, VAddr label = 0, u32 label_size = 0) {
+        scheduler.SignalAfterHostCopies(std::move(signal), label, label_size);
     }
     /// bbport BB_HONEST_LABELS=1: runs `signal` once the GPU has finished every command recorded
     /// before this call (the submission of the current tick), in call order, on a thread that

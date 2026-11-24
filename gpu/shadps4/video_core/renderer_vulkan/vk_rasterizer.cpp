@@ -407,6 +407,15 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     return true;
 }
 
+void Rasterizer::NoteFenceBarrier() {
+    if (!Scheduler::FenceOrderScoped()) {
+        return;
+    }
+    static constexpr u8 none = 0;
+    RunInOrder([](Rasterizer& self, const u8*) { self.scheduler.NoteSignalBarrier(); }, &none,
+               0, BbToggle::PipelinedTasks, false);
+}
+
 bool Rasterizer::PipeSignals() const {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_PIPE_SIGNALS");

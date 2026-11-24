@@ -848,7 +848,7 @@ namespace {
 BbWait::Event deferred_signals_event;
 } // namespace
 
-void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+void Scheduler::SignalAfterHostCopies(std::function<void()> signal, u64 label, u32 label_size) {
     // A direct segment queues it too: signals queued before it must not be overtaken.
     if (!IsRecordingDeferred() && !direct_segment) {
         WaitHostCopies();
@@ -856,7 +856,8 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+    const u64 seq = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed) + 1;
+    NoteDeferredLabel(label, label_size, seq);
     RecordOrdered([signal = std::move(signal), done = deferred_signals_done]() mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
@@ -887,7 +888,79 @@ void Scheduler::ReleaseHeldSignals() {
 }
 
 void Scheduler::WaitDeferredSignals() {
+    WaitDeferredSignalsUpTo(deferred_signals_issued.load(std::memory_order_relaxed));
+}
+
+bool Scheduler::FenceOrderScoped() {
+    static const bool on = [] {
+        // bbport (S1-F38): Android default all (every deferred signal before a CPU write);
+        // BB_FENCE_ORDER=ordered waits only for the ones the hardware would have written first.
+        const char* env = std::getenv("BB_FENCE_ORDER");
+        const bool ordered = env && std::strcmp(env, "ordered") == 0;
+        if (ordered) {
+            std::printf("GPU: WriteData and DMA wait only for the fences the command processor "
+                        "would have written before them (BB_FENCE_ORDER=ordered)\n");
+        }
+        return ordered;
+    }();
+    return on;
+}
+
+void Scheduler::WaitDeferredSignalsFor(u64 address, u64 size, u64 src, u64 src_size) {
+    if (!FenceOrderScoped()) {
+        WaitDeferredSignals();
+        return;
+    }
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
+    const u64 done = deferred_signals_done->load(std::memory_order_acquire);
+    if (done >= issued) {
+        return;
+    }
+    // Signals complete in the order they were issued (RecordOrdered, BbCopy::AfterCopies keep
+    // it): waiting for the newest one needed covers the ones before it.
+    u64 need = std::min(signal_barrier.load(std::memory_order_relaxed), issued);
+    need = std::max(need, NewestLabelOverlap(done, address, size));
+    if (src_size != 0) {
+        need = std::max(need, NewestLabelOverlap(done, src, src_size));
+    }
+    if (need <= done) {
+        return;
+    }
+    WaitDeferredSignalsUpTo(need);
+}
+
+void Scheduler::NoteDeferredLabel(u64 label, u32 label_size, u64 seq) {
+    if (label_size == 0) {
+        // Not a label write (GPU idle, an interrupt, a GDS store): nothing may overtake it.
+        signal_barrier.store(seq, std::memory_order_relaxed);
+        return;
+    }
+    auto& entry = deferred_labels[deferred_label_count++ % DeferredLabels];
+    deferred_label_lost = std::max(deferred_label_lost, entry.seq);
+    entry = {label, label_size, seq};
+}
+
+u64 Scheduler::NewestLabelOverlap(u64 done, u64 address, u64 size) const {
+    if (size == 0) {
+        return 0;
+    }
+    // An entry overwritten while its signal may still be pending counts as overlapping.
+    u64 newest = deferred_label_lost > done ? deferred_label_lost : 0;
+    const u64 count = std::min<u64>(deferred_label_count, DeferredLabels);
+    for (u64 i = 0; i < count; ++i) {
+        const auto& entry = deferred_labels[(deferred_label_count - 1 - i) % DeferredLabels];
+        if (entry.seq <= done) {
+            break; // this one and the older ones are written
+        }
+        if (entry.address < address + size && address < entry.address + entry.size) {
+            newest = std::max(newest, entry.seq);
+        }
+    }
+    return newest;
+}
+
+void Scheduler::WaitDeferredSignalsUpTo(u64 need) {
+    const u64 issued = need;
     if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;

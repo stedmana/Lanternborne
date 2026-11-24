@@ -980,6 +980,24 @@ public:
         return held_signals;
     }
 
+    /// bbport (Lantern Engine, S1-F38) BB_FENCE_ORDER=ordered (Android default: all, the full
+    /// WaitDeferredSignals): a CPU write of the command processor (WriteData, DMA, the stand-in
+    /// occlusion counts) into [address, address + size), reading [src, src + src_size), waits
+    /// only for the deferred signals the hardware would have written before it: those issued
+    /// before the last point the command processor waited for a fence still deferred
+    /// (NoteSignalBarrier), signals without a known label, and the fences writing the same
+    /// memory. On the PS4 the command processor runs WRITE_DATA when it reaches it and an EOP
+    /// label lands at the end of the pipe, later, unless a WAIT_REG_MEM on it came in between.
+    void WaitDeferredSignalsFor(u64 address, u64 size, u64 src = 0, u64 src_size = 0);
+    /// Records the point where the command processor waited for a fence that is still deferred
+    /// (a WaitRegMem met through Liverpool::PendingFenceValue): writes after it follow every
+    /// signal issued so far. Producer thread, in stream order.
+    void NoteSignalBarrier() {
+        signal_barrier.store(deferred_signals_issued.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+    }
+    [[nodiscard]] static bool FenceOrderScoped();
+
     /// The draw just recorded read (or wrote) [offset, offset + size) of `buffer`.
     void NoteDrawBuffer(const void* buffer, u64 offset, u64 size, bool write) {
         if (hoist_open && size != 0) {
@@ -1082,7 +1100,8 @@ public:
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
     /// waiting here: the recording thread reaches it after the copies queued before it and hands
     /// it to the copy threads' completion (BbCopy::AfterCopies).
-    void SignalAfterHostCopies(std::function<void()> signal);
+    void SignalAfterHostCopies(std::function<void()> signal, u64 label = 0,
+                               u32 label_size = 0);
 
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader
     /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
@@ -1427,6 +1446,22 @@ private:
     u64 host_copy_sources_done = 0;  ///< notes up to this one are copied
     u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
+    /// bbport (S1-F38, WaitDeferredSignalsFor): signals issued before the last command processor
+    /// wait on a deferred fence, and the labels of the latest deferred signals (producer thread).
+    std::atomic<u64> signal_barrier{0};
+    struct DeferredLabel {
+        u64 address = 0;
+        u32 size = 0;
+        u64 seq = 0;
+    };
+    static constexpr u32 DeferredLabels = 256;
+    std::array<DeferredLabel, DeferredLabels> deferred_labels{};
+    u64 deferred_label_count = 0;
+    u64 deferred_label_lost = 0; ///< the newest signal whose entry was overwritten
+    /// `label_size` 0: not a label write (GPU idle, an interrupt): nothing may overtake it.
+    void NoteDeferredLabel(u64 label, u32 label_size, u64 seq);
+    [[nodiscard]] u64 NewestLabelOverlap(u64 done, u64 address, u64 size) const;
+    void WaitDeferredSignalsUpTo(u64 need);
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =

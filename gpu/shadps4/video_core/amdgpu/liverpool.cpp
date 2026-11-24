@@ -572,7 +572,25 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     } else if (Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.
-        rasterizer.SignalAfterHostCopies([eop, seq] { SignalEop(eop, seq); });
+        // bbport (Lantern Engine, S1-F38): the label it writes, for the writes that may not
+        // overtake it (BB_FENCE_ORDER=ordered); an interrupt or no label: nothing may.
+        u32 label_size = 0;
+        if (eop.int_sel.Value() == InterruptSelect::None) {
+            switch (eop.data_sel.Value()) {
+            case DataSelect::Data32Low:
+                label_size = sizeof(u32);
+                break;
+            case DataSelect::Data64:
+            case DataSelect::GpuClock64:
+            case DataSelect::PerfCounter:
+                label_size = sizeof(u64);
+                break;
+            default:
+                break;
+            }
+        }
+        rasterizer.SignalAfterHostCopies([eop, seq] { SignalEop(eop, seq); },
+                                         reinterpret_cast<VAddr>(eop.Address<u8>()), label_size);
     } else {
         // Labels are written in order: not before the ones deferred to the recording thread.
         rasterizer.WaitHostCopies();
@@ -611,7 +629,12 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     if ((dma_data->dst_sel == DmaDataDst::Memory || dma_data->dst_sel == DmaDataDst::MemoryUsingL2) &&
         rasterizer.DmaMayWriteOnCpu(dma_data->DstAddress<VAddr>(), dma_data->NumBytes())) {
         rasterizer.WaitHostCopiesFor(dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
-        rasterizer.WaitDeferredSignals();
+        // bbport (S1-F38): only the fences it must follow with BB_FENCE_ORDER=ordered.
+        const bool reads_memory = dma_data->src_sel == DmaDataSrc::Memory ||
+                                  dma_data->src_sel == DmaDataSrc::MemoryUsingL2;
+        rasterizer.WaitDeferredSignalsFor(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(),
+                                          reads_memory ? dma_data->SrcAddress<VAddr>() : 0,
+                                          reads_memory ? dma_data->NumBytes() : 0);
     }
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
@@ -700,7 +723,7 @@ void WriteZpassCounters(Vulkan::Rasterizer* rasterizer, const ZpassDump& dump, b
         }
         if (!waited) {
             rasterizer->WaitHostCopiesFor(dump.address, size);
-            rasterizer->WaitDeferredSignals();
+            rasterizer->WaitDeferredSignalsFor(dump.address, size);
             waited = true;
         }
         StoreLabel(results, dump.value, sizeof(dump.value));
@@ -779,7 +802,9 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // the guest sees.
     rasterizer.WaitHostCopiesFor(write_data->Address<VAddr>(),
                                  (header->type3.count.Value() - 2) * sizeof(u32));
-    rasterizer.WaitDeferredSignals();
+    // bbport (S1-F38): only the fences it must follow with BB_FENCE_ORDER=ordered.
+    rasterizer.WaitDeferredSignalsFor(write_data->Address<VAddr>(),
+                                      (header->type3.count.Value() - 2) * sizeof(u32));
     BbFreeCheck::Check(write_data->Address<u64>(), (header->type3.count.Value() - 2) * sizeof(u32),
                        write_data->data, BbFreeCheck::WriteData);
     BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
@@ -2380,6 +2405,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                wait_reg_mem->TestValue(value)) {
                     if (dcb_stats) {
                         ++g_dcb_stats.wait_outcome[1];
+                    }
+                    // bbport (S1-F38): the command processor would wait here for that fence:
+                    // CPU writes after this point follow it (BB_FENCE_ORDER=ordered).
+                    if (rasterizer) {
+                        rasterizer->NoteFenceBarrier();
                     }
                     // bbport: no hot_epoch bump here: the value is a GPU-side fence, not a CPU store.
                     break;
