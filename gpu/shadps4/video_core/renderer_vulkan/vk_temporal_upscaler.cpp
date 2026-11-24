@@ -478,6 +478,7 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_upscaler = upscaler;
     last_active = active;
     last_jitter = jitter_on;
+    NoteResolvedFrame(active);
     dispatched_last_frame = false;
 
     // Diagnostics BB_UI_TRACE=1: the draws of frames that ended without the output-size UI
@@ -502,8 +503,9 @@ bool TemporalUpscaler::OnFrameStart() {
     snapshot_taken = false;
     opaque_valid = false;
     mask_ready = false;
-    // Halton(2, 3); the menu or toggle 1 << 25 disables it.
-    if (!jitter_on) {
+    // Halton(2, 3); the menu or toggle 1 << 25 disables it. Lantern Engine: also off while the
+    // upscaler has not run for kUnresolvedFramesBeforeNative frames (UpscalerSkips).
+    if (!jitter_on || !UpscalerSkips::TemporalInputs(unresolved_frames)) {
         jitter = {};
         return changed;
     }
@@ -514,6 +516,45 @@ bool TemporalUpscaler::OnFrameStart() {
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
     return changed;
+}
+
+void TemporalUpscaler::NoteResolvedFrame(bool active) {
+    const bool resolved = dispatched_last_frame;
+    const auto path = resolved ? UpscalerSkips::Path::Upscaled : frame_path;
+    const auto reason = resolved ? UpscalerSkips::Reason::Upscaled : frame_reason;
+    frame_path = UpscalerSkips::Path::None;
+    frame_reason = UpscalerSkips::Reason::NoUiDraw;
+    const u32 before = unresolved_frames;
+    unresolved_frames = UpscalerSkips::NextUnresolved(unresolved_frames, resolved);
+    if (!active) {
+        return;
+    }
+    // Lantern reports this once per load end (BbEngine::Loading); Android has no loading-screen
+    // flag in this layer, so the frame count alone decides, reported at most a few times.
+    if (before + 1 == UpscalerSkips::kUnresolvedFramesBeforeNative &&
+        unresolved_frames == UpscalerSkips::kUnresolvedFramesBeforeNative) {
+        static u32 told = 0;
+        if (told++ < 8) {
+            std::printf("Upscaler: %s has not run for %u frames (%s, %s); scene LOD bias 0 and no "
+                        "jitter until it runs\n",
+                        BbSettings::UpscalerName(applied_upscaler),
+                        UpscalerSkips::kUnresolvedFramesBeforeNative,
+                        path == UpscalerSkips::Path::Copy ? "copy" : "none",
+                        UpscalerSkips::ReasonName(reason));
+        }
+    }
+    if (!BbStats::enabled) {
+        return;
+    }
+    path_window.Add(path, reason);
+    if (const auto now = std::chrono::steady_clock::now();
+        now - path_window_start >= std::chrono::seconds(5)) {
+        std::printf("Upscaler frames: %s\n",
+                    UpscalerSkips::Describe(BbSettings::UpscalerName(applied_upscaler), path_window)
+                        .c_str());
+        path_window = {};
+        path_window_start = now;
+    }
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
@@ -1544,6 +1585,8 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
+    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips).
+    if (!UpscalerSkips::TemporalInputs(unresolved_frames)) return 0.0f;
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
@@ -1613,9 +1656,18 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
          image.info.pixel_format == vk::Format::eR8G8B8A8Srgb) &&
         RenderTarget(image.info.size.width, image.info.size.height) &&
         !FrameCapture::IsDisplayBuffer(image.info.guest_address);
-    switch (UiComposition::Choose(Scaled(), ui_draw,
-                                  camera_motion.Ready() && ldr_target == color,
-                                  Active() && !failed)) {
+    const bool temporal_ready = Active() && !failed;
+    const auto background = UiComposition::Choose(
+        Scaled(), ui_draw, camera_motion.Ready() && ldr_target == color, temporal_ready);
+    if (background != UiComposition::Background::None) {
+        // Lantern Engine: why this frame is not upscaled, if it is not (NoteResolvedFrame).
+        frame_path = UpscalerSkips::Path::Copy;
+        frame_reason = background == UiComposition::Background::Temporal
+                           ? UpscalerSkips::Reason::NotDispatched
+                           : UpscalerSkips::CopyReason(temporal_ready, bool(ldr_target),
+                                                       ldr_target == color, camera_motion.Ready());
+    }
+    switch (background) {
     case UiComposition::Background::None:
         return;
     case UiComposition::Background::Temporal:
@@ -1867,6 +1919,7 @@ void TemporalUpscaler::RunScaled() {
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
     if (depth.info.size.width != iw || depth.info.size.height != ih || w > ow || h > oh) {
+        frame_reason = UpscalerSkips::Reason::SizeMismatch;
         return;
     }
     if (!EnsureResources(w, h, ow, oh, false)) {

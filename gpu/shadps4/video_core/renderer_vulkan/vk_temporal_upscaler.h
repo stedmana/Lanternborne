@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/renderer_vulkan/vk_gsr2.h"
+#include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/texture_cache/image.h"
 
 struct FfxVkFsr3_3_1_6FrameGenerationContext;
@@ -229,6 +230,16 @@ private:
     bool snapshot_taken = false;
     bool opaque_valid = false;
     bool mask_ready = false;
+    /// Lantern Engine: frames in a row the upscaler did not run (UpscalerSkips::NextUnresolved).
+    /// From kUnresolvedFramesBeforeNative on, the scene LOD bias goes back to 0 and jitter is
+    /// off until it runs again (no blurry or shimmering frames while it is skipped, e.g. after a
+    /// load). Why frames were skipped is reported with BB_FRAME_STATS=1.
+    u32 unresolved_frames = 0;
+    UpscalerSkips::Path frame_path = UpscalerSkips::Path::None;
+    UpscalerSkips::Reason frame_reason = UpscalerSkips::Reason::NoUiDraw;
+    UpscalerSkips::Window path_window{};
+    std::chrono::steady_clock::time_point path_window_start = std::chrono::steady_clock::now();
+    void NoteResolvedFrame(bool active);
     std::array<float, 2> jitter{};
     u32 jitter_index = 0;
     bool reset = true;
