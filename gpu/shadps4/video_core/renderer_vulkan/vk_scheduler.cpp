@@ -27,11 +27,62 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_submit_result.h"
 #include "bbport_threads.h"
 
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
+
+// bbport (Lantern Engine, S1-F24): queue-submit failures. Out of memory waits for the last
+// submission and retries once; anything else, or a second failure, stops the port with a
+// report (exit code 23) instead of carrying on with a tick the GPU will never signal.
+std::atomic<u32>& SubmitResult::EngineReports() {
+    static std::atomic<u32> reports{0};
+    return reports;
+}
+
+void SubmitResult::EngineSink::DeviceLost(Site site) {
+    Breadcrumbs::ReportDeviceLost(SiteName(site));
+}
+
+void SubmitResult::EngineSink::Report(Site site, Outcome outcome, std::int32_t code) {
+    LOG_CRITICAL(Render_Vulkan,
+                 "GPU {} failed: {} ({}, VkResult {}): the engine stops (exit code {}); the GPU "
+                 "did not take this work, and everything waiting for it would never finish",
+                 SiteName(site), vk::to_string(static_cast<vk::Result>(code)),
+                 OutcomeName(outcome), code, kStopExitCode);
+}
+
+SubmitResult::RetryCounters& SubmitResult::EngineRetries() {
+    static RetryCounters counters;
+    return counters;
+}
+
+void SubmitResult::EngineSink::Retry(Site site, Outcome first, Relief relief, std::int32_t code,
+                                     const RetryCounters& counters) {
+    const char* what =
+        relief == Relief::Stuck ? "the GPU did not finish its work in 2 s, not retried"
+        : relief != Relief::Relieved ? "waiting for the GPU failed, not retried"
+        : code == kSuccess
+            ? "waited for the GPU to finish its work, retried once: submitted"
+            : "waited for the GPU to finish its work, retried once: failed again";
+    LOG_WARNING(Render_Vulkan,
+                "GPU {} {} (BB_SUBMIT_OOM_RETRY): {}; retries {}, recovered {} (lines after {} "
+                "not printed)",
+                SiteName(site), OutcomeName(first), what,
+                counters.retries.load(std::memory_order_relaxed),
+                counters.recovered.load(std::memory_order_relaxed), kMaxRetryLines);
+}
+
+void SubmitResult::EngineSink::Stuck(Site site) {
+    Breadcrumbs::ReportStuck(SiteName(site));
+}
+
+void SubmitResult::EngineSink::Stop(Site, Outcome) {
+    assert_fail_impl(); // Android (shim/common/assert.cpp): flushes and exits with code 23
+    std::_Exit(kStopExitCode);
+}
 
 namespace {
 // bbport: ProducerScope state of this thread: the producer function it is in (any scheduler).
@@ -158,6 +209,11 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         if (async_submit) {
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }
+    }
+    // bbport BB_SUBMIT_OOM_RETRY (default on; 0: off): out of memory at a queue submit waits
+    // for the last submission and retries once (Lantern Engine, S1-F24).
+    if (const char* retry = std::getenv("BB_SUBMIT_OOM_RETRY")) {
+        oom_retry = retry[0] != '0';
     }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
@@ -1497,6 +1553,26 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 #endif
 }
 
+SubmitResult::Relief Scheduler::RelieveSubmitMemory() {
+    return SubmitResult::Relieve(
+        submitted_tick.load(std::memory_order_acquire),
+        [this](u64 tick) {
+            const vk::Semaphore timeline = work_semaphore.Handle();
+            const vk::SemaphoreWaitInfo wait_info = {
+                .semaphoreCount = 1,
+                .pSemaphores = &timeline,
+                .pValues = &tick,
+            };
+            const vk::Result result =
+                instance.GetDevice().waitSemaphores(&wait_info, SubmitResult::kReliefWaitNs);
+            if (result == vk::Result::eSuccess) {
+                work_semaphore.Refresh();
+            }
+            return static_cast<std::int32_t>(result);
+        },
+        SubmitResult::EngineRetries());
+}
+
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
     if (async_submit) {
@@ -1579,16 +1655,24 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pSignalSemaphores = info.signal_semas.data(),
     };
 
-    for (auto& operation : info.before_submit) {
-        operation();
+    SubmitResult::EngineSink sink;
+    SubmitResult::Recovery recovery{oom_retry, static_cast<bool>(info.fence),
+                                    SubmitResult::EngineRetries(),
+                                    [this] { return RelieveSubmitMemory(); }};
+    const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
+        info.before_submit, SubmitResult::Site::QueueSubmit,
+        [&](SubmitResult::Attempt attempt) {
+            if (attempt == SubmitResult::Attempt::First) {
+                ImGui::Core::TextureManager::Submit();
+            }
+            const vk::Result result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+            NoteSubmission(signal_value, info, result);
+            return static_cast<std::int32_t>(result);
+        },
+        recovery, SubmitResult::EngineReports(), sink);
+    if (outcome != SubmitResult::Outcome::Submitted) {
+        return; // not reached: the sink stops the port
     }
-    ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    NoteSubmission(signal_value, info, submit_result);
-    if (submit_result == vk::Result::eErrorDeviceLost) {
-        Breadcrumbs::ReportDeviceLost("submit");
-    }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     submitted_tick.store(signal_value, std::memory_order_release);
     submitted_tick.notify_all();
 
@@ -1663,15 +1747,22 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         };
         {
             std::scoped_lock lk{submit_mutex};
-            for (auto& operation : info.before_submit) {
-                operation();
+            SubmitResult::EngineSink sink;
+            SubmitResult::Recovery recovery{oom_retry, static_cast<bool>(info.fence),
+                                            SubmitResult::EngineRetries(),
+                                            [this] { return RelieveSubmitMemory(); }};
+            const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
+                info.before_submit, SubmitResult::Site::QueueSubmitAsync,
+                [&](SubmitResult::Attempt) {
+                    const vk::Result result =
+                        instance.GetGraphicsQueue().submit(submit_info, info.fence);
+                    NoteSubmission(signal_value, info, result);
+                    return static_cast<std::int32_t>(result);
+                },
+                recovery, SubmitResult::EngineReports(), sink);
+            if (outcome != SubmitResult::Outcome::Submitted) {
+                return; // not reached: the sink stops the port
             }
-            const auto result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-            NoteSubmission(signal_value, info, result);
-            if (result == vk::Result::eErrorDeviceLost) {
-                Breadcrumbs::ReportDeviceLost("submit");
-            }
-            ASSERT_MSG(result != vk::Result::eErrorDeviceLost, "Device lost during submit");
         }
         submitted_tick.store(signal_value, std::memory_order_release);
         submitted_tick.notify_all();

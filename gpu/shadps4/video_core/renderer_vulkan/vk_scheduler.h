@@ -29,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_submit_result.h"
 
 namespace tracy {
 class VkCtxScope;
@@ -1170,6 +1171,9 @@ private:
     /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
     /// segments are recorded) instead of waiting for them here.
     void SubmitAsync(SubmitInfo& info);
+    /// Out of memory at a queue submit: waits (2 s at most) for the last submission, so the
+    /// driver can release what it holds, before the one retry (BB_SUBMIT_OOM_RETRY).
+    [[nodiscard]] SubmitResult::Relief RelieveSubmitMemory();
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
@@ -1347,6 +1351,7 @@ private:
     std::vector<std::unique_ptr<SubmissionBatch>> all_batches;
     std::vector<SubmissionBatch*> free_batches; ///< guarded by recorder_mutex
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    bool oom_retry = true;     ///< BB_SUBMIT_OOM_RETRY (default on)
     std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
     /// bbport: the last submissions and what they wait on, for the report of a stalled wait.
     void NoteSubmission(u64 tick, const SubmitInfo& info, vk::Result result);
