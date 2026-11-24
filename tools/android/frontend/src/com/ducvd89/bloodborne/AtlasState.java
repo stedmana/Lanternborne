@@ -26,6 +26,9 @@ final class AtlasState implements AtlasFeatures.Flags {
     boolean mapped, valid, menuOpen;
     float x, y, z, yaw;
     int block, tick, flagsGen, flagCount;
+    /** The game status (bytes 52..63; Lantern Engine game_status.cpp): the boss on the gauge (0 none), level (0 unknown),
+     *  insight, Blood Echoes. */
+    int boss, level, insight, echoes;
     private final byte[] flags=new byte[MAX_FLAGS];
     /** Bumped when the place or the flags changed since the previous poll() that returned true. */
     int flagsVersion;
@@ -124,11 +127,13 @@ final class AtlasState implements AtlasFeatures.Flags {
             if ((seq&1)!=0) continue;
             int v=b.getInt(12); float fx=b.getFloat(16), fy=b.getFloat(20), fz=b.getFloat(24), fyaw=b.getFloat(28);
             int blk=b.getInt(32), menu=b.getInt(36), tk=b.getInt(40), fg=b.getInt(44), fc=b.getInt(48);
+            int bs=b.getInt(52), lv=b.getInt(56), ec=b.getInt(60);
             int n=Math.max(0,Math.min(fc,Math.min(ids.length,MAX_FLAGS)));
             byte[] tmp=scratch;
             for (int i=0;i<n;++i) tmp[i]=b.get(FLAGS_AT+i);
             if (b.getInt(8)!=seq) continue;
             mapped=true; valid=v!=0; x=fx; y=fy; z=fz; yaw=fyaw; block=blk; menuOpen=menu!=0; tick=tk; flagsGen=fg; flagCount=n;
+            boss=bs; level=lv&0xffff; insight=lv>>>16; echoes=ec;
             for (int i=0;i<MAX_FLAGS;++i) { byte w=i<n ? tmp[i] : (byte)-1; if (flags[i]!=w) { flags[i]=w; flagBytesChanged=true; } }
             return true;
         }

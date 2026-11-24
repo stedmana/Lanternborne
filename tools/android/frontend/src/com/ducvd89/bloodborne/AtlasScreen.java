@@ -249,6 +249,12 @@ final class AtlasScreen implements DisplayManager.DisplayListener {
                 : "Second display: "+d.getName()+" (id "+d.getDisplayId()+(presentation!=null || atlasActivity!=null ? ", showing the map" : "")+")");
         }
         if (floatMode()) s.append(s.length()>0 ? "\n" : "").append("Mini map on the game screen (shown once the game is in a mapped place).");
+        // The game status the game process publishes with the position (runtime_atlas.c; Lantern Engine's game_status).
+        if (state.mapped && state.level>0) {
+            s.append(s.length()>0 ? "\n" : "").append("Level ").append(state.level).append(" \u00b7 Insight ").append(state.insight)
+                .append(" \u00b7 Blood Echoes ").append(Integer.toUnsignedString(state.echoes))
+                .append(state.boss>0 ? " \u00b7 in a boss fight (boss "+state.boss+")" : "");
+        }
         if (screenFailed() && !MODE_FLOAT.equals(savedMode()))
             s.append(s.length()>0 ? "\n" : "").append("The other screen can't show the map: ").append(failureReason).append(". The mini map is shown instead.");
         return s.toString();
