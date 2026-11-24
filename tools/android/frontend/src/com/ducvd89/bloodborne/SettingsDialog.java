@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.view.View;
 import android.widget.CompoundButton;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -103,7 +104,15 @@ final class SettingsDialog {
         {"skip_intro","Skip startup intros","The logos and intro movie at start","0"},
         {"debug_camera","Free camera","Toggle it with Cross + L3","0"},
         {"debug_menu","Debug menu","The game's own debug menu; needs its font files","0"},
+        // Content made from your game files at start (ContentFixes; ported from Lantern Engine).
+        {"effect_fix_ebrietas","Ebrietas effect fix","Fixes the trail of rocks that piles up in Ebrietas's attack (an effect file of "
+            +"another area swapped in). Only with the 1.09 files: a mod that changes them takes their place.","1"},
+        {"jump_button","Jump on its own button","L3 jumps and the dodge button always dodges (the game's action script). "
+            +"Handy on the touch controls. A mod that changes the action script takes its place.","0"},
     };
+    /** Lamp2Lamp by Disschorde (ContentFixes): lamp2lamp=0 off, 1 warps between lamps, 2 also warps to bosses. */
+    private static final String[] LAMP2LAMP_VALUES={"0","1","2"};
+    private static final String[] LAMP2LAMP_NAMES={"Off","Warp between lamps","Warp between lamps and to bosses"};
     /** Cheats: code hooks of the game applied at start (build_patch_parts.py, run-bionic.sh). */
     private static final String[][] CHEATS={
         {"cheat_health","Infinite health","Your HP refills to full every frame","0"},
@@ -139,6 +148,32 @@ final class SettingsDialog {
      *  phone with 12 GB of RAM or less. run-bionic.sh turns it into BB_TEXTURE_QUALITY; it applies at the next start. */
     private static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
     private static final String[] TEXTURE_NAMES={"Auto (half up to 12 GB of RAM)","Full","Half","Quarter"};
+    /** anisotropy: run-bionic.sh turns it into BB_ANISO (vk_rasterizer ForceAnisotropy); 0, the default, is the game's own. */
+    private static final String[] ANISO_VALUES={"0","2","4","8","16"};
+    private static final String[] ANISO_NAMES={"Game's own","2x","4x","8x","16x"};
+
+    /** Look presets (Lantern Engine's looks, S4-35, for phones): {name, key=value ...}. output_res "h720" is the largest
+     *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
+    private static final String[][] LOOKS={
+        {"Battery","output_res=h720","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=2","anisotropy=0"},
+        {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=1","anisotropy=2"},
+        {"Quality","output_res=h1440","upscaler=gsr2","preset=1","fps_limit=30","effect_chromatic_aberration=0","effect_dof=1",
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=4"},
+        {"Original","effect_chromatic_aberration=1","effect_dof=1","effect_motion_blur=1","effect_ssao=1","effect_game_aa=1",
+         "effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=0"},
+    };
+    /** The settings a look changes: kept in looks-previous.ini before the first look is applied ("Back to my settings"). */
+    private static final String[] LOOK_KEYS={"output_res","upscaler","preset","fps_limit","effect_chromatic_aberration","effect_dof",
+        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","anisotropy"};
+    private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
+
+    /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
+    private static final Map<String,String> MISSING=new LinkedHashMap<>();
+    static {
+        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
+    }
 
     private final Activity activity;
     private final File file;
@@ -263,6 +298,16 @@ final class SettingsDialog {
         box.setPadding(dp(24),dp(4),dp(24),dp(8));
 
         final int[] display=displaySize(activity);
+        // Look presets first: the buttons set the choices below (wired at the end, once they exist); Apply saves them.
+        heading(box,"Look preset");
+        LinearLayout looks=new LinearLayout(activity); looks.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView lookScroll=new HorizontalScrollView(activity); lookScroll.addView(looks); box.addView(lookScroll);
+        final TextView lookNote=new TextView(activity); lookNote.setTextSize(13); lookNote.setAlpha(0.7f);
+        lookNote.setText("Battery: 720p, 30 FPS, effects off. Balanced: 1080p, 60 FPS, shadows and ambient occlusion. Quality: up to "
+            +"1440p, 30 FPS, sharper. Original: the game's own effects and model detail. A preset fills in the choices below; "
+            +"Apply saves them, and your own settings are kept for Back to my settings.");
+        box.addView(lookNote);
+        final boolean[] lookChosen={false}, backChosen={false};
         heading(box,"Aspect ratio");
         String[] aspectNames={"Auto (display, "+ratioName(display)+")","4:3","16:10","16:9","21:9","32:9"};
         final RadioGroup aspects=choices(box,aspectNames,indexOf(ASPECT_VALUES,get("aspect_ratio",""),ASPECT_DEFAULT));
@@ -408,6 +453,71 @@ final class SettingsDialog {
             +"Auto picks Half on phones with 12 GB of RAM or less.");
         box.addView(textureNote);
 
+        heading(box,"Anisotropic filtering");
+        final RadioGroup aniso=choices(box,ANISO_NAMES,indexOf(ANISO_VALUES,get("anisotropy","0"),0));
+        TextView anisoNote=new TextView(activity); anisoNote.setTextSize(13); anisoNote.setAlpha(0.7f);
+        anisoNote.setText("Sharper floors, stairs and walls seen at a slant. Higher costs more GPU time (texture bandwidth); "
+            +"2x or 4x is a good trade on a phone. Applies at the next start.");
+        box.addView(anisoNote);
+
+        // ---- the look presets' buttons (the choices above exist now) ----
+        final java.util.function.Consumer<Map<String,String>> setLook=look -> {
+            for (Map.Entry<String,String> e:look.entrySet()) {
+                String key=e.getKey(), v=e.getValue();
+                if (key.equals("output_res")) {
+                    int pick=-1;
+                    if (v.equals("native")) pick=0;
+                    else {
+                        int[] exact=parseSize(v);
+                        int limit=OUTPUT_DEFAULT_HEIGHT;
+                        if (exact!=null) limit=exact[1];
+                        else if (v.matches("h\\d+")) limit=Integer.parseInt(v.substring(1));
+                        for (int i=1;i<sizes.size();++i) if (exact!=null && sizes.get(i)[0]==exact[0] && sizes.get(i)[1]==exact[1]) pick=i;
+                        if (pick<0) { // the largest output up to the limit, else the smallest
+                            for (int i=1;i<sizes.size();++i) if (sizes.get(i)[1]<=limit && (pick<0 || sizes.get(i)[1]>sizes.get(pick)[1])) pick=i;
+                            for (int i=1;i<sizes.size();++i) if (pick<0 || (sizes.get(pick)[1]>limit && sizes.get(i)[1]<sizes.get(pick)[1])) pick=i;
+                        }
+                    }
+                    if (pick>=0 && pick<outputs.getChildCount()) outputs.check(outputs.getChildAt(pick).getId());
+                } else if (key.equals("upscaler")) upscalers.check(upscalers.getChildAt(indexOf(UPSCALER_VALUES,v,2)).getId());
+                else if (key.equals("preset")) {
+                    int i=3;
+                    try { i=Math.max(0,Math.min(PRESET_NAMES.length-1,Integer.parseInt(v))); } catch (NumberFormatException ignored) {}
+                    presets.check(presets.getChildAt(i).getId());
+                } else if (key.equals("fps_limit")) fpsLimit.check(fpsLimit.getChildAt(indexOf(FPS_VALUES,v,0)).getId());
+                else if (key.equals("model_lod")) lods.check(lods.getChildAt(indexOf(LOD_VALUES,v,1)).getId());
+                else if (key.equals("anisotropy")) aniso.check(aniso.getChildAt(indexOf(ANISO_VALUES,v,0)).getId());
+                else for (int i=0;i<EFFECTS.length;++i) if (EFFECTS[i][0].equals(key)) effects[i].setChecked("1".equals(v));
+            }
+        };
+        for (final String[] look:LOOKS) {
+            android.widget.Button b=new android.widget.Button(activity); b.setAllCaps(false); b.setText(look[0]);
+            b.setOnClickListener(v -> {
+                Map<String,String> m=new LinkedHashMap<>();
+                for (int i=1;i<look.length;++i) { int eq=look[i].indexOf('='); m.put(look[i].substring(0,eq),look[i].substring(eq+1)); }
+                setLook.accept(m);
+                lookChosen[0]=true; backChosen[0]=false;
+                lookNote.setText(look[0]+" is filled in below: Apply & restart saves it.");
+            });
+            looks.addView(b);
+        }
+        if (previousLooks().isFile()) {
+            android.widget.Button back=new android.widget.Button(activity); back.setAllCaps(false); back.setText("Back to my settings");
+            back.setOnClickListener(v -> {
+                Map<String,String> m=new LinkedHashMap<>();
+                try {
+                    for (String line:SafeWrite.readLines(previousLooks())) {
+                        int eq=line.indexOf('=');
+                        if (eq>0 && !line.startsWith("#")) m.put(line.substring(0,eq).trim(),line.substring(eq+1).trim());
+                    }
+                } catch (Exception ex) { android.util.Log.e("Bloodborne","looks: "+ex); }
+                setLook.accept(m);
+                lookChosen[0]=false; backChosen[0]=true;
+                lookNote.setText("Your settings from before the first preset are filled in below: Apply & restart saves them.");
+            });
+            looks.addView(back);
+        }
+
         ScrollView scroll=new ScrollView(activity); scroll.addView(box);
         new AlertDialog.Builder(activity).setTitle("Graphics settings").setView(scroll)
             .setNegativeButton("Cancel",null)
@@ -429,8 +539,28 @@ final class SettingsDialog {
                 for (int i=0;i<EFFECTS.length;++i) changed.put(EFFECTS[i][0],effects[i].isChecked() ? "1" : "0");
                 changed.put("model_lod",LOD_VALUES[Math.max(0,checkedIndex(lods))]);
                 changed.put("texture_quality",TEXTURE_VALUES[Math.max(0,checkedIndex(textures))]);
+                changed.put("anisotropy",ANISO_VALUES[Math.max(0,checkedIndex(aniso))]);
+                keepLooks(lookChosen[0],backChosen[0]);
                 apply(changed);
             }).show();
+    }
+
+    /** Before a look is saved: the settings it changes, as they are now, go to looks-previous.ini unless it holds some
+     *  already (the player's own, from before the first look). Going back removes it. */
+    private void keepLooks(boolean look,boolean back) {
+        File previous=previousLooks();
+        if (back) { previous.delete(); return; }
+        if (!look || previous.isFile()) return;
+        List<String> out=new ArrayList<>();
+        out.add("# The settings before a look preset was applied (Graphics settings: Back to my settings).");
+        for (String key:LOOK_KEYS) {
+            String fallback=key.equals("output_res") ? "1920x1080" : key.equals("upscaler") ? "gsr2" : key.equals("preset") ? "3"
+                : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("anisotropy") ? "0"
+                : key.equals("effect_ssr") ? "0" : "1";
+            out.add(key+"="+get(key,fallback));
+        }
+        try { SafeWrite.writeLines(previous,out); }
+        catch (Exception ex) { android.util.Log.e("Bloodborne","looks: "+ex); }
     }
 
     /** Saves the changed keys and restarts the game when any differs from the file. */
@@ -440,7 +570,7 @@ final class SettingsDialog {
         // (language: 1, English US).
         for (Map.Entry<String,String> e:changed.entrySet()) {
             String old=values.get(e.getKey());
-            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1" : null;
+            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1" : MISSING.get(e.getKey());
             if (!e.getValue().equals(old)) same=false;
         }
         if (same) return;
@@ -469,6 +599,15 @@ final class SettingsDialog {
             note.setText(GAME_PATCHES[i][2]); note.setPadding(0,0,0,dp(6));
             box.addView(note);
         }
+        heading(box,"Lamp2Lamp");
+        final RadioGroup lamps=choices(box,LAMP2LAMP_NAMES,indexOf(LAMP2LAMP_VALUES,get("lamp2lamp","0"),0));
+        TextView lampNote=new TextView(activity); lampNote.setTextSize(12); lampNote.setAlpha(0.65f);
+        lampNote.setText("Lamp2Lamp by Disschorde (nexusmods.com/bloodborne/mods/455): lit lamps offer the other lamps of the same "
+            +"headstone and the Hunter's Dream. With bosses, most boss lamps move to the front of their arena. Made from your "
+            +"1.09 files with lamp2lamp.bin (and lamp2lamp-bosses.bin) from a Lantern Engine release, put in the mods folder. "
+            +"The new lamp text is English only. Online, The Hunter's Dream matches you with players who use it too.");
+        lampNote.setPadding(0,0,0,dp(6));
+        box.addView(lampNote);
         heading(box,"Language");
         final RadioGroup langs=choices(box,LANG_NAMES,indexOf(LANG_VALUES,get("language","1"),0));
         TextView restartNote=new TextView(activity); restartNote.setTextSize(13); restartNote.setAlpha(0.7f);
@@ -482,6 +621,7 @@ final class SettingsDialog {
                 Map<String,String> changed=new LinkedHashMap<>();
                 for (int i=0;i<GAME_PATCHES.length;++i)
                     if (toggles[i]!=null) changed.put(GAME_PATCHES[i][0],toggles[i].isChecked() ? "1" : "0");
+                changed.put("lamp2lamp",LAMP2LAMP_VALUES[Math.max(0,checkedIndex(lamps))]);
                 changed.put("language",LANG_VALUES[Math.max(0,checkedIndex(langs))]);
                 apply(changed);
             }).show();

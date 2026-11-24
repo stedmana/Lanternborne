@@ -33,6 +33,9 @@ final class OnlineSettings {
     private static final String MASK="***";
 
     private final SharedPreferences prefs;
+    /** The Hunter's Dream ruleset tokens of the gameplay content the next game starts with (Lamp2Lamp: ContentFixes), set by
+     *  MainActivity before prepareLaunch; none: "vanilla". */
+    private volatile List<String> rulesetTokens=new java.util.ArrayList<>();
     /** The environment the running game was started with (null: no game, or it started offline), without the files' paths. */
     private volatile Map<String,String> launched;
 
@@ -102,6 +105,17 @@ final class OnlineSettings {
         String npid=npid().trim();
         return !npid.isEmpty() && npid.indexOf('@')<0 && !password().isEmpty();
     }
+    void setRulesetTokens(List<String> tokens) { rulesetTokens=new java.util.ArrayList<>(tokens); }
+    /** Lantern Engine's ruleset (start/online_rules.h Join): the tokens sorted, without repeats, joined by commas;
+     *  "vanilla" when there are none. Cheats never reach it: they are off online. */
+    static String ruleset(List<String> tokens) {
+        java.util.TreeSet<String> sorted=new java.util.TreeSet<>();
+        for (String t:tokens) if (t!=null && !t.isEmpty()) sorted.add(t);
+        if (sorted.isEmpty()) return "vanilla";
+        StringBuilder out=new StringBuilder();
+        for (String t:sorted) { if (out.length()>0) out.append(','); out.append(t); }
+        return out.toString();
+    }
     /** The game will start online: the switch is on and the chosen pool has its account. Cheats are off then. */
     boolean playingOnline() { return enabled() && hasCredentials(); }
 
@@ -135,7 +149,7 @@ final class OnlineSettings {
             env.put("BB_COMMUNITY_SERVER",address);
             env.put("BB_THD_SERVER",address+":"+OnlineAddr.COMMUNITY_API_PORT);
             env.put("BB_THD_AUTH",address);
-            env.put("BB_THD_RULESET","vanilla");
+            env.put("BB_THD_RULESET",ruleset(rulesetTokens));
             env.put("BB_THD_VERIFY_TLS","1");
             env.put("BB_THD_ONLINE_ID",thdOnlineId());
             env.put("BB_USER_NAME",thdOnlineId());
