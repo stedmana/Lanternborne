@@ -515,6 +515,10 @@ static void sample_host(PadData *d) {
  * touchpad defaults to a left-side click; lx= ly= rx= ry= l2= r2= (0..255) override
  * the sticks. An empty file releases everything. */
 static struct { uint32_t buttons; int stick[4]; int touch_side; int triggers[2]; } injected={0,{-1,-1,-1,-1},-1,{-1,-1}};
+/* cam_right= cam_down=: the app's running totals of direct camera degrees (touch drag, gyroscope, mouse; its direct
+ * camera settings, off by default). Totals, not steps, so a read that is skipped or repeated loses or doubles nothing:
+ * the change since the last read goes to bbgpu_camera_turn. The first totals seen are the starting point. */
+static struct { int seen; double right, down; } camera_total;
 static int replay_armed;      /* 1 while a BB_PAD_REPLAY recording plays, 2 once it ended */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
 static void read_inject(void) {
@@ -542,7 +546,10 @@ static void read_inject(void) {
     for (int i=0;i<4;++i) injected.stick[i]=-1;
     injected.triggers[0]=injected.triggers[1]=-1;
     char token[64];
+    double camera_right=NAN, camera_down=NAN;
     while (fscanf(f,"%63s",token)==1) {
+        if (!strncmp(token,"cam_right=",10)) { camera_right=strtod(token+10,NULL); continue; }
+        if (!strncmp(token,"cam_down=",9)) { camera_down=strtod(token+9,NULL); continue; }
         if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* BB_PAD_REPLAY */
         if (!strcmp(token,"touchpad_left") || !strcmp(token,"touchpad_right")) {
             injected.buttons|=BTN_TOUCHPAD;
@@ -555,6 +562,11 @@ static void read_inject(void) {
         }
     }
     fclose(f);
+    if (isfinite(camera_right) && isfinite(camera_down)) {
+        if (camera_total.seen)
+            bbgpu_camera_turn((float)(camera_right-camera_total.right),(float)(camera_down-camera_total.down));
+        camera_total.seen=1; camera_total.right=camera_right; camera_total.down=camera_down;
+    }
     if (!getenv("BB_PAD_QUIET"))
         printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
                injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
@@ -668,6 +680,13 @@ static void sample(PadData *d) {
     }
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
+    /* A fast direct camera turn while locked on: a short right-stick push switches the target (bbgpu_camera_flick). */
+    float flick_x, flick_y;
+    if (bbgpu_camera_flick(&flick_x,&flick_y)) {
+        long x=128+lroundf(flick_x*127.0f), y=128+lroundf(flick_y*127.0f);
+        d->right_x=(uint8_t)(x<0 ? 0 : x>255 ? 255 : x);
+        d->right_y=(uint8_t)(y<0 ? 0 : y>255 ? 255 : y);
+    }
     touch_ids(d);
 }
 

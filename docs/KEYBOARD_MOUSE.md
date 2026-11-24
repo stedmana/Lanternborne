@@ -62,3 +62,19 @@ player testing.
 
 Bloodborne's firearm, lock-on, healing and weapon transformation controls are
 described in [PlayStation's official tips](https://blog.playstation.com/2015/03/23/bloodborne-24-tips-for-survival/).
+
+## Android (DeX, ChromeOS, Bluetooth keyboards)
+
+The Android app has its own keyboard and mouse support, off by default: Menu ->
+Controls -> **Keyboard and mouse**. It uses the default profile above (WASD,
+IJKL, the keys and mouse buttons in the table; the arrow keys are the d-pad
+with or without it). There is no rebinding on Android; Insert and Escape are not
+mapped (a keyboard that sends Back for Escape opens the menu). While the game
+takes input the mouse is captured (the cursor hides). **F10** lets it go and takes it again; opening the menu lets it go.
+
+The mouse turns the camera directly, by degrees (Lantern Engine's mouse camera),
+not as a stick. This needs native code from a Rebuild Tool with the direct
+camera hook slots (`tools/recomp/variants/hooks-input.txt`). With older native
+code, the mouse does not turn the camera, but IJKL still does. Mouse speed and
+inversion are under Menu -> Controls -> **Camera controls**. That dialog also
+holds the direct touch camera and gyroscope aiming, both off by default.

@@ -57,6 +57,9 @@ public final class MainActivity extends Activity {
     private TextView pausedChip;
     private LinearLayout vibrationItem, gameSettingsItem, cheatsItem, modsItem, graphicsItem, frameGenItem, driverItem, controllerItem, remapItem, folderItem, saveLocationItem;
     private TouchControllerOverlay controllerOverlay;
+    private CameraInput cameraInput;
+    private KeyboardMouse keyboardMouse;
+    private LinearLayout cameraItem, keyboardItem;
     private PadBridge pad;
     private AudioBridge audio;
     private volatile Process game;
@@ -229,6 +232,9 @@ public final class MainActivity extends Activity {
         status.setClickable(false);
 
         controllerOverlay=new TouchControllerOverlay(this,pad);
+        // Direct camera (gyroscope; the touch drag is the overlay's) and keyboard and mouse: off unless chosen (Controls).
+        cameraInput=new CameraInput(this,pad,this::takesInput);
+        keyboardMouse=new KeyboardMouse(this,pad,surface,this::takesInput);
         // The overlay is INVISIBLE, not GONE, when hidden: it keeps its size, which places the floating mini map, and an
         // invisible view takes no touch.
         controllerOverlay.setVisibility(controllerEnabled() ? View.VISIBLE : View.INVISIBLE);
@@ -383,6 +389,14 @@ public final class MainActivity extends Activity {
             refreshDrawer();
         });
         remapItem=menuItem("ic_gamepad","Remap buttons","",() -> { closeDrawer(); new ButtonRemapDialog(this,pad).show(); });
+        cameraItem=menuItem("ic_gamepad","Camera controls","",() -> {
+            closeDrawer();
+            cameraInput.show(() -> { cameraInput.resume(); refreshDrawer(); });
+        });
+        keyboardItem=menuItem("ic_gamepad","Keyboard and mouse","",() -> {
+            keyboardMouse.setEnabled(!keyboardMouse.enabled());
+            refreshDrawer();
+        });
 
         section("Storage");
         folderItem=menuItem("ic_folder","Game folder","",() -> { closeDrawer(); askGameFolder(true); });
@@ -540,6 +554,8 @@ public final class MainActivity extends Activity {
         setDetail(controllerItem,controllerEnabled() ? "On" : "Off");
         setDetail(vibrationItem,vibrationEnabled() ? "On" : "Off");
         setDetail(remapItem,ButtonRemapDialog.summary(getSharedPreferences("bloodborne",MODE_PRIVATE)));
+        setDetail(cameraItem,CameraInput.summary(this));
+        setDetail(keyboardItem,KeyboardMouse.summary(this));
         setDetail(saveLocationItem,customSaves()==null ? "App storage" : customSaves());
         setDetail(folderItem,gameDir==null ? "Not chosen" : gameDir);
         updatePauseUi();
@@ -583,6 +599,7 @@ public final class MainActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus) immersive(); else if (pad!=null) pad.reset();
+        if (keyboardMouse!=null) keyboardMouse.update();
     }
     @Override public void onBackPressed() { if (drawerOpen) closeDrawer(); else if (fullMapOpen) closeFullMap(); else openDrawer(); }
 
@@ -705,6 +722,7 @@ public final class MainActivity extends Activity {
         if (userPaused) // no pad input reaches the stopped game; volume and other system keys still work
             return e.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) || super.dispatchKeyEvent(e);
         if (pad.key(e)) return true;
+        if (keyboardMouse!=null && keyboardMouse.key(e)) return true;
         return super.dispatchKeyEvent(e);
     }
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
@@ -717,7 +735,14 @@ public final class MainActivity extends Activity {
     private boolean controllerEnabled() {
         return getSharedPreferences("bloodborne",MODE_PRIVATE).getBoolean("controller_overlay",false);
     }
+    /** The game takes input now: it runs, is not paused, and no menu or text dialog is over it (the gyroscope and the
+     *  captured mouse). Main thread. */
+    private boolean takesInput() {
+        synchronized (pauseLock) { if (gamePid<=0 || userPaused) return false; }
+        return resumed && !drawerOpen && !imeOpen;
+    }
     @Override protected void onPause() {
+        if (cameraInput!=null) cameraInput.pause();
         if (controllerOverlay!=null) controllerOverlay.release();
         if (pad!=null) pad.reset();
         synchronized (pauseLock) { backgrounded=true; }
@@ -733,6 +758,8 @@ public final class MainActivity extends Activity {
         applyPause();
         if (updater!=null) updater.resumed(); // back from the "install unknown apps" setting
         if (atlas!=null) atlas.resume();
+        if (cameraInput!=null) cameraInput.resume();
+        if (keyboardMouse!=null) keyboardMouse.update();
     }
     /** The game's activity moved to another display or its display changed (also reported by the display listener):
      *  the map's second screen is chosen again (never the display the game is on). */
@@ -966,6 +993,7 @@ public final class MainActivity extends Activity {
             applyOverlayVisibility();
         }
         if (atlas!=null) atlas.setGamePaused(paused);
+        if (keyboardMouse!=null) keyboardMouse.update(); // the mouse is let go in the menu and while paused
     }
     /** The touch controller shows while the menu is closed and the game is not paused, when it is on, or when the layout
      *  editor is open on it (the Controller menu's, or the mini map's from the Hunter's Atlas menu). */

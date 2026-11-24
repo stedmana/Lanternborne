@@ -34,6 +34,12 @@ int bbgpu_overlay_captures_input(void);
  * Mouse input is zero while released, unfocused, in a text dialog or in the overlay. */
 typedef struct { float x, y; uint32_t buttons; int focused; } BbMouseState;
 void bbgpu_mouse_state(BbMouseState *state);
+/* Direct camera input (bbport_lantern_hooks_input.cpp; any thread): degrees the app's touch drag, gyroscope or mouse
+ * turned the camera (right and down positive), added to the follow camera's yaw and pitch at its next update while it
+ * is free. bbgpu_camera_flick: 1 and a unit direction (x right, y down) while a fast turn made while locked on should
+ * push the right stick (80 ms: it switches the lock-on target), else 0. Both do nothing without the hook slots. */
+void bbgpu_camera_turn(float right_degrees, float down_degrees);
+int bbgpu_camera_flick(float *x, float *y);
 /* A module's look at the window's events first (an SDL_Event and the SDL_Window, on the window thread): nonzero
  * takes the event. Android has no SDL window: the filter is accepted and never called. */
 typedef int (*BbGpuEventFilter)(const void *sdl_event, void *sdl_window);

@@ -7,6 +7,8 @@ static int capture;
 static BbMouseState host_mouse={.focused=1};
 int bbgpu_overlay_captures_input(void) { return capture; }
 void bbgpu_mouse_state(BbMouseState *state) { *state=host_mouse; }
+void bbgpu_camera_turn(float right_degrees, float down_degrees) { (void)right_degrees; (void)down_degrees; }
+int bbgpu_camera_flick(float *x, float *y) { (void)x; (void)y; return 0; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;
