@@ -134,6 +134,7 @@ static void frame_to_stereo(const Port *p, const unsigned char *in, int *l, int 
 }
 static void *mixer_thread(void *arg) {
     (void)arg;
+    runtime_audio_thread_priority(0,1); /* it feeds the app's audio track: no crackle when the game's threads are busy */
     int16_t out[MIX_FRAMES*2];
     static int32_t acc[MIX_FRAMES*2];
     unsigned char frame[8*4];

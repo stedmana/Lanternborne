@@ -237,4 +237,7 @@ void runtime_savedata_configure(const char *title);
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 void runtime_thread_attach_host(const char *name);
+/* Host nice of an audio thread (src/runtime_thread.c): audio 1 raises the thread `tid` (0: the calling thread) to
+ * ANDROID_PRIORITY_AUDIO, 0 puts a raised one back. Off with BB_AUDIO_THREAD_PRIORITY=0. 0 or -1 (not allowed). */
+int runtime_audio_thread_priority(int tid, int audio);
 #endif

@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define ATTR_MAGIC UINT32_C(0x41545452)
 #define STACK_MARGIN (256*1024)
@@ -45,6 +46,7 @@ typedef struct GuestThread {
     size_t guest_stack_size;
     int detached, finished, joined, host_owned;
     int host_entry; /* entry is host code (the online module's threads), not a guest function */
+    int host_tid; /* the host thread's tid once it runs (attach), 0 before */
     jmp_buf exit_jump;
     struct GuestThread *next;
 } GuestThread;
@@ -77,7 +79,56 @@ static void attach(GuestThread *t) {
     tcb[2]=(uint64_t)(uintptr_t)t;           /* tcb_thread */
     t->tls_block=block; t->tcb=tcb;
     guest_cpu_set_gs(tcb);
+    __atomic_store_n(&t->host_tid,(int)syscall(SYS_gettid),__ATOMIC_SEQ_CST);
     current=t;
+}
+/* Audio threads (technique of Lantern Engine's thread.c): the game's audio threads run at PS4 priority 256..300
+ * (the highest); on the host they get ANDROID_PRIORITY_AUDIO (nice -16, allowed for apps) so the mixer and the
+ * decoders keep up when the big cores are busy or throttled (crackle). BB_AUDIO_THREAD_PRIORITY=0 turns it off.
+ * A thread that leaves the range, or was started by an audio thread (Linux threads inherit nice), goes back to
+ * the process's nice. */
+#define AUDIO_PRIO_LAST 300
+#define HOST_AUDIO_NICE (-16)
+static int is_audio_prio(int prio) { return prio<=AUDIO_PRIO_LAST; }
+int runtime_audio_thread_priority(int tid,int audio) {
+    static int enabled=-1;
+    int on=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if (on<0) {
+        const char *e=getenv("BB_AUDIO_THREAD_PRIORITY");
+        on=!(e && e[0]=='0');
+        __atomic_store_n(&enabled,on,__ATOMIC_RELAXED);
+    }
+    if (!on || tid<0) return 0;
+    const id_t who=(id_t)(tid ? tid : (int)syscall(SYS_gettid));
+    int nice_now;
+    if (audio) nice_now=HOST_AUDIO_NICE;
+    else {
+        errno=0;
+        const int current_nice=getpriority(PRIO_PROCESS,who);
+        if (errno || current_nice!=HOST_AUDIO_NICE) return 0; /* never raised (or someone else's choice) */
+        errno=0;
+        nice_now=getpriority(PRIO_PROCESS,(id_t)getpid()); /* the main thread's: the process's nice */
+        if (errno || nice_now==HOST_AUDIO_NICE) nice_now=0;
+    }
+    if (setpriority(PRIO_PROCESS,who,nice_now)) {
+        static int warned;
+        if (!__atomic_exchange_n(&warned,1,__ATOMIC_RELAXED))
+            printf("Runtime: audio thread priority not changed (errno %d); audio threads stay at normal priority\n",errno);
+        return -1;
+    }
+    static int noted;
+    if (audio && !__atomic_exchange_n(&noted,1,__ATOMIC_RELAXED))
+        printf("Runtime: audio threads (PS4 priority 256-%d, the mixer) at host nice %d (BB_AUDIO_THREAD_PRIORITY=0 turns it off)\n",
+               AUDIO_PRIO_LAST,HOST_AUDIO_NICE);
+    return 0;
+}
+/* After the thread runs (host_start) or when its PS4 priority changes: tid 0 means not running yet, and its start
+ * applies the priority then (both sides use sequentially consistent accesses, so one of them sees the other). */
+static void apply_audio_priority(GuestThread *t) {
+    const int tid=__atomic_load_n(&t->host_tid,__ATOMIC_SEQ_CST);
+    /* a finished thread's tid may belong to another thread soon */
+    if (tid>0 && !__atomic_load_n(&t->finished,__ATOMIC_ACQUIRE))
+        runtime_audio_thread_priority(tid,is_audio_prio(__atomic_load_n(&t->attr.prio,__ATOMIC_SEQ_CST)));
 }
 /* bbport: a thread's record is its ScePthread handle, and the game packs handles into 40-bit fields:
  * the owner of Bloodborne's hybrid lock (guest 0x20368c0) is masked to 0xffffffffff and then compared
@@ -250,6 +301,7 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
+    apply_audio_priority(t);
     if (t->guest_stack) guest_cpu_thread_stack(t->guest_stack+t->guest_stack_size,t->guest_stack_size);
     const uint64_t argument=(uint64_t)(uintptr_t)t->argument;
     if (!setjmp(t->exit_jump)) {
@@ -346,7 +398,9 @@ static ABI int32_t thread_get_prio(GuestThread *t,int *prio) {
 }
 static ABI int32_t thread_set_prio(GuestThread *t,int prio) {
     if (!find_thread(t)) return ERR(3);
-    t->attr.prio=prio; return 0;
+    const int was=__atomic_exchange_n(&t->attr.prio,prio,__ATOMIC_SEQ_CST);
+    if (is_audio_prio(was)!=is_audio_prio(prio)) apply_audio_priority(t);
+    return 0;
 }
 static ABI int32_t thread_set_affinity(GuestThread *t,uint64_t mask) {
     if (!find_thread(t)) return ERR(3);
