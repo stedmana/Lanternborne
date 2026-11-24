@@ -170,6 +170,17 @@ add_library(bbgpu SHARED ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES} $
     shadps4/core/libraries/kernel/equeue.cpp ${AVPLAYER}
     shadps4/core/libraries/videodec/video_utils.cpp)
 add_dependencies(bbgpu host_shaders)
+# bbport (Lantern Engine S5-2): the shader compiler's source identity (gpu_cache_id.h, BB_GPU_CACHE_ID), checked
+# on every build and rewritten only when it changes; the pipeline cache stamps itself with it
+# (gpu_cache_identity.cpp). Also made at configure time, so the header is there for any first build.
+set(BB_GPU_CACHE_ID_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(BB_GPU_CACHE_ID_ARGS -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${BB_GPU_CACHE_ID_DIR}/gpu_cache_id.h
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/gpu_cache_id.cmake)
+execute_process(COMMAND ${CMAKE_COMMAND} ${BB_GPU_CACHE_ID_ARGS})
+add_custom_target(bbgpu_cache_id COMMAND ${CMAKE_COMMAND} ${BB_GPU_CACHE_ID_ARGS}
+    BYPRODUCTS ${BB_GPU_CACHE_ID_DIR}/gpu_cache_id.h VERBATIM)
+add_dependencies(bbgpu bbgpu_cache_id)
+target_include_directories(bbgpu PRIVATE ${BB_GPU_CACHE_ID_DIR})
 # In-game settings menu: Dear ImGui (third_party/imgui, MIT) with its Vulkan backend, and an
 # embedded Cyrillic font (third_party/fonts).
 target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp

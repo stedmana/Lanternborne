@@ -23,6 +23,7 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/gpu_cache_identity.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -627,6 +628,7 @@ void PipelineCache::WarmUp() {
         Storage::DataBase::Instance().FinishPreload();
 
         save_profile();
+        GpuCacheIdentity::Started(Storage::DataBase::Instance().FolderPath()); // bbport (Lantern S5-2)
         return;
     }
     const bool versions_match =
@@ -654,11 +656,20 @@ void PipelineCache::WarmUp() {
         // and every later session compiled every shader again (stutters on each new area).
         // Start a fresh cache for this build and GPU instead.
         LOG_WARNING(Render, "Pipeline cache isn't compatible with current compiler/system: rebuilding it");
+        // bbport (Lantern S5-2): BB_GPU_CACHE_KEEP_STALE=1 keeps the old records aside for a recompile.
+        GpuCacheIdentity::MoveAside(Storage::DataBase::Instance().FolderPath(),
+                                    !versions_match            ? "cache versions changed"
+                                    : cached_profile != profile ? "another GPU profile"
+                                                                : "shader settings changed");
         Storage::DataBase::Instance().Clear();
         Storage::DataBase::Instance().FinishPreload();
         save_profile();
+        GpuCacheIdentity::Started(Storage::DataBase::Instance().FolderPath());
         return;
     }
+    // bbport (Lantern S5-2): the records load; a cache built by another shader compiler is marked
+    // for the offline recompile to come (gpu_cache_identity.h).
+    GpuCacheIdentity::Used(Storage::DataBase::Instance().FolderPath());
 
     auto& database = Storage::DataBase::Instance();
     const auto names = database.ListBlobs(Storage::BlobType::PipelineKey);
@@ -900,6 +911,7 @@ void PipelineCache::WarmUp() {
         database.Clear();
         database.FinishPreload();
         save_profile();
+        GpuCacheIdentity::Started(database.FolderPath());
         std::scoped_lock lock{progress_mutex};
         precache_progress.loaded = 0;
         return;
