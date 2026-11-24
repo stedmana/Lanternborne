@@ -2002,6 +2002,22 @@ public final class MainActivity extends Activity {
             if (modes.length()>0) extra.add("BB_DISPLAY_MODES_HZ="+modes);
         } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display refresh: "+e); }
     }
+    /** The display's HDR peak for the game's HDR10 output (BB_HDR_PEAK, nits; read only with BB_HDR=1, Lantern Engine
+     *  S1-F92): the desired maximum luminance the display reports, when it shows HDR10 and the value is in the range the
+     *  game takes (100..4000). Added to `extra`; nothing otherwise (the game then uses 1000). bionic-local.sh still
+     *  overrides it. */
+    private void addHdrPeak(java.util.List<String> extra) {
+        try {
+            android.view.Display display=Build.VERSION.SDK_INT>=30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+            if (display==null) return;
+            android.view.Display.HdrCapabilities hdr=display.getHdrCapabilities();
+            if (hdr==null) return;
+            boolean hdr10=false;
+            for (int type:hdr.getSupportedHdrTypes()) hdr10|=type==android.view.Display.HdrCapabilities.HDR_TYPE_HDR10;
+            float peak=hdr.getDesiredMaxLuminance();
+            if (hdr10 && peak>=100 && peak<=4000) extra.add("BB_HDR_PEAK="+String.format(java.util.Locale.ROOT,"%.0f",peak));
+        } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display HDR: "+e); }
+    }
     private void startGame() {
         if (destroyed) return;
         hadError=false;
@@ -2077,6 +2093,7 @@ public final class MainActivity extends Activity {
             extra.add("BB_SCREEN_W="+(w>0 ? w : 1280)); extra.add("BB_SCREEN_H="+(h>0 ? h : 720));
             if (xboxIcons()) extra.add("BB_PAD_ICONS=xbox"); // bbport_pad_icons.cpp
             addDisplayRefresh(extra);
+            addHdrPeak(extra);
             // The last run's log stays as android-game.prev.log (one generation): a crash log survives the restart.
             File gameLog=new File(BASE,"logs/android-game.log"), previous=new File(BASE,"logs/android-game.prev.log");
             gameLog.getParentFile().mkdirs();
