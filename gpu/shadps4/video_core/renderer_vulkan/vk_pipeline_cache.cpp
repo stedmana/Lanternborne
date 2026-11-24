@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/pipeline_cache_blob.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
+#include "video_core/renderer_vulkan/pipeline_compile_queue.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "bbport_display.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -676,75 +677,6 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     return info;
 }
 
-namespace {
-std::atomic<u64> compile_jobs_unfinished{0};
-} // namespace
-
-std::uint64_t PipelineJobsUnfinished() {
-    return compile_jobs_unfinished.load(std::memory_order_acquire);
-}
-
-/// bbport BB_ASYNC_PIPELINES: worker threads creating graphics pipelines (the driver's compile,
-/// vkCreateGraphicsPipelines, with its own VkPipelineCache synchronization). Jobs run in order.
-class PipelineCompiler {
-public:
-    explicit PipelineCompiler(u32 threads) {
-        for (u32 i = 0; i < threads; ++i) {
-            workers.emplace_back([this] { Run(); });
-        }
-    }
-    ~PipelineCompiler() {
-        {
-            std::scoped_lock lk{mutex};
-            stop = true;
-        }
-        cv.notify_all();
-        for (auto& worker : workers) {
-            worker.join();
-        }
-    }
-    void Submit(std::function<void()> job) {
-        compile_jobs_unfinished.fetch_add(1, std::memory_order_acq_rel);
-        {
-            std::scoped_lock lk{mutex};
-            jobs.push_back(std::move(job));
-        }
-        cv.notify_one();
-    }
-
-private:
-    void Run() {
-        for (;;) {
-            std::function<void()> job;
-            {
-                std::unique_lock lk{mutex};
-                cv.wait(lk, [&] { return stop || !jobs.empty(); });
-                if (jobs.empty()) {
-                    return; // stopping, every job done
-                }
-                job = std::move(jobs.front());
-                jobs.pop_front();
-            }
-            job();
-            compile_jobs_unfinished.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    }
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::deque<std::function<void()>> jobs;
-    std::vector<std::thread> workers;
-    bool stop = false;
-};
-
-struct PipelineCache::PendingPipeline {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    std::unique_ptr<GraphicsPipeline> pipeline;
-    GraphicsPipeline::SerializationSupport sdata{};
-    std::array<vk::ShaderModule, MaxShaderStages> modules{};
-};
-
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -1017,70 +949,16 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
-            return pipeline;
+            return SkipUncompiled(pipeline, indirect) ? nullptr : pipeline;
         }
     }
     sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {
         return nullptr;
     }
-    if (const auto found = graphics_pipelines.find(sel.graphics_key); found != graphics_pipelines.end()) {
-        return found->second.get();
-    }
-    // bbport BB_ASYNC_PIPELINES: being compiled on a worker, or to be.
-    const bool skippable = AsyncSkippable(sel, indirect);
-    if (const auto pending = pending_graphics.find(sel.graphics_key); pending != pending_graphics.end()) {
-        const std::shared_ptr<PendingPipeline> job = pending->second;
-        {
-            std::unique_lock lk{job->mutex};
-            if (!job->done) {
-                if (skippable) {
-                    ++async_skipped;
-                    return nullptr; // drawn from the frame its pipeline is ready
-                }
-                // A pass that is not drawn every frame needs it now: the wait is compile time.
-                const auto start = std::chrono::steady_clock::now();
-                job->cv.wait(lk, [&] { return job->done; });
-                g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now() - start)
-                                           .count());
-                ++async_waited;
-            }
-        }
-        pending_graphics.erase(sel.graphics_key);
-        return FinishPipeline(sel.graphics_key, *job);
-    }
-    if (skippable) {
-        if (!compiler) {
-            const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
-            const u32 threads = env && *env ? u32(std::strtoul(env, nullptr, 10))
-                                            : std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
-            compiler = std::make_unique<PipelineCompiler>(std::max(threads, 1u));
-            std::printf("GPU: new pipelines of passes drawn every frame compile on %u threads "
-                        "(BB_ASYNC_PIPELINES=0: on the GPU thread, the game waits)\n",
-                        std::max(threads, 1u));
-        }
-        auto job = std::make_shared<PendingPipeline>();
-        job->modules = sel.modules;
-        pending_graphics.emplace(sel.graphics_key, job);
-        ++async_started;
-        ++g_bb_compiles;
-        compiler->Submit([this, job, key = sel.graphics_key, infos = sel.infos,
-                          runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
-                          modules = sel.modules]() mutable {
-            GraphicsPipeline::SerializationSupport sdata{};
-            auto pipeline = std::make_unique<GraphicsPipeline>(
-                instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
-                runtime_infos, fetch, modules, sdata, false);
-            std::scoped_lock lk{job->mutex};
-            job->pipeline = std::move(pipeline);
-            job->sdata = std::move(sdata);
-            job->done = true;
-            job->cv.notify_all();
-        });
-        sel.fetch_shader.reset();
-        return nullptr;
-    }
+    // bbport (Lantern S1-F02, BB_ASYNC_PIPELINES): a new pipeline is created on a compile thread
+    // (GraphicsPipeline's constructor hands the driver's part over); the draw binds it on a
+    // recording thread once it is there, or is left out for a while (SkipUncompiled).
     const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
@@ -1107,25 +985,29 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
         sel.fetch_shader.reset();
     }
-    return it->second.get();
+    const GraphicsPipeline* pipeline = it->second.get();
+    return SkipUncompiled(pipeline, indirect) ? nullptr : pipeline;
 }
 
-const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
-                                                      PendingPipeline& job) {
-    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
-    RegisterPipelineData(key, pipeline_hash, job.sdata);
-    ++num_new_pipelines;
-    NoteDriverCachePipeline();
-    if (EmulatorSettings.IsShaderCollect()) {
-        for (const vk::ShaderModule module : job.modules) {
-            if (module) {
-                module_related_pipelines[module].emplace_back(key);
-            }
-        }
+bool PipelineCache::SkipUncompiled(const GraphicsPipeline* pipeline, bool indirect) {
+    if (pipeline->IsReady() || !AsyncSkippable(sel, indirect)) {
+        return false;
     }
-    auto& slot = graphics_pipelines[key];
-    slot = std::move(job.pipeline);
-    return slot.get();
+    // bbport (Lantern S1-F02): for a bounded time only (BB_SKIP_UNCOMPILED_MS): past it the draw
+    // binds the pipeline on a recording thread, which waits for it (or compiles it itself), so a
+    // compile that does not end shows as a stall, not as geometry missing for good.
+    const bool first = pipeline->first_skip_ns == 0;
+    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+    if (!WithinSkipBudget(pipeline->first_skip_ns, now, SkipUncompiledBudgetNs())) {
+        return false;
+    }
+    pipeline_compile_stats.skipped_draws.fetch_add(1, std::memory_order_relaxed);
+    if (first) {
+        pipeline_compile_stats.skipped_pipelines.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indirect) {
@@ -1134,11 +1016,7 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
     // loading screens (a frame of fewer than 300 draws before this one). The pipeline must not
     // depend on the draw's vertex buffers (VK_EXT_vertex_input_dynamic_state). A size rule (the
     // scene's, the output's) missed most passes: many set a 16384 scissor.
-    static const bool enabled = [] {
-        const char* env = std::getenv("BB_ASYNC_PIPELINES");
-        return !(env && env[0] == '0');
-    }();
-    if (!enabled || !instance.IsVertexInputDynamicState() || !selection.regs) {
+    if (!AsyncPipelinesEnabled() || !instance.IsVertexInputDynamicState() || !selection.regs) {
         return false;
     }
     static u32 frame_seen = ~0u;
@@ -1151,13 +1029,21 @@ bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indi
         frame_seen = frame;
         static u32 printed = 0;
         const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
-        if (async_started != 0 && second - printed >= 5) {
+        auto& stats = pipeline_compile_stats;
+        if (stats.background.load(std::memory_order_relaxed) != 0 && second - printed >= 5) {
             printed = second;
-            std::printf("GPU: %llu pipelines compiled in the background, %llu draws went without "
-                        "theirs meanwhile, %llu waited for one\n",
-                        (unsigned long long)async_started, (unsigned long long)async_skipped,
-                        (unsigned long long)async_waited);
-            async_started = async_skipped = async_waited = 0;
+            const u64 waits = stats.waits.exchange(0, std::memory_order_relaxed);
+            const u64 wait_ns = stats.wait_ns.exchange(0, std::memory_order_relaxed);
+            std::printf("GPU: %llu pipelines compiled in the background (%llu by the thread that "
+                        "needed them); %llu draws (of %llu pipelines) went without theirs meanwhile, %llu bound "
+                        "it on a recording thread; %llu waits (%.1f ms, longest %.1f ms)\n",
+                        (unsigned long long)stats.background.exchange(0, std::memory_order_relaxed),
+                        (unsigned long long)stats.taken.exchange(0, std::memory_order_relaxed),
+                        (unsigned long long)stats.skipped_draws.exchange(0, std::memory_order_relaxed),
+                        (unsigned long long)stats.skipped_pipelines.exchange(0, std::memory_order_relaxed),
+                        (unsigned long long)stats.late_binds.exchange(0, std::memory_order_relaxed),
+                        (unsigned long long)waits, double(wait_ns) / 1e6,
+                        double(stats.longest_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
         }
     }
     if (last_frame_draws < 300) {

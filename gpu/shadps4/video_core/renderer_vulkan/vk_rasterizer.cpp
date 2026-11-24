@@ -1901,7 +1901,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = pipeline->Handle();
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
@@ -1914,8 +1913,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         .count = {num_indices, num_instances, 0},
     };
     if (!DrawHasNoEffect(pipeline, state)) {
+        // bbport (Lantern S1-F02): null while the pipeline compiles: bound by a command of its own.
+        const vk::Pipeline handle = pipeline->BindWhenCompiled(vk::PipelineBindPoint::eGraphics);
         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            if (handle) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            }
             if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
                                    first_instance);
@@ -2047,7 +2050,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
-    const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
@@ -2063,8 +2065,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         .count = {max_count, stride, 0},
     };
     if (!DrawHasNoEffect(pipeline, state)) {
+        // bbport (Lantern S1-F02): null while the pipeline compiles: bound by a command of its own.
+        const vk::Pipeline handle = pipeline->BindWhenCompiled(vk::PipelineBindPoint::eGraphics);
         scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            if (handle) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            }
             if (is_indexed) {
                 if (counts) {
                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -2210,7 +2216,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});
 
-    const vk::Pipeline handle = pipeline->Handle();
+    // bbport (Lantern S1-F02): null while the pipeline compiles: bound by a command of its own.
+    const vk::Pipeline handle = pipeline->BindWhenCompiled(vk::PipelineBindPoint::eCompute);
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
@@ -2222,7 +2229,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         .count = {dim_x, dim_y, dim_z},
     };
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        if (handle) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        }
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
     });
     DebugState.IncDispatch();
@@ -2284,7 +2293,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});
 
-    const vk::Pipeline handle = pipeline->Handle();
+    // bbport (Lantern S1-F02): null while the pipeline compiles: bound by a command of its own.
+    const vk::Pipeline handle = pipeline->BindWhenCompiled(vk::PipelineBindPoint::eCompute);
     const vk::Buffer raw_args = buffer->Handle();
     const u64 raw_offset = base;
     const auto& cs_crumb = pipeline->GetStage(Shader::SwStage::Compute);
@@ -2299,7 +2309,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     };
     scheduler.RecordCrumb(crumb, [=](vk::CommandBuffer cmdbuf) {
         Breadcrumbs::CopyArgs(cmdbuf, raw_args, raw_offset, args_slot); // what the game wrote
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        if (handle) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        }
         cmdbuf.dispatchIndirect(args, args_offset);
     });
     DebugState.IncDispatch();

@@ -2,16 +2,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <memory>
+#include <string>
+#include <thread>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
+#include "bbport_threads.h"
 #include "common/serdes.h"
 #include "common/assert.h"
+#include "common/thread.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/pipeline_compile_queue.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -20,6 +28,85 @@
 namespace Vulkan {
 
 using Shader::Backend::SPIRV::AuxShaderType;
+
+/// bbport (Lantern S1-F02): pipelines first created during play go to compile threads
+/// (BB_ASYNC_PIPELINES=0: on the thread that selects them, as before). Pipelines loaded from the
+/// cache at startup are created by the warm-up (WarmupJobs).
+bool AsyncPipelinesEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ASYNC_PIPELINES");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+namespace {
+/// Compile threads, first in, first out: the draw that needs a pipeline first gets it first.
+/// BB_PIPELINE_THREADS (or Android's BB_ASYNC_PIPELINE_THREADS), else a quarter of the hardware
+/// threads, 1-4 (Android's default before; Lantern takes a third). Never stopped: pipelines
+/// destroyed at exit wait for their job (Pipeline::WaitReady).
+class PipelineCompiler {
+public:
+    static PipelineCompiler& Get() {
+        static auto* compiler = new PipelineCompiler();
+        return *compiler;
+    }
+
+    PipelineJobQueue queue;
+    u32 threads = 0;
+
+private:
+    PipelineCompiler() {
+        threads = std::clamp<u32>(BbThreads::Available() / 4, 1, 4);
+        for (const char* name : {"BB_ASYNC_PIPELINE_THREADS", "BB_PIPELINE_THREADS"}) {
+            if (const char* env = std::getenv(name); env && env[0]) {
+                threads = u32(std::clamp(std::atoi(env), 1, 16));
+            }
+        }
+        for (u32 i = 0; i < threads; ++i) {
+            std::thread([this, i] {
+                Common::SetCurrentThreadName(("bb:Pipeline" + std::to_string(i)).c_str());
+                for (;;) {
+                    queue.Pop()();
+                }
+            }).detach();
+        }
+        std::printf("GPU: new pipelines compile on %u threads (BB_PIPELINE_THREADS); a draw whose "
+                    "pipeline is still compiling binds it on a recording thread "
+                    "(BB_LATE_PIPELINE_BIND=0: waits) or, in a pass drawn every frame, is left "
+                    "out for up to %llu ms (BB_SKIP_UNCOMPILED_MS; BB_ASYNC_PIPELINES=0: the "
+                    "game waits for each compile)\n",
+                    threads, static_cast<unsigned long long>(SkipUncompiledBudgetNs() / 1'000'000));
+        std::fflush(stdout);
+    }
+};
+} // namespace
+
+void SubmitPipelineJob(const void* owner, std::function<void()> job) {
+    pipeline_compile_stats.background.fetch_add(1, std::memory_order_relaxed);
+    PipelineCompiler::Get().queue.Push(owner, std::move(job));
+}
+
+std::function<void()> TakePipelineJob(const void* owner) {
+    // bbport: BB_PIPELINE_TAKE=0: a thread that needs a queued pipeline waits for a compile
+    // thread to get to it.
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_PIPELINE_TAKE");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || !AsyncPipelinesEnabled()) {
+        return {};
+    }
+    return PipelineCompiler::Get().queue.Take(owner);
+}
+
+u32 PipelineCompileThreads() {
+    return PipelineCompiler::Get().threads;
+}
+
+std::uint64_t PipelineJobsUnfinished() {
+    return AsyncPipelinesEnabled() ? PipelineCompiler::Get().queue.Unfinished() : 0;
+}
 
 namespace {
 /// bbport (Lantern S1-F02/F03): a graphics pipeline's create info with everything it points to
@@ -469,8 +556,13 @@ GraphicsPipeline::GraphicsPipeline(
     // bbport (Lantern S1-F03): the start's cached pipelines are created in parallel
     // (WarmupJobs): the driver's part runs after this constructor, so everything the create info
     // points to is copied into the job.
+    // bbport (Lantern S1-F02, BB_ASYNC_PIPELINES): a pipeline first seen during play is created
+    // by a compile thread the same way; the draw binds it once it is there
+    // (Pipeline::BindWhenCompiled) or is left out for a while (PipelineCache::GetGraphicsPipeline).
+    // Meanwhile the GPU command thread decodes on and starts the next new pipelines, so a burst of
+    // compiles (area loads: 20-90 at once) runs in parallel.
     WarmupJobs* const warmup = preloading ? warmup_jobs : nullptr;
-    if (warmup) {
+    if (warmup || (!preloading && AsyncPipelinesEnabled())) {
         auto job = std::make_shared<PendingPipeline>();
         auto& j = *job;
         bool ok = true;
@@ -552,6 +644,21 @@ GraphicsPipeline::GraphicsPipeline(
         j.info.pColorBlendState = &j.color_blend;
         j.info.pDynamicState = &j.dynamic;
         // Anything this copy does not know how to own (a chain added later): created here.
+        if (ok && !warmup) {
+            ready.store(false, std::memory_order_relaxed);
+            SubmitPipelineJob(this, [this, job, device, cache = pipeline_cache, name = debug_str] {
+                auto [result, created] = device.createGraphicsPipelineUnique(cache, job->info);
+                ReportPipelineFailure(fmt::format("graphics {}", name), result,
+                                      std::span<const vk::PipelineShaderStageCreateInfo>{
+                                          job->stages.data(), job->stages.size()});
+                ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+                           vk::to_string(result));
+                pipeline = std::move(created);
+                SetObjectName(device, *pipeline, "Graphics Pipeline {}", name);
+                MarkReady();
+            });
+            return;
+        }
         if (ok) {
             ready.store(false, std::memory_order_relaxed);
             warmup->jobs.push_back([this, job, device, cache = pipeline_cache, name = debug_str] {

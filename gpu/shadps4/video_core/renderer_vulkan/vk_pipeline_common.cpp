@@ -3,12 +3,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <span>
 
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "shader_recompiler/resource.h"
+#include "video_core/renderer_vulkan/pipeline_compile_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
@@ -36,12 +38,61 @@ void Pipeline::WaitReady() const noexcept {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
+    // bbport (Lantern S1-F02): still queued (the compile threads busy with the pipelines before
+    // it): compiled here, instead of waiting for them first and then for this one.
+    if (auto job = TakePipelineJob(this)) {
+        job();
+        pipeline_compile_stats.taken.fetch_add(1, std::memory_order_relaxed);
+    }
     while (!ready.load(std::memory_order_acquire)) {
         ready.wait(false, std::memory_order_acquire);
     }
-    g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+    const u64 waited = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - start)
                                .count());
+    g_bb_compile_ns += waited;
+    pipeline_compile_stats.NoteWait(waited);
+}
+
+vk::Pipeline Pipeline::BindWhenCompiled(vk::PipelineBindPoint bind_point) const {
+    if (const vk::Pipeline handle = HandleIfReady()) {
+        return handle;
+    }
+    if (!LatePipelineBindEnabled() || !scheduler.IsRecordingDeferred()) {
+        return Handle(); // waits here (and compiles it here when still queued)
+    }
+    // The recording thread that runs this waits for the compile (or compiles it, when still
+    // queued): the draws after it are recorded meanwhile, and the GPU command thread and the
+    // guest threads that drain behind it do not wait for the compile.
+    pipeline_compile_stats.late_binds.fetch_add(1, std::memory_order_relaxed);
+    scheduler.Record([this, bind_point](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(bind_point, Handle());
+    });
+    return {};
+}
+
+namespace {
+bool EnvOff(const char* name) {
+    const char* env = std::getenv(name);
+    return env && env[0] == '0';
+}
+} // namespace
+
+u64 SkipUncompiledBudgetNs() {
+    static const u64 budget = [] {
+        if (EnvOff("BB_SKIP_UNCOMPILED")) {
+            return u64{0};
+        }
+        const char* env = std::getenv("BB_SKIP_UNCOMPILED_MS");
+        const u64 ms = env && env[0] ? std::strtoull(env, nullptr, 10) : 1000;
+        return ms * 1'000'000;
+    }();
+    return budget;
+}
+
+bool LatePipelineBindEnabled() {
+    static const bool enabled = !EnvOff("BB_LATE_PIPELINE_BIND");
+    return enabled;
 }
 
 void Pipeline::MarkReady() noexcept {

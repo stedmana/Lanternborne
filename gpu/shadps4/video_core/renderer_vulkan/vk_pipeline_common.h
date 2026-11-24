@@ -30,9 +30,27 @@ class Instance;
 class Scheduler;
 class DescriptorHeap;
 
+/// bbport (Lantern S1-F02, docs/pipeline_compiles.md): pipelines first created during play are
+/// created on compile threads (BB_ASYNC_PIPELINES=0: where they are selected, as before).
+bool AsyncPipelinesEnabled();
+/// Runs `job`, which creates `owner`, on a compile thread, first in, first out.
+void SubmitPipelineJob(const void* owner, std::function<void()> job);
+/// `owner`'s job when no compile thread has started it yet (the caller runs it), else empty
+/// (BB_PIPELINE_TAKE=0: always empty).
+std::function<void()> TakePipelineJob(const void* owner);
+/// The number of compile threads (BB_PIPELINE_THREADS).
+u32 PipelineCompileThreads();
 /// bbport: pipelines handed to compile threads and not created yet (the driver cache is not
 /// saved during play while any are: S1-F01).
 std::uint64_t PipelineJobsUnfinished();
+
+/// bbport (Lantern S1-F02): what a draw does with a pipeline still compiling. A draw the
+/// pipeline cache may leave out (PipelineCache::AsyncSkippable) is left out for at most this long
+/// (BB_SKIP_UNCOMPILED_MS, default 1000; BB_SKIP_UNCOMPILED=0: never, 0 returned).
+u64 SkipUncompiledBudgetNs();
+/// Other draws and dispatches bind it on the recording threads, which wait for it there
+/// (BB_LATE_PIPELINE_BIND=0: the thread recording the draw waits, as before).
+bool LatePipelineBindEnabled();
 
 /// bbport (Lantern S1-F03): the start's cached pipelines are created on several threads
 /// (PipelineCache::WarmUp, BB_WARMUP_THREADS). While this is set on the thread that rebuilds
@@ -71,6 +89,17 @@ public:
         return ready.load(std::memory_order_acquire) ? *pipeline : vk::Pipeline{};
     }
 
+    /// bbport (Lantern S1-F02): the handle for the draw or dispatch being recorded to bind. For a
+    /// pipeline still compiling, records its bind as a command of its own, which a recording
+    /// thread runs once the pipeline is there (it waits for it, or compiles it when still queued),
+    /// and returns null: the command then binds nothing. Recording on this thread (or
+    /// BB_LATE_PIPELINE_BIND=0): waits here and returns the handle.
+    [[nodiscard]] vk::Pipeline BindWhenCompiled(vk::PipelineBindPoint bind_point) const;
+
+    /// bbport: when a draw of this pipeline was first left out while it compiled (0: never).
+    /// Only the GPU command thread uses it (PipelineCache::GetGraphicsPipeline).
+    mutable u64 first_skip_ns = 0;
+
     vk::PipelineLayout GetLayout() const noexcept {
         return *pipeline_layout;
     }
@@ -101,7 +130,8 @@ public:
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
-    /// bbport: blocks until another thread has stored `pipeline` (Handle, destructors).
+    /// bbport: blocks until another thread has stored `pipeline` (Handle, destructors); runs
+    /// the job itself when no compile thread has started it (TakePipelineJob).
     void WaitReady() const noexcept;
     /// bbport: the creating thread stores `pipeline`, then sets this (release) and wakes waiters.
     void MarkReady() noexcept;
