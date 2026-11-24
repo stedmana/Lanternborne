@@ -9,6 +9,8 @@
 //   BB_PUSH_DESCRIPTORS=auto (default, or unset)  off on the stock Adreno driver, on elsewhere
 //   BB_PUSH_DESCRIPTORS=0                          off: the emulation below on any driver
 //   BB_PUSH_DESCRIPTORS=1                          on: the driver's push descriptors (old behaviour)
+//   BB_PUSH_DESCRIPTORS=main | passes              diagnostics: off for the main pipelines only, or
+//                                                  the host passes' pushes emulated only
 //
 // With push descriptors off:
 //  - Instance::MaxPushDescriptors() is 0, so the main pipelines use their descriptor-set path
@@ -41,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -480,22 +483,32 @@ bool Take(T& slot, T& real) {
 /// default dispatcher. Returns true when they are off (Instance::MaxPushDescriptors() is then 0).
 bool Install(VkDevice device, vk::DriverId driver) {
     const char* env = std::getenv("BB_PUSH_DESCRIPTORS");
+    const std::string value = env ? env : "";
     const bool stock_adreno = driver == vk::DriverId::eQualcommProprietary;
     bool off;
+    // Diagnostics (tests on a driver whose push descriptors work): "main" turns them off for the
+    // main pipelines only (DescriptorHeap), "passes" emulates the host passes' pushes only.
+    bool main_off, emulate;
     const char* why;
-    if (env && env[0] == '0' && env[1] == '\0') {
+    if (value == "0") {
         off = true;
         why = "BB_PUSH_DESCRIPTORS=0";
-    } else if (env && env[0] == '1' && env[1] == '\0') {
+    } else if (value == "1") {
         off = false;
         why = "BB_PUSH_DESCRIPTORS=1";
+    } else if (value == "main" || value == "passes") {
+        off = true;
+        why = value == "main" ? "BB_PUSH_DESCRIPTORS=main (diagnostic)"
+                              : "BB_PUSH_DESCRIPTORS=passes (diagnostic)";
     } else {
         off = stock_adreno;
         why = stock_adreno ? "auto: the stock Adreno driver corrupts memory with them"
                            : "auto: not the stock Adreno driver";
     }
+    main_off = off && value != "passes";
+    emulate = off && value != "main";
     auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
-    if (off) {
+    if (emulate) {
         const bool complete =
             Take(d.vkGetDeviceProcAddr, real_get_proc) &&
             Take(d.vkCreateDescriptorSetLayout, real_create_set_layout) &&
@@ -514,7 +527,7 @@ bool Install(VkDevice device, vk::DriverId driver) {
             Take(d.vkUpdateDescriptorSets, real_update_sets) &&
             Take(d.vkCmdBindDescriptorSets, real_bind_sets);
         if (!complete) {
-            off = false;
+            off = main_off = emulate = false;
             why = "the driver lacks an entry point the emulation needs";
         } else {
             our_device = device;
@@ -530,8 +543,11 @@ bool Install(VkDevice device, vk::DriverId driver) {
             d.vkDestroyCommandPool = &DestroyCmdPool;
         }
     }
-    std::printf("Vulkan: push descriptors %s (%s)%s\n", off ? "OFF" : "on", why,
-                off ? ": emulated with descriptor sets" : "");
+    std::printf("Vulkan: push descriptors %s (%s)%s%s\n", off ? "OFF" : "on", why,
+                main_off ? ": main pipelines bind descriptor sets" : "",
+                emulate ? (main_off ? ", host passes' pushes emulated with descriptor sets"
+                                    : ": host passes' pushes emulated with descriptor sets")
+                        : "");
     if (stock_adreno) {
         std::printf("WARNING: the phone's own (stock) Adreno Vulkan driver is in use. It corrupts "
                     "memory with push descriptors (%s). The bundled Turnip driver (GPU driver: "
@@ -539,7 +555,7 @@ bool Install(VkDevice device, vk::DriverId driver) {
                     off ? "worked around: they are emulated" : "NOT worked around: expect crashes");
     }
     std::fflush(stdout);
-    return off;
+    return main_off;
 }
 
 } // namespace BbPushDescFallback
