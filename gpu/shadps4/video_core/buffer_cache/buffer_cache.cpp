@@ -906,6 +906,15 @@ void BufferCache::EnsureBdaTablePages(u64 offset, u64 size) {
 }
 
 BufferCache::~BufferCache() {
+    // bbport (S1-F66): a background spare block not taken: freed here, or by its thread.
+    if (spare_residency) {
+        std::scoped_lock lk{spare_residency->mutex};
+        if (spare_residency->done && spare_residency->memory) {
+            instance.GetDevice().freeMemory(spare_residency->memory);
+        }
+        spare_residency->abandoned = true;
+        spare_residency.reset();
+    }
     // bbport BB_UMA: the demoter uses the scheduler and the granule table: stopped first.
     if (uma_demoter.joinable()) {
         uma_demoter.request_stop();
@@ -1927,6 +1936,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         vram_blocks += range.end - range.start;
     }
 
+    // bbport (Lantern Engine, S1-F30): blocks put into slots other blocks left, cleared below.
+    boost::container::small_vector<u64, 16> reused;
     if (vram_blocks != 0) {
         // bbport: the slots of blocks that left VRAM first, block by block. A request of several
         // blocks only ever took new space, and the free slots piled up while new 64 MiB chunks
@@ -1935,6 +1946,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         for (const auto& range : bind_ranges) {
             u64 block = range.start;
             for (; block < range.end && free_slot_count != 0; ++block) {
+                reused.push_back(block);
                 const auto [memory, memory_offset] = AllocateResidency(block_size);
                 auto* last = binds.empty() ? nullptr : &binds.back();
                 if (last && last->end == block && last->memory == memory &&
@@ -1994,6 +2006,28 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
                 .memory = bind.memory,
                 .memoryOffset = bind.offset,
             });
+            // bbport (Lantern Engine, S1-F30): an arena replaced by a migration (GetArena) still
+            // covers these addresses and can still be bound by a draw; it gets the same memory,
+            // as eviction unbinds it from every arena. Bound only in the new one, a block evicted
+            // and back after a migration read zeros through the old arena: objects and textures
+            // went missing. (Sparse arenas only: a Backed arena owns its memory and is migrated
+            // by copy, MigrateBackedArenas.)
+            const VAddr bind_begin = bind.start << block_shift;
+            const VAddr bind_end = bind.end << block_shift;
+            for (const auto& other : arenas) {
+                if (&other == arena || other.cpu_addr >= bind_end ||
+                    other.cpu_addr + other.size_bytes <= bind_begin) {
+                    continue;
+                }
+                const VAddr begin = std::max<VAddr>(bind_begin, other.cpu_addr);
+                const VAddr end = std::min<VAddr>(bind_end, other.cpu_addr + other.size_bytes);
+                BindsForArena(&other)->binds.emplace_back(vk::SparseMemoryBind{
+                    .resourceOffset = begin - other.cpu_addr,
+                    .size = end - begin,
+                    .memory = bind.memory,
+                    .memoryOffset = bind.offset + (begin - bind_begin),
+                });
+            }
         }
         for (u64 block = 0; block < bind_size; block += block_size) {
             *(bda_addrs++) = arena->BufferDeviceAddress() + resource_offset + block;
@@ -2008,6 +2042,22 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         EnsureBdaTablePages(copy.dstOffset, copy.size);
     }
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+
+    // bbport (Lantern Engine, S1-F30): a slot another block left still holds that block's data;
+    // only the ranges bound are uploaded into it. Vertex buffers are bound without a size
+    // (dynamic vertex input), so a draw reading past its range read zeros in new VRAM (the
+    // driver clears it) and read the other block's data in a reused slot: stretched polygons,
+    // flashing lights. Cleared like new VRAM, before the uploads that follow. (Sparse arenas
+    // only: in a Backed arena a block always comes back to its own place.)
+    for (size_t i = 0; i < reused.size();) {
+        size_t j = i + 1;
+        while (j < reused.size() && reused[j] == reused[j - 1] + 1) {
+            ++j;
+        }
+        runtime.FillBuffer(arena, (reused[i] << block_shift) - arena->cpu_addr,
+                           u64(j - i) * block_size, 0u);
+        i = j;
+    }
 }
 
 std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
@@ -2096,8 +2146,9 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     };
     if (residency_used + bytes > residency_size) {
         u64 size = std::max(bytes, ResidencyBlock);
+        // bbport (S1-F66): null when it failed or did not come within 50 ms.
         vk::DeviceMemory memory =
-            size == ResidencyBlock && spare_residency.valid() ? spare_residency.get() : vk::DeviceMemory{};
+            size == ResidencyBlock && spare_residency ? TakeSpareResidency() : vk::DeviceMemory{};
         // bbport: VRAM full and no system memory to spill to (NVIDIA's sparse buffers take VRAM
         // only; RTX 3050 4 GB: "Failed to allocate 64 MiB for guest memory copies", the game
         // stopped): the texture collector evicts by submissions again for a while, and this
@@ -2161,16 +2212,85 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     const u64 offset = residency_used;
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
-    if (!spare_residency.valid() && residency_used * 2 >= residency_size) {
-        spare_residency = std::async(std::launch::async, allocate, ResidencyBlock);
+    // bbport (S1-F66): no spare block while memory is tight (UpdateVramLevel).
+    if (!spare_residency && residency_used * 2 >= residency_size && vram_level == 0) {
+        auto spare = std::make_shared<SpareBlock>();
+        spare_residency = spare;
+        std::thread([this, spare, allocate] {
+            const vk::DeviceMemory memory = allocate(ResidencyBlock);
+            std::scoped_lock lk{spare->mutex};
+            if (spare->abandoned) {
+                // Stage B stopped waiting and allocated on its own.
+                if (memory) {
+                    instance.GetDevice().freeMemory(memory);
+                    BbStats::residency_alloc_bytes.fetch_sub(ResidencyBlock,
+                                                             std::memory_order_relaxed);
+                    BbStats::device_free_bytes.fetch_add(ResidencyBlock, std::memory_order_relaxed);
+                }
+                return;
+            }
+            spare->memory = memory;
+            spare->done = true;
+            spare->cv.notify_all();
+        }).detach();
     }
     NoteResidencyUnused();
     return {residency_memory, offset};
 }
 
+vk::DeviceMemory BufferCache::TakeSpareResidency() {
+    const auto spare = std::move(spare_residency);
+    spare_residency.reset();
+    if (!spare) {
+        return {};
+    }
+    std::unique_lock lk{spare->mutex};
+    if (!spare->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return spare->done; })) {
+        spare->abandoned = true;
+        if (spare_residency_timeouts++ < 10) {
+            std::printf("Guest memory: the background 64 MiB block was not ready after 50 ms; "
+                        "allocated directly (it is freed when it comes)\n");
+        }
+        return {};
+    }
+    return spare->memory;
+}
+
+void BufferCache::UpdateVramLevel(u32 now) {
+    if (now == vram_level_second) {
+        return;
+    }
+    vram_level_second = now;
+    static const u64 percent = [] {
+        const char* env = std::getenv("BB_VRAM_PRESSURE_PERCENT");
+        return std::min<u64>(env ? std::strtoull(env, nullptr, 10) : 85, 95);
+    }();
+    int level = 0;
+    u64 used = 0, budget = 0;
+    if (percent != 0 && instance.CanReportMemoryUsage()) {
+        used = instance.GetDeviceMemoryUsage();
+        budget = instance.GetDeviceMemoryBudgetNow();
+        if (budget != 0) {
+            level = used * 100 >= budget * (percent + 5) ? 2 : used * 100 >= budget * percent ? 1 : 0;
+        }
+    }
+    if (level != vram_level && vram_level_reports < 40) {
+        ++vram_level_reports;
+        static constexpr const char* kWhat[] = {
+            "room again: copies of the game's data stay until over the cap",
+            "tight: copies unused for 30 s go back to the game's memory, no spare block",
+            "full: copies unused for 10 s go back to the game's memory, no spare block",
+        };
+        std::printf("Guest memory: device memory %llu of %llu MiB budget, %s\n",
+                    (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20),
+                    kWhat[level]);
+    }
+    vram_level = level;
+}
+
 void BufferCache::NoteResidencyUnused() {
     const u64 unused = free_slot_count * block_size + (residency_size - residency_used) +
-                       (spare_residency.valid() ? 64_MB : 0);
+                       (spare_residency ? 64_MB : 0);
     BbStats::residency_unused_bytes.store(unused, std::memory_order_relaxed);
     BbStats::residency_chunk_count.store(residency_chunks.size(), std::memory_order_relaxed);
 }
@@ -2463,7 +2583,13 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
         return;
     }
     copy_fifo_scan_tick = tick;
-    const u32 idle_seconds = VramIdleSeconds(); // 0: no idle test (the oldest go whatever their use)
+    u32 idle_seconds = VramIdleSeconds(); // 0: no idle test (the oldest go whatever their use)
+    // bbport (Lantern Engine, S1-F66): memory tight against the driver's budget (the system's RAM
+    // on a phone): idle copies go back sooner, below the cap too.
+    UpdateVramLevel(now);
+    if (vram_level != 0 && idle_seconds != 0) {
+        idle_seconds = std::min<u32>(idle_seconds, vram_level == 2 ? 10 : 30);
+    }
     if (!copy_fifo_logged) {
         copy_fifo_logged = true;
         std::printf("VRAM copies: FIFO queue, cap %llu MiB, idle >= %u s\n",
@@ -2478,7 +2604,7 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     BbStats::vram_copy_bytes.store(bytes, std::memory_order_relaxed);
     BbStats::vram_copy_queue_length.store(copy_fifo.size(), std::memory_order_relaxed);
     const u64 cap = CopyCapBytes(), low = cap - cap / 10;
-    if (bytes > cap) {
+    if (bytes > cap || vram_level != 0) {
         copy_fifo_draining = true;
     } else if (bytes <= low) {
         copy_fifo_draining = false;
@@ -2493,7 +2619,9 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     if (copy_budget_blocks == 0) {
         return;
     }
-    const u64 wanted = std::min<u64>(copy_budget_blocks, (bytes - low + block_size - 1) >> block_shift);
+    // bbport (S1-F66): under memory pressure, idle copies go back below the cap too.
+    const u64 over = bytes > low ? (bytes - low + block_size - 1) >> block_shift : 0;
+    const u64 wanted = vram_level != 0 ? copy_budget_blocks : std::min<u64>(copy_budget_blocks, over);
     std::vector<u64> take;
     std::vector<CopyEntry> second_chance;
     const size_t limit = std::min<size_t>(copy_fifo.size(), 8192);

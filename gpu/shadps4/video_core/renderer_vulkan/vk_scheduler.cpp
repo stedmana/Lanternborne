@@ -27,11 +27,62 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_submit_result.h"
 #include "bbport_threads.h"
 
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
+
+// bbport (Lantern Engine, S1-F24): queue-submit failures. Out of memory waits for the last
+// submission and retries once; anything else, or a second failure, stops the port with a
+// report (exit code 23) instead of carrying on with a tick the GPU will never signal.
+std::atomic<u32>& SubmitResult::EngineReports() {
+    static std::atomic<u32> reports{0};
+    return reports;
+}
+
+void SubmitResult::EngineSink::DeviceLost(Site site) {
+    Breadcrumbs::ReportDeviceLost(SiteName(site));
+}
+
+void SubmitResult::EngineSink::Report(Site site, Outcome outcome, std::int32_t code) {
+    LOG_CRITICAL(Render_Vulkan,
+                 "GPU {} failed: {} ({}, VkResult {}): the engine stops (exit code {}); the GPU "
+                 "did not take this work, and everything waiting for it would never finish",
+                 SiteName(site), vk::to_string(static_cast<vk::Result>(code)),
+                 OutcomeName(outcome), code, kStopExitCode);
+}
+
+SubmitResult::RetryCounters& SubmitResult::EngineRetries() {
+    static RetryCounters counters;
+    return counters;
+}
+
+void SubmitResult::EngineSink::Retry(Site site, Outcome first, Relief relief, std::int32_t code,
+                                     const RetryCounters& counters) {
+    const char* what =
+        relief == Relief::Stuck ? "the GPU did not finish its work in 2 s, not retried"
+        : relief != Relief::Relieved ? "waiting for the GPU failed, not retried"
+        : code == kSuccess
+            ? "waited for the GPU to finish its work, retried once: submitted"
+            : "waited for the GPU to finish its work, retried once: failed again";
+    LOG_WARNING(Render_Vulkan,
+                "GPU {} {} (BB_SUBMIT_OOM_RETRY): {}; retries {}, recovered {} (lines after {} "
+                "not printed)",
+                SiteName(site), OutcomeName(first), what,
+                counters.retries.load(std::memory_order_relaxed),
+                counters.recovered.load(std::memory_order_relaxed), kMaxRetryLines);
+}
+
+void SubmitResult::EngineSink::Stuck(Site site) {
+    Breadcrumbs::ReportStuck(SiteName(site));
+}
+
+void SubmitResult::EngineSink::Stop(Site, Outcome) {
+    assert_fail_impl(); // Android (shim/common/assert.cpp): flushes and exits with code 23
+    std::_Exit(kStopExitCode);
+}
 
 namespace {
 // bbport: ProducerScope state of this thread: the producer function it is in (any scheduler).
@@ -158,6 +209,11 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         if (async_submit) {
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }
+    }
+    // bbport BB_SUBMIT_OOM_RETRY (default on; 0: off): out of memory at a queue submit waits
+    // for the last submission and retries once (Lantern Engine, S1-F24).
+    if (const char* retry = std::getenv("BB_SUBMIT_OOM_RETRY")) {
+        oom_retry = retry[0] != '0';
     }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
@@ -792,7 +848,7 @@ namespace {
 BbWait::Event deferred_signals_event;
 } // namespace
 
-void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+void Scheduler::SignalAfterHostCopies(std::function<void()> signal, u64 label, u32 label_size) {
     // A direct segment queues it too: signals queued before it must not be overtaken.
     if (!IsRecordingDeferred() && !direct_segment) {
         WaitHostCopies();
@@ -800,7 +856,8 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+    const u64 seq = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed) + 1;
+    NoteDeferredLabel(label, label_size, seq);
     RecordOrdered([signal = std::move(signal), done = deferred_signals_done]() mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
@@ -831,7 +888,79 @@ void Scheduler::ReleaseHeldSignals() {
 }
 
 void Scheduler::WaitDeferredSignals() {
+    WaitDeferredSignalsUpTo(deferred_signals_issued.load(std::memory_order_relaxed));
+}
+
+bool Scheduler::FenceOrderScoped() {
+    static const bool on = [] {
+        // bbport (S1-F38): Android default all (every deferred signal before a CPU write);
+        // BB_FENCE_ORDER=ordered waits only for the ones the hardware would have written first.
+        const char* env = std::getenv("BB_FENCE_ORDER");
+        const bool ordered = env && std::strcmp(env, "ordered") == 0;
+        if (ordered) {
+            std::printf("GPU: WriteData and DMA wait only for the fences the command processor "
+                        "would have written before them (BB_FENCE_ORDER=ordered)\n");
+        }
+        return ordered;
+    }();
+    return on;
+}
+
+void Scheduler::WaitDeferredSignalsFor(u64 address, u64 size, u64 src, u64 src_size) {
+    if (!FenceOrderScoped()) {
+        WaitDeferredSignals();
+        return;
+    }
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
+    const u64 done = deferred_signals_done->load(std::memory_order_acquire);
+    if (done >= issued) {
+        return;
+    }
+    // Signals complete in the order they were issued (RecordOrdered, BbCopy::AfterCopies keep
+    // it): waiting for the newest one needed covers the ones before it.
+    u64 need = std::min(signal_barrier.load(std::memory_order_relaxed), issued);
+    need = std::max(need, NewestLabelOverlap(done, address, size));
+    if (src_size != 0) {
+        need = std::max(need, NewestLabelOverlap(done, src, src_size));
+    }
+    if (need <= done) {
+        return;
+    }
+    WaitDeferredSignalsUpTo(need);
+}
+
+void Scheduler::NoteDeferredLabel(u64 label, u32 label_size, u64 seq) {
+    if (label_size == 0) {
+        // Not a label write (GPU idle, an interrupt, a GDS store): nothing may overtake it.
+        signal_barrier.store(seq, std::memory_order_relaxed);
+        return;
+    }
+    auto& entry = deferred_labels[deferred_label_count++ % DeferredLabels];
+    deferred_label_lost = std::max(deferred_label_lost, entry.seq);
+    entry = {label, label_size, seq};
+}
+
+u64 Scheduler::NewestLabelOverlap(u64 done, u64 address, u64 size) const {
+    if (size == 0) {
+        return 0;
+    }
+    // An entry overwritten while its signal may still be pending counts as overlapping.
+    u64 newest = deferred_label_lost > done ? deferred_label_lost : 0;
+    const u64 count = std::min<u64>(deferred_label_count, DeferredLabels);
+    for (u64 i = 0; i < count; ++i) {
+        const auto& entry = deferred_labels[(deferred_label_count - 1 - i) % DeferredLabels];
+        if (entry.seq <= done) {
+            break; // this one and the older ones are written
+        }
+        if (entry.address < address + size && address < entry.address + entry.size) {
+            newest = std::max(newest, entry.seq);
+        }
+    }
+    return newest;
+}
+
+void Scheduler::WaitDeferredSignalsUpTo(u64 need) {
+    const u64 issued = need;
     if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
@@ -1008,6 +1137,23 @@ void Scheduler::MaybeSplit() {
     batch->segments[current_segment] = vk::CommandBuffer{};
     segment_bytes = 0;
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
+    // bbport (Lantern Engine, S1-F40; BB_PEER_WAKE=0 turns it off): the recording thread of the
+    // segment just cut wakes the next segment's sleeping thread when it takes its next chunk, so
+    // this thread does not pay the wake-up syscall (futex wakes are expensive on phones).
+    static const bool peer_wake = [] {
+        const char* env = std::getenv("BB_PEER_WAKE");
+        return !(env && env[0] == '0');
+    }();
+    if (peer_wake && workers.size() > 1) {
+        const u32 next_index = current_segment % workers.size();
+        Worker& done = *workers[(current_segment - 1) % workers.size()];
+        Worker& next = *workers[next_index];
+        std::scoped_lock lk{recorder_mutex};
+        if (next.sleeping && !next.peer_wakes && !done.queue.empty() && done.wake_next == NoPeer) {
+            done.wake_next = next_index;
+            next.peer_wakes = true;
+        }
+    }
     // The next command buffer starts without dynamic state: the next draw sets all of it.
     // Everything else (pipeline, vertex and index buffers, descriptors, push constants) every
     // draw and dispatch records itself.
@@ -1070,7 +1216,7 @@ void Scheduler::HandOver() {
                 ++batch->handed[current_segment];
             }
             worker.queued.store(worker.queue.size(), std::memory_order_release);
-            wake = worker.sleeping;
+            wake = worker.sleeping && !worker.peer_wakes;
         }
         if (ordered) {
             // They run after the commands handed over with them (recorded before or among them).
@@ -1093,7 +1239,7 @@ void Scheduler::HandOver() {
             // a few percent of the frame rate on 4 cores / 8 threads. A thread that is awake
             // picks them up by itself.
             if (!ordered_running) {
-                wake |= worker.sleeping;
+                wake |= worker.sleeping && !worker.peer_wakes;
             }
         }
     }
@@ -1254,16 +1400,22 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
             }
         }
         std::unique_ptr<RecordChunk> chunk;
+        u32 wake_peer = NoPeer;
         {
             std::unique_lock lk{recorder_mutex};
             if (!has_work()) {
                 worker.sleeping = true;
-                worker.cv.wait(lk, stoken, has_work);
+                worker.cv.wait(lk, stoken, [&] { return has_work() || worker.peer_wakes; });
                 worker.sleeping = false;
+                worker.peer_wakes = false;
                 if (!has_work()) {
-                    return; // stop requested
+                    if (stoken.stop_requested()) {
+                        return;
+                    }
+                    continue;
                 }
             }
+            wake_peer = std::exchange(worker.wake_next, NoPeer);
             if (OrderedReady()) {
                 // Every chunk whose commands are recorded, in order.
                 do {
@@ -1278,6 +1430,9 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
                 worker.queued.store(worker.queue.size(), std::memory_order_release);
                 worker.busy = true;
             }
+        }
+        if (wake_peer != NoPeer) {
+            workers[wake_peer]->cv.notify_one();
         }
         if (!ordered.empty()) {
             for (auto& task : ordered) {
@@ -1497,6 +1652,26 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 #endif
 }
 
+SubmitResult::Relief Scheduler::RelieveSubmitMemory() {
+    return SubmitResult::Relieve(
+        submitted_tick.load(std::memory_order_acquire),
+        [this](u64 tick) {
+            const vk::Semaphore timeline = work_semaphore.Handle();
+            const vk::SemaphoreWaitInfo wait_info = {
+                .semaphoreCount = 1,
+                .pSemaphores = &timeline,
+                .pValues = &tick,
+            };
+            const vk::Result result =
+                instance.GetDevice().waitSemaphores(&wait_info, SubmitResult::kReliefWaitNs);
+            if (result == vk::Result::eSuccess) {
+                work_semaphore.Refresh();
+            }
+            return static_cast<std::int32_t>(result);
+        },
+        SubmitResult::EngineRetries());
+}
+
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
     if (async_submit) {
@@ -1579,16 +1754,24 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pSignalSemaphores = info.signal_semas.data(),
     };
 
-    for (auto& operation : info.before_submit) {
-        operation();
+    SubmitResult::EngineSink sink;
+    auto relieve = [this] { return RelieveSubmitMemory(); };
+    SubmitResult::Recovery<decltype(relieve)> recovery{oom_retry, static_cast<bool>(info.fence),
+                                                       SubmitResult::EngineRetries(), relieve};
+    const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
+        info.before_submit, SubmitResult::Site::QueueSubmit,
+        [&](SubmitResult::Attempt attempt) {
+            if (attempt == SubmitResult::Attempt::First) {
+                ImGui::Core::TextureManager::Submit();
+            }
+            const vk::Result result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+            NoteSubmission(signal_value, info, result);
+            return static_cast<std::int32_t>(result);
+        },
+        recovery, SubmitResult::EngineReports(), sink);
+    if (outcome != SubmitResult::Outcome::Submitted) {
+        return; // not reached: the sink stops the port
     }
-    ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    NoteSubmission(signal_value, info, submit_result);
-    if (submit_result == vk::Result::eErrorDeviceLost) {
-        Breadcrumbs::ReportDeviceLost("submit");
-    }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     submitted_tick.store(signal_value, std::memory_order_release);
     submitted_tick.notify_all();
 
@@ -1663,15 +1846,22 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         };
         {
             std::scoped_lock lk{submit_mutex};
-            for (auto& operation : info.before_submit) {
-                operation();
+            SubmitResult::EngineSink sink;
+            auto relieve = [this] { return RelieveSubmitMemory(); };
+            SubmitResult::Recovery<decltype(relieve)> recovery{
+                oom_retry, static_cast<bool>(info.fence), SubmitResult::EngineRetries(), relieve};
+            const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
+                info.before_submit, SubmitResult::Site::QueueSubmitAsync,
+                [&](SubmitResult::Attempt) {
+                    const vk::Result result =
+                        instance.GetGraphicsQueue().submit(submit_info, info.fence);
+                    NoteSubmission(signal_value, info, result);
+                    return static_cast<std::int32_t>(result);
+                },
+                recovery, SubmitResult::EngineReports(), sink);
+            if (outcome != SubmitResult::Outcome::Submitted) {
+                return; // not reached: the sink stops the port
             }
-            const auto result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-            NoteSubmission(signal_value, info, result);
-            if (result == vk::Result::eErrorDeviceLost) {
-                Breadcrumbs::ReportDeviceLost("submit");
-            }
-            ASSERT_MSG(result != vk::Result::eErrorDeviceLost, "Device lost during submit");
         }
         submitted_tick.store(signal_value, std::memory_order_release);
         submitted_tick.notify_all();

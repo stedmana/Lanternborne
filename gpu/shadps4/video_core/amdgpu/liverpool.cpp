@@ -92,6 +92,26 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     return span.subspan(offset);
 }
 
+// bbport (Lantern Engine, S1-F33): dwords the parser cannot read as a packet (a non-zero type-0
+// register write or a type-1 packet, which the game never writes) mean the packet before had the
+// wrong size or the buffer changed while it was read. They are stepped over up to the next dword
+// that reads as a padding packet or a type-3 packet that fits in the buffer, instead of stopping
+// the engine ("Unimplemented PM4 type 0" after a NOP whose size swallowed the packets behind it).
+static size_t UnreadableDwords(std::span<const u32> span) {
+    for (size_t i = 1; i < span.size(); ++i) {
+        const auto& header = *reinterpret_cast<const PM4Header*>(&span[i]);
+        if (header.type == 2) {
+            return i;
+        }
+        // Bits 2-7 of a type-3 header are reserved (zero).
+        if (header.type == 3 && (header.raw & 0xfc) == 0 &&
+            header.type3.NumWords() < span.size() - i) {
+            return i;
+        }
+    }
+    return span.size();
+}
+
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
@@ -123,6 +143,23 @@ void Liverpool::ProcessCommands() {
         callback();
     }
 }
+
+namespace {
+/// bbport (Lantern Engine, S1-F37) BB_SUBMIT_END_TASKS (Android default off; 1: on): see the end
+/// of Liverpool::Process.
+bool SubmitEndTasks() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SUBMIT_END_TASKS");
+        const bool enabled = env && env[0] == '1';
+        if (enabled) {
+            std::printf("GPU: end of decoded work handed to the draw recording thread "
+                        "(BB_SUBMIT_END_TASKS=1)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+} // namespace
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
@@ -257,9 +294,43 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        // bbport (Lantern Engine, S1-F37) BB_SUBMIT_END_TASKS=1: without honest labels (copy
+        // mode) the end of the decoded work is handed to the draw recording thread in order
+        // instead of this thread draining it (OnSubmit waited 27-35% of the time in dense areas
+        // on desktop, and the recording thread ran dry meanwhile and until the next submission
+        // was decoded). GPU idle comes from the deferred signal chain (SignalAfterHostCopies),
+        // after every fence before it, as the drain and WaitDeferredSignals below gave it; only
+        // if nothing was submitted since (SignalGpuIdle). A hoist window holding it back is
+        // released when the recording thread runs dry (its idle hook). It goes before the
+        // frame's cache work, which no longer delays it.
+        const bool end_tasks =
+            rasterizer && !Vulkan::Rasterizer::HonestLabels() && SubmitEndTasks();
+        if (end_tasks) {
+            struct IdleSignal {
+                Liverpool* self;
+                u64 generation;
+            } signal{this, 0};
+            bool decoded;
+            {
+                std::scoped_lock lk{submit_mutex};
+                decoded = num_submits == 0;
+                signal.generation = submissions_total;
+            }
+            // Not everything decoded: a submission came after the loop; it runs again.
+            if (decoded) {
+                rasterizer->RunInOrder(
+                    [](Vulkan::Rasterizer& r, const u8* data) {
+                        IdleSignal idle;
+                        std::memcpy(&idle, data, sizeof(idle));
+                        r.SignalAfterHostCopies(
+                            [idle] { idle.self->SignalGpuIdle(idle.generation); });
+                    },
+                    &signal, sizeof(signal), BbToggle::PipelinedTasks, false);
+            }
+        }
         if (submit_done) {
             VideoCore::EndCapture();
-            if (rasterizer && rasterizer->PipeSignals()) {
+            if (rasterizer && (rasterizer->PipeSignals() || end_tasks)) {
                 // BB_PIPE_SIGNALS: the frame's cache work runs on the recording thread after the
                 // frame (this thread decodes the next one meanwhile instead of waiting for it).
                 static constexpr u8 none = 0;
@@ -277,6 +348,9 @@ void Liverpool::Process(std::stop_token stoken) {
         }
         // BB_SUBMIT_LOCK=decode: a frame ended after its submissions were all decoded.
         SignalDecodedFrames();
+        if (end_tasks) {
+            continue;
+        }
 
         // bbport: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
         // the objects that hold its fence labels. The labels must be written before: the draw
@@ -498,7 +572,25 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     } else if (Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.
-        rasterizer.SignalAfterHostCopies([eop, seq] { SignalEop(eop, seq); });
+        // bbport (Lantern Engine, S1-F38): the label it writes, for the writes that may not
+        // overtake it (BB_FENCE_ORDER=ordered); an interrupt or no label: nothing may.
+        u32 label_size = 0;
+        if (eop.int_sel.Value() == InterruptSelect::None) {
+            switch (eop.data_sel.Value()) {
+            case DataSelect::Data32Low:
+                label_size = sizeof(u32);
+                break;
+            case DataSelect::Data64:
+            case DataSelect::GpuClock64:
+            case DataSelect::PerfCounter:
+                label_size = sizeof(u64);
+                break;
+            default:
+                break;
+            }
+        }
+        rasterizer.SignalAfterHostCopies([eop, seq] { SignalEop(eop, seq); },
+                                         reinterpret_cast<VAddr>(eop.Address<u8>()), label_size);
     } else {
         // Labels are written in order: not before the ones deferred to the recording thread.
         rasterizer.WaitHostCopies();
@@ -537,7 +629,12 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     if ((dma_data->dst_sel == DmaDataDst::Memory || dma_data->dst_sel == DmaDataDst::MemoryUsingL2) &&
         rasterizer.DmaMayWriteOnCpu(dma_data->DstAddress<VAddr>(), dma_data->NumBytes())) {
         rasterizer.WaitHostCopiesFor(dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
-        rasterizer.WaitDeferredSignals();
+        // bbport (S1-F38): only the fences it must follow with BB_FENCE_ORDER=ordered.
+        const bool reads_memory = dma_data->src_sel == DmaDataSrc::Memory ||
+                                  dma_data->src_sel == DmaDataSrc::MemoryUsingL2;
+        rasterizer.WaitDeferredSignalsFor(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(),
+                                          reads_memory ? dma_data->SrcAddress<VAddr>() : 0,
+                                          reads_memory ? dma_data->NumBytes() : 0);
     }
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
@@ -580,6 +677,64 @@ void RunZpassDone(Vulkan::Rasterizer& rasterizer, const u8* data) {
     ZpassEvent event;
     std::memcpy(&event, data, sizeof(event));
     rasterizer.OcclusionEvent(event.address, event.pairs);
+}
+
+// bbport (Lantern Engine, S1-F07): the stand-in occlusion counts (BB_OCCLUSION_QUERIES off, the
+// default) in stream order. The game starts every query (0x1077660) with a DMA_DATA that zeroes
+// its 128-byte block, a WAIT_REG_MEM, then the counter dump; it reads the query as done only
+// when all 16 counters have bit 63 (0x216a3ca). That WAIT_REG_MEM is function 5 (>=) against
+// reference 0 with mask 0xffffffff on the PFP, so it always passes: it orders the PFP after the
+// DMA fill and does not wait for the zero. With the draw pipe the DMA runs later, on the
+// recording thread (RunDmaData), but the dump was written at once at decode: the zeroing landed
+// after the counts and the query never finished. The game polls its unfinished queries every
+// frame and makes new ones in their place: FPS fell over a session, and when the game could make
+// no more, it began a query with no handle (null read at guest+0x2169edc).
+// BB_ZPASS_IN_ORDER=0: written at decode, as before.
+struct ZpassDump {
+    VAddr address;
+    u64 value;
+    u32 num_pairs;
+};
+
+bool ZpassInOrder() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ZPASS_IN_ORDER");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+void WriteZpassCounters(Vulkan::Rasterizer* rasterizer, const ZpassDump& dump, bool in_order) {
+    u64* results = reinterpret_cast<u64*>(dump.address);
+    const u64 size = u64(dump.num_pairs) * 2 * sizeof(u64);
+    bool waited = false;
+    for (u32 i = 0; i < dump.num_pairs; ++i, results += 2) {
+        const VAddr address = reinterpret_cast<VAddr>(results);
+        if (!in_order || !rasterizer) {
+            *results = dump.value;
+            if (rasterizer) {
+                rasterizer->NoteLateCommandWrite(address, results, sizeof(*results));
+            }
+            continue;
+        }
+        // As a WRITE_DATA (RunWriteData): after the DMA before it, wherever that DMA wrote.
+        if (rasterizer->WriteDataOnGpu(address, &dump.value, sizeof(dump.value))) {
+            continue;
+        }
+        if (!waited) {
+            rasterizer->WaitHostCopiesFor(dump.address, size);
+            rasterizer->WaitDeferredSignalsFor(dump.address, size);
+            waited = true;
+        }
+        StoreLabel(results, dump.value, sizeof(dump.value));
+        rasterizer->NoteCommandWrite(address, &dump.value, sizeof(dump.value), true);
+    }
+}
+
+void RunZpassDump(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    ZpassDump dump;
+    std::memcpy(&dump, data, sizeof(dump));
+    WriteZpassCounters(&rasterizer, dump, true);
 }
 
 // bbport: COPY_DATA from memory or GDS, or of a value into GDS, on the recording thread in stream
@@ -647,7 +802,9 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // the guest sees.
     rasterizer.WaitHostCopiesFor(write_data->Address<VAddr>(),
                                  (header->type3.count.Value() - 2) * sizeof(u32));
-    rasterizer.WaitDeferredSignals();
+    // bbport (S1-F38): only the fences it must follow with BB_FENCE_ORDER=ordered.
+    rasterizer.WaitDeferredSignalsFor(write_data->Address<VAddr>(),
+                                      (header->type3.count.Value() - 2) * sizeof(u32));
     BbFreeCheck::Check(write_data->Address<u64>(), (header->type3.count.Value() - 2) * sizeof(u32),
                        write_data->data, BbFreeCheck::WriteData);
     BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
@@ -1352,6 +1509,18 @@ void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq,
     }
     std::fflush(stderr);
 }
+
+// bbport (S1-F33): steps over unreadable dwords (UnreadableDwords); the first few are reported.
+void SkipUnreadable(std::span<const u32>& span, uintptr_t base, std::size_t dwords, u64 seq,
+                    int depth, const Liverpool::SubmittedCopy* copy) {
+    static std::atomic<int> reported{0};
+    const size_t skip = UnreadableDwords(span);
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+        ReportBadPacket(base, dwords, span.data(), seq, depth, copy);
+        std::fprintf(stderr, "PM4: %zu unreadable dwords stepped over to the next packet\n", skip);
+    }
+    span = NextPacket(span, skip);
+}
 } // namespace
 
 void Liverpool::SyncForCpuRead(VAddr address, u64 size) {
@@ -1512,10 +1681,31 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
         switch (type) {
         default:
+            if (!cp_cursor) {
+                SkipUnreadable(dcb, base_addr, dcb_dwords, seq, dcb_depth, copy.get());
+                continue;
+            }
             ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth, copy.get());
             UNREACHABLE_MSG("Wrong PM4 type {}", type);
             break;
         case 0:
+            if (!cp_cursor) {
+                // bbport (S1-F33): a zero dword (type 0, register 0: no game writes one) is
+                // zeroed memory in the buffer; stepped over as padding instead of stopping the
+                // engine. Other type-0 dwords: stepped over to the next readable packet.
+                static std::atomic<int> zero_dwords{0};
+                if (*dcb.data() == 0) {
+                    if (zero_dwords.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth,
+                                        copy.get());
+                        std::fprintf(stderr, "PM4: a zero dword skipped as padding\n");
+                    }
+                    dcb = NextPacket(dcb, 1);
+                    continue;
+                }
+                SkipUnreadable(dcb, base_addr, dcb_dwords, seq, dcb_depth, copy.get());
+                continue;
+            }
             ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth, copy.get());
             UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
                             header->type0.base.Value(), header->type0.NumWords());
@@ -1949,15 +2139,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
-                        u64* results = event->Address<u64*>();
-                        for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
-                            *results = pixel_counter | OcclusionCounterValidMask;
-                            if (rasterizer) {
-                                rasterizer->NoteLateCommandWrite(reinterpret_cast<VAddr>(results),
-                                                                 results, sizeof(*results));
-                            }
-                        }
+                        const ZpassDump dump{event->Address<VAddr>(),
+                                             pixel_counter | OcclusionCounterValidMask,
+                                             u32(num_counter_pairs)};
                         pixel_counter += OcclusionCounterStep;
+                        // bbport (S1-F07): in order with the DMA that zeroed the block.
+                        if (rasterizer && ZpassInOrder()) {
+                            if (rasterizer->RunInOrder(&RunZpassDump, &dump, sizeof(dump),
+                                                       BbToggle::PipelinedMemoryWrites, false)) {
+                                rasterizer->NotePendingGpuWrite(
+                                    dump.address, u64(dump.num_pairs) * 2 * sizeof(u64));
+                            }
+                        } else {
+                            WriteZpassCounters(rasterizer, dump, false);
+                        }
                     }
                 }
                 break;
@@ -2211,6 +2406,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (dcb_stats) {
                         ++g_dcb_stats.wait_outcome[1];
                     }
+                    // bbport (S1-F38): the command processor would wait here for that fence:
+                    // CPU writes after this point follow it (BB_FENCE_ORDER=ordered).
+                    if (rasterizer) {
+                        rasterizer->NoteFenceBarrier();
+                    }
                     // bbport: no hot_epoch bump here: the value is a GPU-side fence, not a CPU store.
                     break;
                 }
@@ -2265,7 +2465,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitOnCeCounter: {
-                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                // bbport (S1-F35): a signed distance, right across the u32 wrap.
+                while (static_cast<s32>(cblock.ce_count - cblock.de_count) <= 0 &&
+                       !ce_task.handle.done()) {
                     RESUME_GFX(ce_task);
                 }
                 break;
@@ -2406,17 +2608,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             queue.tmp_dwords = 0;
         }
 
-        // If the packet is split across ring boundary, buffer until next submission
-        if (next_dw_off > acb.size()) [[unlikely]] {
-            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
-            queue.tmp_dwords = acb.size();
-            if constexpr (!is_indirect) {
-                *queue.read_addr += acb.size();
-                *queue.read_addr %= queue.ring_size_dw;
-            }
-            break;
-        }
-
+        // bbport (Lantern Engine, S1-F35 / S3-29): a type-2 pad is one dword whatever its
+        // count bits read as, so it is consumed before the split test: a pad at the end of the
+        // ring was buffered as a split packet before.
         if (header->type == 2) {
             // Type-2 packet are used for padding purposes
             next_dw_off = 1;
@@ -2426,6 +2620,17 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 *queue.read_addr %= queue.ring_size_dw;
             }
             continue;
+        }
+
+        // If the packet is split across ring boundary, buffer until next submission
+        if (next_dw_off > acb.size()) [[unlikely]] {
+            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
+            queue.tmp_dwords = acb.size();
+            if constexpr (!is_indirect) {
+                *queue.read_addr += acb.size();
+                *queue.read_addr %= queue.ring_size_dw;
+            }
+            break;
         }
 
         if (header->type != 3) {
@@ -2520,12 +2725,22 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (set_data->reg_offset >= 0x200 &&
                 set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
                 ASSERT(set_size <= sizeof(ComputeProgram));
-                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
-                             (set_data->reg_offset - 0x200);
-                std::memcpy(addr, header + 2, set_size);
+                // bbport (Lantern Engine, S1-F34 / S3-29): the game's 0x26b4230 can write 4
+                // dwords from COMPUTE_USER_DATA_15 (0x24f), past cs_state into mapped_queues:
+                // only the registers inside cs_state are kept, the rest is dropped.
+                constexpr u32 window_dwords = sizeof(ComputeProgram) / sizeof(u32);
+                const u32 first = set_data->reg_offset - 0x200;
+                const u32 room = first < window_dwords ? window_dwords - first : 0;
+                const u32 dwords = std::min<u32>(u32(set_size / sizeof(u32)), room);
+                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) + first;
+                std::memcpy(addr, header + 2, dwords * sizeof(u32));
             } else {
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
+                // bbport (S1-F34): graphics-range SH writes from the compute queue are seen by
+                // the draw-preparation scanner too (its register deltas).
+                pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset,
+                                u32(set_size / sizeof(u32)));
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
                 gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,

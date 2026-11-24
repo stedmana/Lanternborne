@@ -407,6 +407,15 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     return true;
 }
 
+void Rasterizer::NoteFenceBarrier() {
+    if (!Scheduler::FenceOrderScoped()) {
+        return;
+    }
+    static constexpr u8 none = 0;
+    RunInOrder([](Rasterizer& self, const u8*) { self.scheduler.NoteSignalBarrier(); }, &none,
+               0, BbToggle::PipelinedTasks, false);
+}
+
 bool Rasterizer::PipeSignals() const {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_PIPE_SIGNALS");
@@ -503,6 +512,16 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
         // with its sound playing, Steam Deck); 10 s without progress prints what is stuck once.
         const auto wait_start = std::chrono::steady_clock::now();
         bool watched = false;
+        // bbport (Lantern Engine, S1-F78; BB_GPU_WATCHDOG_EXIT=0 turns it off): 60 s without
+        // progress ends the game (exit code 24) instead of hanging forever. Counted in time this
+        // thread ran: the frontend stops the process (SIGSTOP) while the game is paused or in
+        // the background, and that gap (one iteration) counts as 1 s at most.
+        static const bool watchdog_exit = [] {
+            const char* env = std::getenv("BB_GPU_WATCHDOG_EXIT");
+            return !(env && env[0] == '0');
+        }();
+        auto last_check = wait_start;
+        std::chrono::steady_clock::duration waited{};
         while (!token.stop_requested()) {
             const vk::Result result = instance.GetDevice().waitSemaphores(&wait_info, 5'000'000);
             if (result == vk::Result::eSuccess) {
@@ -512,9 +531,18 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
                 Breadcrumbs::ReportDeviceLost("waiting for the GPU");
                 ASSERT_MSG(false, "Device lost while waiting for the GPU");
             }
-            if (!watched && std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(10)) {
+            const auto now = std::chrono::steady_clock::now();
+            waited += std::min<std::chrono::steady_clock::duration>(now - last_check,
+                                                                     std::chrono::seconds(1));
+            last_check = now;
+            if (!watched && now - wait_start > std::chrono::seconds(10)) {
                 watched = true;
                 GpuWatchdog(tick);
+            }
+            if (watchdog_exit && watched && waited > std::chrono::seconds(60)) {
+                std::printf("GPU watchdog: no progress for 60 s: the game ends (exit code 24)\n");
+                std::fflush(nullptr);
+                std::_Exit(24);
             }
         }
         semaphore->Refresh();
@@ -1080,7 +1108,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-#ifdef __GLIBCXX__
+    // bbport: libc++ (Bionic) has no _Find_first/_Find_next; RegDirty uses BlockBits there.
+#if defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
     for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
          block = dirty.blocks._Find_next(block)) {
         blocks[num_blocks++] = static_cast<u16>(block);
@@ -2007,7 +2036,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
-        BindIndexBuffer();
+        ResolveIndexBuffer(0, true);
+        EmitIndexBuffer();
     }
 
     // bbport BB_UMA: what these bindings are (the buffer cache may share their memory).
@@ -2786,6 +2816,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &prepared->vertex
             : nullptr;
+    // bbport (Lantern Engine, S1-F28): the V#s this draw's packet carries are the truth. If the
+    // worker's copy differs (the game rewrote the table after the worker read it), its
+    // addresses or strides are stale and vertex fetch reads the wrong data ("vertex
+    // explosion"): read them here instead.
+    if (ready && packet_vsharps.size() == ready->count &&
+        std::memcmp(ready->buffers, packet_vsharps.data(),
+                    ready->count * sizeof(AmdGpu::Buffer)) != 0) {
+        ready = nullptr;
+    }
     if (ready) {
         attributes.assign(ready->attributes, ready->attributes + ready->count);
         bindings.assign(ready->bindings, ready->bindings + ready->count);
@@ -2938,7 +2977,7 @@ void Rasterizer::EmitIndexBuffer() {
     });
 }
 
-void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+void Rasterizer::ResolveIndexBuffer(u32 index_offset, bool indirect) {
     BB_SECTION(ResolveIndexBuffer);
     const auto& regs = Regs();
 
@@ -2950,7 +2989,16 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         regs.index_base_address.Address<VAddr>() + index_offset * index_size;
 
     // Bind index buffer.
-    const u32 index_buffer_size = regs.num_indices * index_size;
+    u32 index_count = regs.num_indices;
+    if (indirect) {
+        // bbport (Lantern Engine, S1-F27): an indirect draw's index count is in GPU memory;
+        // NUM_INDICES may be another draw's (smaller) count. The buffer's own size
+        // (INDEX_BUFFER_SIZE) bounds what it can read: the larger of the two is synced, so no
+        // indices are left stale. A stale or garbage size register is not trusted past 4M.
+        const u32 capacity = regs.max_index_size <= (4u << 20) ? regs.max_index_size : 0u;
+        index_count = std::max(index_count, capacity);
+    }
+    const u32 index_buffer_size = index_count * index_size;
     const auto [buffer, offset] = [&] {
         const BbUma::ClassScope index_class{BbUma::Class::Index}; // bbport BB_UMA
         return buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
@@ -4627,7 +4675,10 @@ void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     BbFault::FaultScope fault_scope;
     DrainForCpuWrite(Common::AlignDown(addr, 4_KB), 4_KB);
-    if (!InvalidateMemoryUndrained(addr, 8, assume_locks)) {
+    // bbport: within the faulting page. 8 bytes from a write to the last bytes of a mapping
+    // reached past its end: IsMapped failed and the fault went unhandled (the game ended).
+    const u64 size = std::min<u64>(8, VideoCore::PageManager::GetNextPageAddr(addr) - addr);
+    if (!InvalidateMemoryUndrained(addr, size, assume_locks)) {
         return false;
     }
     buffer_cache.ExtendWriteFault(addr, guest_rip);

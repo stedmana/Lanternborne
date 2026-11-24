@@ -3,6 +3,7 @@
 
 #include <boost/container/small_vector.hpp>
 #include "bbport_toggles.h"
+#include "bbport_cpu.h"
 #include "bbport_fault.h"
 #include "bbport_uma.h"
 #include "bbport_tex_home.h"
@@ -116,6 +117,12 @@ u64 NoteFaultSite(void* context, VAddr address) {
     const u64* g = regs.gpr;
     current_fault_rip = 0;
     const u64 rip = in_guest == GUEST_CPU_IN_GUEST ? regs.rip : u64(guest_cpu_host_pc(context));
+    // bbport (Lantern Engine, S1-F68): the fault-site table (its caller read is 1-2
+    // process_vm_readv syscalls on every fault) only with diagnostics on (BB_FRAME_STATS=1). The
+    // rip itself is returned either way: ExtendWriteFault needs it.
+    if (!BbStats::enabled) {
+        return rip;
+    }
     const bool guest_code = rip >= GuestImage && rip < GuestImageEnd;
     u64 caller = 0;
     if (in_guest == GUEST_CPU_IN_HOST_CALL) {
@@ -259,12 +266,25 @@ static bool ImageTraps() {
     return on;
 }
 
+/// bbport (Lantern Engine, S1-F31): a watcher count that would leave its range, reported (a few
+/// times) instead of the assertion that ended the game (exit 23), or the 7-bit count wrapping to
+/// 0 with the page still protected.
+static void NoteWatcherCount(u64 page, const char* what) {
+    static std::atomic<u32> notes{0};
+    if (notes.fetch_add(1, std::memory_order_relaxed) < 8) {
+        std::printf("GPU: page tracking: %s at page %#llx; tracking goes on\n", what,
+                    static_cast<unsigned long long>(page << 12));
+    }
+}
+
 struct PageManager::Impl {
     struct PageState {
         u8 num_write_watchers : 7;
         // At the moment only buffer cache can request read watchers.
         // And buffers cannot overlap, thus only 1 can exist per page.
         u8 num_read_watchers : 1;
+
+        static constexpr u8 MaxWriteWatchers = 127;
 
         Core::MemoryPermission WritePerm() const noexcept {
             return num_write_watchers == 0 ? Core::MemoryPermission::Write
@@ -280,22 +300,46 @@ struct PageManager::Impl {
             return ReadPerm() | WritePerm();
         }
 
+        /// bbport: `page` (its number) for the counts past the bit fields (SpillWatcher). Called
+        /// with the page's lock held.
         template <s32 delta, bool is_read>
-        u8 AddDelta() {
+        u8 AddDelta(u64 page) {
             if constexpr (is_read) {
                 if constexpr (delta == 1) {
+                    if (num_read_watchers == 1) [[unlikely]] {
+                        NoteWatcherCount(page, "a second read watcher");
+                        return num_read_watchers;
+                    }
                     return ++num_read_watchers;
                 } else if (delta == -1) {
-                    ASSERT_MSG(num_read_watchers > 0, "Not enough watchers");
+                    if (num_read_watchers == 0) [[unlikely]] {
+                        NoteWatcherCount(page, "not enough read watchers");
+                        return 0;
+                    }
                     return --num_read_watchers;
                 } else {
                     return num_read_watchers;
                 }
             } else {
                 if constexpr (delta == 1) {
+                    // 128 or more watchers (images piling up on one page): the count stays at
+                    // its maximum, the page protected, and the excess is kept aside.
+                    if (num_write_watchers == MaxWriteWatchers) [[unlikely]] {
+                        if (!SpillWatcher(page, 1)) {
+                            NoteWatcherCount(page, "write watchers beyond the overflow table");
+                        }
+                        return num_write_watchers;
+                    }
                     return ++num_write_watchers;
                 } else if (delta == -1) {
-                    ASSERT_MSG(num_write_watchers > 0, "Not enough watchers");
+                    if (num_write_watchers == MaxWriteWatchers && SpillWatcher(page, -1))
+                        [[unlikely]] {
+                        return num_write_watchers;
+                    }
+                    if (num_write_watchers == 0) [[unlikely]] {
+                        NoteWatcherCount(page, "not enough write watchers");
+                        return 0;
+                    }
                     return --num_write_watchers;
                 } else {
                     return num_write_watchers;
@@ -303,6 +347,40 @@ struct PageManager::Impl {
             }
         }
     };
+
+    /// bbport: write watchers past a page's 7-bit count. +1 keeps one more (false: the table is
+    /// full, the watcher is lost and the page may be unprotected early); -1 takes one back
+    /// (false: none kept for the page). Nests inside the page locks; nothing else takes it.
+    struct SpilledWatchers {
+        u64 page;
+        u32 extra;
+    };
+    inline static std::array<SpilledWatchers, 256> spilled_watchers{};
+    inline static std::atomic_flag spill_lock{};
+
+    static bool SpillWatcher(u64 page, s32 delta) {
+        while (spill_lock.test_and_set(std::memory_order_acquire)) {
+            BbCpu::Pause();
+        }
+        bool done = false;
+        SpilledWatchers* free_entry = nullptr;
+        for (auto& entry : spilled_watchers) {
+            if (entry.extra != 0 && entry.page == page) {
+                entry.extra += delta;
+                done = true;
+                break;
+            }
+            if (entry.extra == 0 && !free_entry) {
+                free_entry = &entry;
+            }
+        }
+        if (!done && delta > 0 && free_entry) {
+            *free_entry = {page, 1};
+            done = true;
+        }
+        spill_lock.clear(std::memory_order_release);
+        return done;
+    }
 
     static constexpr size_t ADDRESS_BITS = 40;
     static constexpr size_t NUM_ADDRESS_PAGES = 1ULL << (40 - PM_PAGE_BITS);
@@ -597,9 +675,16 @@ struct PageManager::Impl {
             current_fault_rip = 0;
             return handled;
         } else {
+            // bbport (S1-F29): a draw-preparation worker's read leaves the draw to the GPU
+            // thread (its recovery point) instead of a readback that could fault forever.
+            if (fault_recovers_only && runtime_fault_recover) {
+                return false;
+            }
             BbStats::read_faults.fetch_add(1, std::memory_order_relaxed);
             BbStats::Timer timer{BbStats::t_read_faults};
-            return rasterizer->ReadMemory(addr, 8, is_gpu_thread);
+            // bbport: within the faulting page (see Rasterizer::OnWriteFault).
+            return rasterizer->ReadMemory(addr, std::min<u64>(8, GetNextPageAddr(addr) - addr),
+                                          is_gpu_thread);
         }
         return false;
     }
@@ -632,9 +717,16 @@ struct PageManager::Impl {
         };
 
         // Iterate requested pages
+        // bbport (Lantern Engine, S1-F68; BB_TRACK_MAPPED_CHECK=1 restores it): the check behind
+        // this warning asked the rasterizer's mapped ranges (a shared lock and an interval
+        // lookup) on every protection change; it only ever logged.
+        static const bool check_mapped = [] {
+            const char* env = std::getenv("BB_TRACK_MAPPED_CHECK");
+            return env && env[0] == '1';
+        }();
         const u64 aligned_addr = page << PM_PAGE_BITS;
         const u64 aligned_end = page_end << PM_PAGE_BITS;
-        if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
+        if (check_mapped && !rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
             LOG_WARNING(Render,
                         "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
                         aligned_addr, aligned_end);
@@ -644,7 +736,7 @@ struct PageManager::Impl {
             PageState& state = cached_pages[page];
 
             // Apply the change to the page state
-            const u8 new_count = state.AddDelta<track ? 1 : -1, is_read>();
+            const u8 new_count = state.AddDelta<track ? 1 : -1, is_read>(page);
 
             if (auto new_perms = state.Perms(); new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -709,7 +801,8 @@ struct PageManager::Impl {
 
             // Apply the change to the page state
             const u8 new_count =
-                update ? state.AddDelta<track ? 1 : -1, is_read>() : state.AddDelta<0, is_read>();
+                update ? state.AddDelta<track ? 1 : -1, is_read>(base_page + page)
+                       : state.AddDelta<0, is_read>(base_page + page);
 
             if (auto new_perms = state.Perms(); new_perms != perms) [[unlikely]] {
                 // If the protection changed add pending (un)protect action
@@ -967,8 +1060,12 @@ struct SignalImpl : public PageManager::Impl {
         }
         auto* memory = Core::Memory::Instance();
         auto& impl = memory->GetAddressSpace();
-        ASSERT_MSG(perms != Core::MemoryPermission::Write,
-                   "Attempted to protect region as write-only which is not a valid permission");
+        // bbport (Lantern Engine, S1-F31): write-only (a read watcher on a page without write
+        // watchers, BB_READBACKS=2) cannot be expressed; reads must fault, so writes do too (the
+        // assertion ended the game).
+        if (perms == Core::MemoryPermission::Write) {
+            perms = Core::MemoryPermission::None;
+        }
         impl.Protect(address, size, perms);
     }
 

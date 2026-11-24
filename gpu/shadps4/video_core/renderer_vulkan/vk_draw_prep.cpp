@@ -12,6 +12,7 @@
 #include "common/thread.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include <xxhash.h>
@@ -51,9 +52,15 @@ u32 DefaultWorkerCount() {
     if (const char* env = std::getenv("BB_PREP_WORKERS")) {
         return static_cast<u32>(std::clamp(std::atoi(env), 0, 16));
     }
-    // Workers are SCHED_IDLE and claim whole buffers, so more of them only use more idle
-    // cores: half the hardware threads (Steam Deck 4, 16-thread desktop 8).
-    return std::clamp<u32>(BbThreads::Available() / 2, 1, 8);
+    // bbport (Lantern Engine, S1-F29): workers are SCHED_IDLE and claim whole buffers. Below 16
+    // hardware threads idle ones still share cores with the render chain (GPU command thread,
+    // draw recording, Vulkan recording and copy threads) and the game's threads: a quarter of
+    // them (8-core phones 2). From 16 on, 3/8 of them, 6 to 8. BB_PREP_WORKERS overrides.
+    const u32 available = BbThreads::Available();
+    if (available < 16) {
+        return std::max<u32>(available / 4, 1);
+    }
+    return std::clamp<u32>(available * 3 / 8, 6, 8);
 }
 
 /// Flattened user data of one submission: chunks never move, so the GPU thread can read a
@@ -381,6 +388,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
 void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     Common::SetCurrentThreadName(("bb:DrawPrep" + std::to_string(index)).c_str());
     BbThreads::MakeBackground();
+    VideoCore::fault_recovers_only = true; // its faults leave the draw to the GPU thread
     auto regs = std::make_unique<AmdGpu::Regs>();
     constexpr u64 NoPosition = ~0ull;
     u64 position = NoPosition; ///< `regs` holds the state at the start of this buffer
@@ -445,6 +453,20 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             if (ordinal < target->num_draws &&
                 target->seq >= gpu_seq.load(std::memory_order_acquire)) {
                 auto& draw = target->draws[ordinal];
+                // bbport (Lantern Engine, S1-F29): the draw's other guest reads (shader headers
+                // in GetParams, the vertex buffer table in PrepareVertexInputs) recover too.
+                // Handled, such a fault sent a readback to the GPU command thread and waited for
+                // it; on memory the guest has protected or freed meanwhile it faulted again
+                // forever, or ended the game. GetProgram's own recovery point (inside
+                // programs_mutex) hands back to this one.
+                sigjmp_buf recover;
+                if (sigsetjmp(recover, 0)) {
+                    runtime_fault_recover = nullptr;
+                    draw.state.store(PreparedDraw::Unavailable, std::memory_order_release);
+                    ++ordinal;
+                    return;
+                }
+                runtime_fault_recover = &recover;
                 prep_worker.stages.clear();
                 prep_worker.failed = false;
                 sel.draw_indirect_params = {};
@@ -474,6 +496,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                 } else {
                     draw.state.store(PreparedDraw::Unavailable, std::memory_order_release);
                 }
+                runtime_fault_recover = nullptr;
             }
             ++ordinal;
         });
