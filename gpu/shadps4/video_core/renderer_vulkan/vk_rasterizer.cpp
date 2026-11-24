@@ -1080,7 +1080,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
-#ifdef __GLIBCXX__
+    // bbport: libc++ (Bionic) has no _Find_first/_Find_next; RegDirty uses BlockBits there.
+#if defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
     for (size_t block = dirty.blocks._Find_first(); block < dirty.blocks.size();
          block = dirty.blocks._Find_next(block)) {
         blocks[num_blocks++] = static_cast<u16>(block);
