@@ -92,6 +92,26 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     return span.subspan(offset);
 }
 
+// bbport (Lantern Engine, S1-F33): dwords the parser cannot read as a packet (a non-zero type-0
+// register write or a type-1 packet, which the game never writes) mean the packet before had the
+// wrong size or the buffer changed while it was read. They are stepped over up to the next dword
+// that reads as a padding packet or a type-3 packet that fits in the buffer, instead of stopping
+// the engine ("Unimplemented PM4 type 0" after a NOP whose size swallowed the packets behind it).
+static size_t UnreadableDwords(std::span<const u32> span) {
+    for (size_t i = 1; i < span.size(); ++i) {
+        const auto& header = *reinterpret_cast<const PM4Header*>(&span[i]);
+        if (header.type == 2) {
+            return i;
+        }
+        // Bits 2-7 of a type-3 header are reserved (zero).
+        if (header.type == 3 && (header.raw & 0xfc) == 0 &&
+            header.type3.NumWords() < span.size() - i) {
+            return i;
+        }
+    }
+    return span.size();
+}
+
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
@@ -1352,6 +1372,18 @@ void ReportBadPacket(uintptr_t base, std::size_t dwords, const u32* at, u64 seq,
     }
     std::fflush(stderr);
 }
+
+// bbport (S1-F33): steps over unreadable dwords (UnreadableDwords); the first few are reported.
+void SkipUnreadable(std::span<const u32>& span, uintptr_t base, std::size_t dwords, u64 seq,
+                    int depth, const Liverpool::SubmittedCopy* copy) {
+    static std::atomic<int> reported{0};
+    const size_t skip = UnreadableDwords(span);
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+        ReportBadPacket(base, dwords, span.data(), seq, depth, copy);
+        std::fprintf(stderr, "PM4: %zu unreadable dwords stepped over to the next packet\n", skip);
+    }
+    span = NextPacket(span, skip);
+}
 } // namespace
 
 void Liverpool::SyncForCpuRead(VAddr address, u64 size) {
@@ -1512,10 +1544,31 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
         switch (type) {
         default:
+            if (!cp_cursor) {
+                SkipUnreadable(dcb, base_addr, dcb_dwords, seq, dcb_depth, copy.get());
+                continue;
+            }
             ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth, copy.get());
             UNREACHABLE_MSG("Wrong PM4 type {}", type);
             break;
         case 0:
+            if (!cp_cursor) {
+                // bbport (S1-F33): a zero dword (type 0, register 0: no game writes one) is
+                // zeroed memory in the buffer; stepped over as padding instead of stopping the
+                // engine. Other type-0 dwords: stepped over to the next readable packet.
+                static std::atomic<int> zero_dwords{0};
+                if (*dcb.data() == 0) {
+                    if (zero_dwords.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth,
+                                        copy.get());
+                        std::fprintf(stderr, "PM4: a zero dword skipped as padding\n");
+                    }
+                    dcb = NextPacket(dcb, 1);
+                    continue;
+                }
+                SkipUnreadable(dcb, base_addr, dcb_dwords, seq, dcb_depth, copy.get());
+                continue;
+            }
             ReportBadPacket(base_addr, dcb_dwords, dcb.data(), seq, dcb_depth, copy.get());
             UNREACHABLE_MSG("Unimplemented PM4 type 0, base reg: {}, size: {}",
                             header->type0.base.Value(), header->type0.NumWords());
