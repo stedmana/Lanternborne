@@ -18,6 +18,14 @@
 //   (0x1939470) and kept out of the save (0x14ea560). On by default, except with BBSC seamless co-op (BB_ONLINE=1,
 //   BB_BBSC=1): BBSC's kept death swaps the type the game restores ([[0x553b188] + 4]) to the phantom's on purpose,
 //   and the save guard would undo that (BB_FIX_OWN_WORLD=1 installs it anyway, =0 never).
+// - Main-jobs barrier (Lantern main_jobs_barrier*.{h,cpp}; BB_MAIN_JOBS_BARRIER=1, off): at the GX job barrier's step
+//   (0x21b9980) the game's step runs (called from the callback: a thread-local flag lets the nested entry through), and
+//   when the main thread's own deque is then empty it takes queued jobs from the other participants through the
+//   game's own steal (0xe47d20). A job system of another shape turns it off for the session.
+// - Job lock (Lantern main_jobs.cpp OnLock, job_lock.h; BB_JOB_LOCK=1, off): the job system's adaptive mutex
+//   (0x20368c0) waits on a plain load with YIELD and swaps only to take the word or to count in as a sleeper (the game
+//   swaps on every turn). The budget is in the game's own counter (guest_cpu_tsc, as its rdtsc). Lantern's node cache
+//   is not ported (it needs host-function stubs in a stand-in allocator vtable the game calls through).
 #include "bbport_lantern_hooks_engine.h"
 #include "bbport_cpu.h"
 #include "bbport_frame_rate.h"
@@ -314,6 +322,299 @@ const char* Install(int& no_slot) {
 }
 } // namespace OwnWorld
 
+// ---- Main-jobs barrier: work stealing (Lantern Engine main_jobs_barrier.h, main_jobs_barrier_hook.cpp) ----
+namespace Barrier {
+/// GX's job barrier step (rdi: the participant). It pops its own deque (0xe47b60), steals one job when that is empty
+/// (0xe47d20 at 0x21b9a13) and runs what it got. The caller (0x21b8790) loops on it while the barrier holds.
+constexpr u64 Step = 0x21b9980;
+constexpr std::array<u8, 17> StepEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                          0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18};
+constexpr u64 Steal = 0xe47d20;
+constexpr std::array<u8, 13> StealEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+constexpr u64 StepStealCall = 0x21b9a13;
+constexpr std::array<u8, 5> StepStealCallBytes = {0xe8, 0x08, 0xe3, 0xc8, 0xfe};
+constexpr u64 BarrierStepCall = 0x21b8790;
+constexpr std::array<u8, 8> BarrierStepCallBytes = {0x48, 0x8b, 0x3b, 0xe8, 0xe8, 0x11, 0x00, 0x00};
+/// The participant: its job system (+0x8), its deque (+0x18) and that deque's count (+0x38), its index (+0xa0), 0x530
+/// bytes each; the system: the participants (+0x0) and their count (+0x8).
+constexpr u64 System = 0x8, Deque = 0x18, DequeCount = 0x38, Index = 0xa0, ParticipantBytes = 0x530;
+constexpr u64 Participants = 0x0, Count = 0x8;
+constexpr u32 MostParticipants = 64;
+
+enum class Check : u8 { Ok, NoSystem, NoParticipants, CountOutOfRange, NotInArray, NotOnBoundary, IndexDiffers };
+struct Shape {
+    u64 self = 0, system = 0, base = 0;
+    u32 count = 0, index = 0;
+};
+
+u64 Load64(u64 at) {
+    return __atomic_load_n(reinterpret_cast<const u64*>(at), __ATOMIC_RELAXED);
+}
+u32 Load32(u64 at) {
+    return __atomic_load_n(reinterpret_cast<const u32*>(at), __ATOMIC_RELAXED);
+}
+
+Shape ReadShape(u64 self) {
+    Shape s;
+    s.self = self;
+    s.system = Load64(self + System);
+    if (!Plausible(s.system)) {
+        s.system = 0;
+        return s;
+    }
+    s.base = Load64(s.system + Participants);
+    s.count = Load32(s.system + Count);
+    s.index = Load32(self + Index);
+    return s;
+}
+
+Check CheckShape(const Shape& s) {
+    if (!s.system) return Check::NoSystem;
+    if (!s.base) return Check::NoParticipants;
+    if (s.count == 0 || s.count > MostParticipants) return Check::CountOutOfRange;
+    if (s.self < s.base || s.self - s.base >= u64(s.count) * ParticipantBytes) return Check::NotInArray;
+    if ((s.self - s.base) % ParticipantBytes != 0) return Check::NotOnBoundary;
+    if (u64(s.index) != (s.self - s.base) / ParticipantBytes) return Check::IndexDiffers;
+    return Check::Ok;
+}
+
+const char* Describe(Check check) {
+    switch (check) {
+    case Check::Ok: return "ok";
+    case Check::NoSystem: return "no job system";
+    case Check::NoParticipants: return "no participant array";
+    case Check::CountOutOfRange: return "participant count out of range";
+    case Check::NotInArray: return "caller not in the participant array";
+    case Check::NotOnBoundary: return "caller not on a participant boundary";
+    case Check::IndexDiffers: return "participant index differs from its place";
+    }
+    return "unknown";
+}
+
+std::atomic<bool> on{false};
+std::atomic<bool> refused{false};
+std::atomic<u64> steps{0}, took{0};
+/// Set while this thread runs the game's own step from the callback: the nested entry continues into the game's code.
+thread_local bool inside = false;
+
+void Refuse(const Shape& s, Check check) {
+    on.store(false, std::memory_order_relaxed);
+    if (refused.exchange(true, std::memory_order_relaxed)) return;
+    std::printf("Lantern engine: main jobs barrier off for this session, the game's step runs: %s (participant %#llx, system %#llx, "
+                "array %#llx, count %u, index %u)\n",
+                Describe(check), static_cast<unsigned long long>(s.self), static_cast<unsigned long long>(s.system),
+                static_cast<unsigned long long>(s.base), s.count, s.index);
+}
+
+/// The other participants' deques, from a place that differs per call, until one job comes over (or our deque has some).
+bool SweepOthers(u64 self) {
+    u64 system = Load64(self + System);
+    u32 count = Load32(system + Count);
+    if (count == 0) return false;
+    const u32 start = u32((u64(Load32(self + Index)) + BbCpu::Cycles()) % count);
+    const u64 own = self + Deque;
+    for (u32 i = 0; i < count;) {
+        const u64 at = Load64(system + Participants) + u64((start + i) % count) * ParticipantBytes;
+        if (at != self) {
+            const std::uint64_t args[2] = {at + Deque, own};
+            const bool stole = (guest_cpu_call(static_cast<uintptr_t>(image_base + Steal), 2, args) & 0xff) != 0;
+            if (stole || Load64(self + DequeCount) != 0) return true;
+            system = Load64(self + System);
+        }
+        ++i;
+        count = Load32(system + Count);
+    }
+    return false;
+}
+
+/// The step's entry: the game's step, then a sweep of the others' deques when ours is empty; returns for the game's step.
+std::uint32_t OnStep(void*, GuestRegsEx* r) {
+    if (inside || !on.load(std::memory_order_acquire)) return GUEST_HOOK_CONTINUE;
+    const u64 self = r->gpr[GUEST_RDI];
+    if (!Plausible(self)) return GUEST_HOOK_CONTINUE;
+    const Shape shape = ReadShape(self);
+    const Check check = CheckShape(shape);
+    if (check != Check::Ok) {
+        Refuse(shape, check);
+        return GUEST_HOOK_CONTINUE;
+    }
+    const bool was = inside;
+    inside = true;
+    const std::uint64_t args[1] = {self};
+    guest_cpu_call(static_cast<uintptr_t>(image_base + Step), 1, args);
+    inside = was;
+    const u64 n = steps.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (Load64(self + DequeCount) == 0 && SweepOthers(self)) took.fetch_add(1, std::memory_order_relaxed);
+    if ((n & ((u64(1) << 20) - 1)) == 0) {
+        std::printf("Lantern engine: main jobs barrier: %llu steps, %llu took the GX workers' queued jobs\n",
+                    static_cast<unsigned long long>(n), static_cast<unsigned long long>(took.load(std::memory_order_relaxed)));
+    }
+    r->gpr[GUEST_RAX] = 0;
+    return GUEST_HOOK_RETURN;
+}
+
+const char* Install(int& no_slot) {
+    if (!On("BB_MAIN_JOBS_BARRIER")) return "off (BB_MAIN_JOBS_BARRIER=1 turns it on)";
+    if (!Matches(Steal, StealEntry) || !Matches(StepStealCall, StepStealCallBytes) || !Matches(BarrierStepCall, BarrierStepCallBytes)) {
+        return "off (GX's job barrier is not 1.09's)";
+    }
+    const char* what = BbLanternEngineHooks::Install(Step, StepEntry.data(), StepEntry.size(), EntryLength, OnStep, nullptr, no_slot);
+    if (std::strcmp(what, "on") == 0) on.store(true, std::memory_order_release);
+    return what;
+}
+} // namespace Barrier
+
+// ---- Main-jobs lock (Lantern Engine main_jobs.cpp OnLock / TakeLock, job_lock.h) ----
+namespace JobLock {
+constexpr u64 Lock = 0x20368c0;
+constexpr std::array<u8, 14> LockEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x49, 0x89, 0xfe};
+/// The bodies whose protocol the hook follows (FNV-1a 64 of their bytes, Lantern's kBodies): Lock, TryLock, Unlock.
+struct Body {
+    u64 start, end, hash;
+};
+constexpr Body Bodies[] = {
+    {0x20368c0, 0x20369a8, 0xd42072c375950c3dull},
+    {0x20369b0, 0x2036a37, 0x29a3d110e9f8030eull},
+    {0x2036a40, 0x2036ad4, 0xe9182e976eb081f7ull},
+};
+constexpr u64 SelfStub = 0x2bbfe78, WaitSemaStub = 0x2bbec78, Panic = 0x20b55b0, PanicFile = 0x493b017, PanicText = 0x493b0cb;
+constexpr i32 PanicLine = 0xa9;
+constexpr u64 MutexVtables[] = {0x53a19b0, 0x53aed80, 0x53b1ab0};
+/// The adaptive mutex: its spin budget in counter ticks (+0x8, i32), its semaphore (+0x10), its word (+0x18: the
+/// owner's thread handle in the low 40 bits, the sleepers counted above).
+constexpr u64 MutexBudget = 0x8, MutexSema = 0x10, MutexWord = 0x18;
+constexpr u64 OwnerMask = 0xffffffffffull, SleepersMask = ~OwnerMask, OneSleeper = OwnerMask + 1;
+
+u64 BodyHash(const Body& b) {
+    u64 h = 0xcbf29ce484222325ull;
+    for (u64 at = b.start; at < b.end; ++at) h = (h ^ Load<u8>(image_base + at)) * 0x100000001b3ull;
+    return h;
+}
+
+enum Counter : u8 { First, Again, Spun, Slept, Passed, Counters };
+struct Tally {
+    std::array<u64, Counters> n{};
+    u32 since = 0;
+};
+std::array<std::atomic<u64>, Counters> totals{};
+std::atomic<long long> last_report{0};
+thread_local Tally tally;
+thread_local u64 self_handle = 0;
+
+void Publish(Tally& t) {
+    for (std::size_t i = 0; i < Counters; ++i) {
+        if (t.n[i]) totals[i].fetch_add(t.n[i], std::memory_order_relaxed);
+        t.n[i] = 0;
+    }
+    t.since = 0;
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    long long last = last_report.load(std::memory_order_relaxed);
+    if (now - last >= 60 && last_report.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+        std::printf("Lantern engine: job lock: %llu taken at once, %llu re-taken by their owner, %llu after spinning, %llu after "
+                    "sleeping, %llu left to the game's lock (not an adaptive mutex)\n",
+                    static_cast<unsigned long long>(totals[First].load()), static_cast<unsigned long long>(totals[Again].load()),
+                    static_cast<unsigned long long>(totals[Spun].load()), static_cast<unsigned long long>(totals[Slept].load()),
+                    static_cast<unsigned long long>(totals[Passed].load()));
+    }
+}
+void CountOne(Counter c) {
+    Tally& t = tally;
+    ++t.n[c];
+    if (++t.since >= 4096) Publish(t);
+}
+
+/// This thread's handle (the game's scePthreadSelf through its import stub; it never changes for a thread).
+u64 Self() {
+    if (!self_handle) self_handle = guest_cpu_call(static_cast<uintptr_t>(image_base + SelfStub), 0, nullptr);
+    return self_handle;
+}
+
+bool IsAdaptiveMutex(u64 m) {
+    if (!Plausible(m)) return false;
+    const u64 vtable = Load<u64>(m);
+    for (const u64 v : MutexVtables) {
+        if (vtable == image_base + v) return true;
+    }
+    return false;
+}
+
+/// The game's wait on the mutex's semaphore (count 1, no timeout); a failure is the game's own panic.
+void Sleep(u64 m) {
+    const std::uint64_t args[3] = {Load<u64>(m + MutexSema), 1, 0};
+    const i32 result = i32(guest_cpu_call(static_cast<uintptr_t>(image_base + WaitSemaStub), 3, args));
+    if (result != 0) {
+        const std::uint64_t panic[3] = {image_base + PanicFile, u64(PanicLine), image_base + PanicText};
+        guest_cpu_call(static_cast<uintptr_t>(image_base + Panic), 3, panic);
+    }
+}
+
+/// The game's protocol (an owner of 0 or this thread takes the word; within the budget wait; past it count in as a
+/// sleeper and wait on the semaphore), but the wait reads the word and swaps only to take it or to count in.
+Counter TakeLock(u64 m, u64 self) {
+    u64* word = reinterpret_cast<u64*>(m + MutexWord);
+    u64 old = __atomic_load_n(word, __ATOMIC_RELAXED);
+    u64 start = 0;
+    bool timed = false;
+    for (;;) {
+        const bool within = !timed || guest_cpu_tsc() < start + u64(std::int64_t(Load<i32>(m + MutexBudget)));
+        for (;;) {
+            const u64 owner = old & OwnerMask;
+            u64 want;
+            bool count_in = false;
+            if (owner == 0 || owner == self) {
+                want = (old & SleepersMask) | self;
+            } else if (within) {
+                break; // watch the word
+            } else {
+                want = old + OneSleeper;
+                count_in = true;
+            }
+            const u64 seen = old;
+            if (!__atomic_compare_exchange_n(word, &old, want, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+            if (count_in) {
+                Sleep(m);
+                return Slept;
+            }
+            return timed ? Spun : (seen & OwnerMask) == self ? Again : First;
+        }
+        if (!timed) {
+            start = guest_cpu_tsc();
+            timed = true;
+            continue;
+        }
+        BbCpu::Pause();
+        old = __atomic_load_n(word, __ATOMIC_RELAXED);
+    }
+}
+
+/// The lock's entry (rdi: the mutex): an adaptive mutex is taken here and the game's lock returns 0.
+std::uint32_t OnLock(void*, GuestRegsEx* r) {
+    const u64 m = r->gpr[GUEST_RDI];
+    if (!IsAdaptiveMutex(m)) {
+        CountOne(Passed);
+        return GUEST_HOOK_CONTINUE;
+    }
+    // A handle of 0 (no answer) or above 40 bits (it would never match the masked owner, runtime_thread.c keeps them
+    // below): the game's own lock.
+    const u64 self = Self();
+    if (self == 0 || self > OwnerMask) {
+        CountOne(Passed);
+        return GUEST_HOOK_CONTINUE;
+    }
+    CountOne(TakeLock(m, self));
+    r->gpr[GUEST_RAX] = 0;
+    return GUEST_HOOK_RETURN;
+}
+
+const char* Install(int& no_slot) {
+    if (!On("BB_JOB_LOCK")) return "off (BB_JOB_LOCK=1 turns it on)";
+    for (const Body& b : Bodies) {
+        if (b.end > image_size || BodyHash(b) != b.hash) return "off (the job lock's code is not 1.09's)";
+    }
+    return BbLanternEngineHooks::Install(Lock, LockEntry.data(), LockEntry.size(), EntryLength, OnLock, nullptr, no_slot);
+}
+} // namespace JobLock
+
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -323,8 +624,10 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     int no_slot = 0;
     const char* gx = GxRange::Install(no_slot);
     const char* own = OwnWorld::Install(no_slot);
-    std::printf("Lantern engine hooks: GX range allocator %s; own-world type repair %s%s\n",
-                gx, own,
+    const char* barrier = Barrier::Install(no_slot);
+    const char* lock = JobLock::Install(no_slot);
+    std::printf("Lantern engine hooks: GX range allocator %s; own-world type repair %s; main jobs barrier %s; job lock %s%s\n",
+                gx, own, barrier, lock,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternEngineHooks

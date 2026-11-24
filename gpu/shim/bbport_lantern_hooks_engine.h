@@ -8,6 +8,8 @@
 // Switches (environment variables; see bbport_lantern_hooks_engine.cpp for what each does):
 //   BB_GX_REGION_MB      GX range allocator size in MiB (160 = the game's; 288 by default with 12 GB of RAM or more)
 //   BB_FIX_OWN_WORLD     own-world character type repair (on, except with BBSC seamless co-op; 0 off, 1 on)
+//   BB_MAIN_JOBS_BARRIER =1: the main thread takes the GX workers' queued jobs at the barrier (off)
+//   BB_JOB_LOCK          =1: the job system's adaptive mutex spins on a plain load (off)
 #pragma once
 
 #include <cstdint>
