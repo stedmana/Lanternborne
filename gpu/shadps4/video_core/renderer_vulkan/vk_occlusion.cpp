@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (Was GPL-2.0-or-later; GPL-3.0-or-later since it carries Lantern Engine's occlusion_model.h
+// ScaleToNative, S1-F65.)
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 
 #include <algorithm>

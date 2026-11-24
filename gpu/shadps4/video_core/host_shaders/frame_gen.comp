@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (Was GPL-2.0-or-later; GPL-3.0-or-later since it carries Lantern Engine's frame_gen_compose.comp
+// 3x3 test, S1-F64.)
 // bbport: FSR 3.1 frame generation (vk_temporal_upscaler.cpp, BB_FRAME_GEN=1).
 // CAPTURE: the finished display frame (read through a UNORM view: its sRGB-encoded bits, in
 // RGBA order whatever the display format's order) into the RGBA8 frame generation input.
