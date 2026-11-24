@@ -881,7 +881,8 @@ void Liverpool::NotePendingFences(const auto& event) {
         BbWriteLog::NoteIntent(reinterpret_cast<u64>(address), &data, num_bytes,
                                is_eop ? BbWriteLog::FenceIntent : BbWriteLog::EosIntent);
         pending_fences.push_back({reinterpret_cast<VAddr>(address), data, num_bytes, position});
-        rasterizer->NotePendingGpuWrite(reinterpret_cast<VAddr>(address), num_bytes);
+        rasterizer->NotePendingGpuWrite(reinterpret_cast<VAddr>(address), num_bytes,
+                                        BbEngine::RingConstants::WriterFence);
     };
     if constexpr (requires { event.SignalFence(note, [] {}); }) {
         event.SignalFence(note, [] {});
@@ -2148,7 +2149,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             if (rasterizer->RunInOrder(&RunZpassDump, &dump, sizeof(dump),
                                                        BbToggle::PipelinedMemoryWrites, false)) {
                                 rasterizer->NotePendingGpuWrite(
-                                    dump.address, u64(dump.num_pairs) * 2 * sizeof(u64));
+                                    dump.address, u64(dump.num_pairs) * 2 * sizeof(u64),
+                                    BbEngine::RingConstants::WriterZpass);
                             }
                         } else {
                             WriteZpassCounters(rasterizer, dump, false);
@@ -2213,7 +2215,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     (dma_data->dst_sel == DmaDataDst::Memory ||
                      dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(),
-                                                    dma_data->NumBytes());
+                                                    dma_data->NumBytes(),
+                                                    BbEngine::RingConstants::WriterDma);
                 }
                 break;
             }
@@ -2234,7 +2237,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                BbToggle::PipelinedMemoryWrites, false)) {
                         NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
                         rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
-                                                        (count - 2) * sizeof(u32));
+                                                        (count - 2) * sizeof(u32),
+                                                        BbEngine::RingConstants::WriterWriteData);
                     }
                 } else {
                     BbFreeCheck::Check(write_data->Address<u64>(), (count - 2) * 4, write_data->data,
@@ -2280,7 +2284,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     const VAddr target = copy_data->DstAddress<VAddr>();
                     if (rasterizer->RunInOrder(&RunGpuClockCopy, &target, sizeof(target),
                                                BbToggle::PipelinedMemoryWrites, false)) {
-                        rasterizer->NotePendingGpuWrite(target, num_bytes);
+                        rasterizer->NotePendingGpuWrite(target, num_bytes,
+                                                        BbEngine::RingConstants::WriterWriteData);
                     }
                     break;
                 }
@@ -2309,7 +2314,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                (write->header.NumWords() + 1) * sizeof(u32),
                                                BbToggle::PipelinedMemoryWrites, false)) {
                         NotePendingWrite(*write, num_bytes);
-                        rasterizer->NotePendingGpuWrite(copy_data->DstAddress<VAddr>(), num_bytes);
+                        rasterizer->NotePendingGpuWrite(copy_data->DstAddress<VAddr>(), num_bytes,
+                                                        BbEngine::RingConstants::WriterWriteData);
                     }
                     break;
                 }
@@ -2331,7 +2337,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 rasterizer->RunInOrder(&RunCopyData, &task, sizeof(task),
                                        BbToggle::PipelinedMemoryWrites, false);
                 if (!task.dst_gds) {
-                    rasterizer->NotePendingGpuWrite(task.dst, num_bytes);
+                    rasterizer->NotePendingGpuWrite(task.dst, num_bytes, BbEngine::RingConstants::WriterDma);
                 }
                 break;
             }

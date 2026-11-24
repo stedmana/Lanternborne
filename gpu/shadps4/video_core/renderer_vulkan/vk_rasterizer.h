@@ -12,6 +12,7 @@
 #include <boost/container/small_vector.hpp>
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
+#include "gx/ring_constants.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
@@ -181,7 +182,10 @@ public:
     void RetireSubmission();
     /// Stage A: guest memory the recording thread will write for work handed to it (storage
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
-    void NotePendingGpuWrite(VAddr address, u64 size);
+    /// bbport (Lantern Engine, BB_RING_CONSTANTS=2): `writer` names the kind of write for the ring
+    /// constants' compare mode.
+    void NotePendingGpuWrite(VAddr address, u64 size,
+                             u8 writer = BbEngine::RingConstants::WriterShader);
     /// Stage A: guest memory the recording thread will read for the next packet (buffer bindings).
     void NotePendingRead(VAddr address, u64 size);
     /// Before a guest-visible write: fences deferred earlier are written first.
@@ -402,6 +406,10 @@ private:
     struct RingBinding;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
+    /// bbport (Lantern Engine ring constants, BB_RING_CONSTANTS=2): the general path's bytes
+    /// against a plain copy of GX's upload ring, counted (and the first difference kept).
+    void CompareRingCopy(VAddr address, u64 size);
+    void PrintRingStats();
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
@@ -802,6 +810,15 @@ private:
         return nullptr;
     }
     std::unique_ptr<ConstantRing> constant_ring;
+    /// bbport (Lantern Engine S3-28, BB_RING_CONSTANTS: 0 off (default), 1 on, 2 compare): small
+    /// read-only constant buffers inside GX's upload ring (the arena of the pool the upload-pool
+    /// hook slot saw, bbport_lantern_hooks_gx_native.cpp) are copied without the read tracking.
+    BbEngine::RingConstants::Mode ring_constants = BbEngine::RingConstants::Off;
+    bool ring_counting = false, ring_watch = false;
+    BbEngine::RingConstants::Ring gx_ring;
+    BbEngine::RingConstants::Tally ring_tally;
+    std::unique_ptr<BbEngine::RingConstants::QueuedWrites<BbEngine::RingConstants::kQueuedWrites>>
+        ring_writes; ///< compare mode: GPU writes queued for stage B over the ring
     std::unique_ptr<class OcclusionQueries> occlusion;
     std::unique_ptr<class GpuTimestamps> timestamps;
     std::unique_ptr<class IndirectGuard> indirect_guard; ///< stage B only (lazily)
