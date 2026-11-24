@@ -15,6 +15,7 @@
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/type.h"
+#include "shader_recompiler/native/table_plan.h"
 #include "shader_recompiler/params.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
@@ -120,6 +121,12 @@ struct Info : InfoPersistent {
     std::span<const u32> user_data;
     std::vector<u32> flattened_ud_buf;
     PersistentSrtInfo srt_info;
+    /// bbport: the walker's walk as data (native/table_plan.h), run instead of it with
+    /// BB_NATIVE_TABLES; invalid for a cache record without one.
+    Native::TablePlan table_plan;
+    /// bbport: set while the program is translated, between FlattenExtendedUserdataPass and the
+    /// plan's build (recompiler.cpp): the pass's own RefreshFlatBuf then waits for the plan.
+    bool tables_pending{};
 
     AttributeFlags loads{};
     AttributeFlags stores{};
@@ -262,6 +269,22 @@ struct Info : InfoPersistent {
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
         std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+        if (tables_pending) {
+            return;
+        }
+        // bbport: the table plan reads the tables with every read of guest memory checked (no
+        // fault); the walker unless BB_NATIVE_TABLES asks for the plan.
+        const auto mode = Native::TablePlan::GetMode();
+        if (mode != Native::TablePlan::Mode::Walker && table_plan.valid &&
+            table_plan.flat_dwords == flattened_ud_buf.size() &&
+            Native::TablePlan::guest_readable) {
+            table_plan.RunGuarded(user_data.data(), flattened_ud_buf.data());
+            if (mode == Native::TablePlan::Mode::Verify && srt_info.walker_func) {
+                table_plan.CompareWithWalker(srt_info.walker_func, user_data.data(),
+                                             flattened_ud_buf.data(), pgm_hash);
+            }
+            return;
+        }
         if (srt_info.walker_func) {
             srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
         }

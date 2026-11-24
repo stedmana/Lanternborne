@@ -107,7 +107,13 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::ReadLaneEliminationPass(program);
     Shader::IR::DumpProgram(program, info, "pre-res-discover.");
     auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
+    // bbport: the resource table plan (native/table_plan.h) is built beside the walker, and the
+    // flattened user data are read once it is there (BB_NATIVE_TABLES may run the plan instead).
+    info.tables_pending = true;
     Shader::Optimization::FlattenExtendedUserdataPass(program);
+    info.table_plan.Build(program);
+    info.tables_pending = false;
+    info.RefreshFlatBuf();
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
     Shader::Optimization::LowerBufferFormatToRaw(program);
