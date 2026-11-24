@@ -310,8 +310,7 @@ void TablePlan::RunGuarded(const u32* user_data, u32* flat) const {
         static std::atomic<u32> reports{0};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
             std::printf("Native shaders: a resource table was unmapped while its plan ran; zero "
-                        "for this draw
-");
+                        "for this draw\n");
         }
         return;
     }
@@ -326,8 +325,7 @@ TablePlan::Mode TablePlan::GetMode() {
         const Mode chosen = !env || env[0] == '0' ? Mode::Walker
                             : env[0] == 'v' || env[0] == 'V' ? Mode::Verify
                                                              : Mode::Plan;
-        std::printf("Native shaders: resource tables read by %s (BB_NATIVE_TABLES=0/1/verify)
-",
+        std::printf("Native shaders: resource tables read by %s (BB_NATIVE_TABLES=0/1/verify)\n",
                     chosen == Mode::Walker ? "the walkers"
                     : chosen == Mode::Plan ? "table plans"
                                            : "table plans, the walkers compared");
@@ -352,8 +350,7 @@ void TablePlan::CompareWithWalker(const PFN_SrtWalker& walker, const u32* user_d
     }
     if (count && reports.fetch_add(1, std::memory_order_relaxed) < 32) {
         std::printf("Native shaders: shader %016llx: table plan and walker differ in %u of %u "
-                    "words (first %u: walker %#x, plan %#x)
-",
+                    "words (first %u: walker %#x, plan %#x)\n",
                     static_cast<unsigned long long>(pgm_hash), count, flat_dwords - FirstFlat,
                     first, by_walker[first], flat[first]);
     }
