@@ -503,6 +503,16 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
         // with its sound playing, Steam Deck); 10 s without progress prints what is stuck once.
         const auto wait_start = std::chrono::steady_clock::now();
         bool watched = false;
+        // bbport (Lantern Engine, S1-F78; BB_GPU_WATCHDOG_EXIT=0 turns it off): 60 s without
+        // progress ends the game (exit code 24) instead of hanging forever. Counted in time this
+        // thread ran: the frontend stops the process (SIGSTOP) while the game is paused or in
+        // the background, and that gap (one iteration) counts as 1 s at most.
+        static const bool watchdog_exit = [] {
+            const char* env = std::getenv("BB_GPU_WATCHDOG_EXIT");
+            return !(env && env[0] == '0');
+        }();
+        auto last_check = wait_start;
+        std::chrono::steady_clock::duration waited{};
         while (!token.stop_requested()) {
             const vk::Result result = instance.GetDevice().waitSemaphores(&wait_info, 5'000'000);
             if (result == vk::Result::eSuccess) {
@@ -512,9 +522,18 @@ void Rasterizer::GpuSignalLoop(std::stop_token token) {
                 Breadcrumbs::ReportDeviceLost("waiting for the GPU");
                 ASSERT_MSG(false, "Device lost while waiting for the GPU");
             }
-            if (!watched && std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(10)) {
+            const auto now = std::chrono::steady_clock::now();
+            waited += std::min<std::chrono::steady_clock::duration>(now - last_check,
+                                                                     std::chrono::seconds(1));
+            last_check = now;
+            if (!watched && now - wait_start > std::chrono::seconds(10)) {
                 watched = true;
                 GpuWatchdog(tick);
+            }
+            if (watchdog_exit && watched && waited > std::chrono::seconds(60)) {
+                std::printf("GPU watchdog: no progress for 60 s: the game ends (exit code 24)\n");
+                std::fflush(nullptr);
+                std::_Exit(24);
             }
         }
         semaphore->Refresh();

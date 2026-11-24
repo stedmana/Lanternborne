@@ -33,7 +33,7 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
 }
 
 void GpuProfiler::WriteTimestamp(u64 key) {
-    if (used[slice] + 1 >= SliceQueries) {
+    if (held[slice] || used[slice] + 1 >= SliceQueries) {
         return; // the frame's slice is full: the rest of the frame goes to the last label
     }
     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
@@ -49,7 +49,7 @@ void GpuProfiler::WriteTimestamp(u64 key) {
 
 void GpuProfiler::BeginFrame() {
     // Close the frame: one more timestamp without a label.
-    if (used[slice] > 0 && used[slice] < SliceQueries) {
+    if (!held[slice] && used[slice] > 0 && used[slice] < SliceQueries) {
         scheduler.EndRendering();
         const u32 query = slice * SliceQueries + used[slice]++;
         scheduler.Record([pool = *pool, query](vk::CommandBuffer cmdbuf) {
@@ -58,10 +58,17 @@ void GpuProfiler::BeginFrame() {
         pending[slice] = true;
     }
     slice = (slice + 1) % NumSlices;
-    // The oldest slice: its frame was submitted four frames ago.
-    if (pending[slice]) {
-        Collect(slice);
+    // bbport (Lantern Engine, S1-F78): the oldest slice, from four frames ago. Its results are
+    // read without waiting: during a load frames pass with no submission, so its timestamps may
+    // not have reached the GPU yet (waiting for them here stopped the GPU thread for good). Such
+    // a slice stays as it is, unwritten, until they are there; that frame goes unmeasured.
+    if (pending[slice] && !Collect(slice)) {
+        held[slice] = true;
+        ++skipped_frames;
+        Print();
+        return;
     }
+    held[slice] = false;
     if (used[slice]) {
         device.resetQueryPool(*pool, slice * SliceQueries, used[slice]);
     }
@@ -71,15 +78,14 @@ void GpuProfiler::BeginFrame() {
     Print();
 }
 
-void GpuProfiler::Collect(u32 which) {
+bool GpuProfiler::Collect(u32 which) {
     const u32 count = used[which];
     std::vector<u64> stamps(count);
-    // Four frames on this is complete unless the GPU lags that far: then wait for it.
     const auto result = device.getQueryPoolResults(
         *pool, which * SliceQueries, count, count * sizeof(u64), stamps.data(), sizeof(u64),
-        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+        vk::QueryResultFlagBits::e64);
     if (result != vk::Result::eSuccess) {
-        return;
+        return false; // eNotReady: not all of them executed yet
     }
     for (u32 i = 0; i + 1 < count; ++i) {
         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
@@ -88,6 +94,7 @@ void GpuProfiler::Collect(u32 which) {
         ++total.segments;
     }
     ++frames;
+    return true;
 }
 
 void GpuProfiler::Print() {
@@ -102,8 +109,11 @@ void GpuProfiler::Print() {
     for (const auto& [key, total] : sorted) {
         sum += total.ms;
     }
-    std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels\n", sum / frames,
-                static_cast<unsigned long long>(frames), sorted.size());
+    std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels (%llu frames not ready, "
+                "skipped)\n",
+                sum / frames, static_cast<unsigned long long>(frames), sorted.size(),
+                static_cast<unsigned long long>(skipped_frames));
+    skipped_frames = 0;
     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
         const auto& [key, total] = sorted[i];
         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,
