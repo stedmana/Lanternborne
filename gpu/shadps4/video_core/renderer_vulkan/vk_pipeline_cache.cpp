@@ -30,6 +30,7 @@
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
+#include "shader_recompiler/native/capture.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -1546,7 +1547,16 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
+    // bbport (Lantern S2-F14): BB_SHADER_STATES=1 keeps the compile inputs beside the cached
+    // permutation; the runtime info as it was before the compile (which may change it).
+    std::optional<Shader::RuntimeInfo> runtime_before;
+    if (Shader::Native::StatesEnabled()) {
+        runtime_before = runtime_info;
+    }
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    if (runtime_before) {
+        Shader::Native::StoreState(info, *runtime_before, code, perm_idx);
+    }
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
