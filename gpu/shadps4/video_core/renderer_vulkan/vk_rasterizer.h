@@ -275,6 +275,9 @@ public:
     /// A guest write hit a protected page.
     /// `guest_rip`: the guest instruction that wrote (0: unknown), see BufferCache::NoteCpuWrite.
     bool OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip = 0);
+    /// bbport: write faults on pages no tracked image watches skip the texture cache
+    /// (BB_FAULT_SKIP_TEXTURES=0: they take its lock as before).
+    static bool FaultSkipsTextureCache();
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     void ProcessDownloadImages();
     bool IsMapped(VAddr addr, u64 size);
@@ -340,8 +343,22 @@ private:
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
         UiPlacement ui_placement;
+        /// The targets' images as memoized (signature.ids): after other images were
+        /// (un)registered the memo still holds while each is the same registered image with
+        /// the same backing (RevalidateBeginMemo).
+        std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 1> uids{};
+        std::array<const void*, AmdGpu::NUM_COLOR_BUFFERS + 1> backings{};
+        u64 scene_generation = 0; ///< SceneTargets::Generation (proxy attachments)
     } begin_memo;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
+    u64 begin_memo_revalidated = 0; ///< hits after a registry generation change
+    /// Takes begin_memo into `signature`'s registry generation when nothing else differs and
+    /// its targets are unchanged.
+    bool RevalidateBeginMemo(const BeginSignature& signature);
+    void RememberBeginTargets();
+    /// bbport (Lantern Engine): BB_MEMO_REVALIDATE=0 drops memoized texture/target lookups on
+    /// every image (un)registration as before, instead of revalidating them (IsExactMatch).
+    static bool MemoRevalidation();
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
@@ -402,10 +419,28 @@ private:
     void ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const;
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
+    /// bbport (SamplerMemo, Lantern Engine): TextureCache::GetSampler hashed, locked and looked
+    /// the sampler up for every sampler of every draw. Direct-mapped by the S# (after
+    /// ForceAnisotropy), the depth flag and the extra bias: what GetSampler returned for them,
+    /// while no sampler was freed since (SamplerGeneration), touched for the collector once per
+    /// GC period. Only the thread binding textures uses it (stage B, or the bind helper while
+    /// stage B binds buffers). BB_SAMPLER_MEMO=0: GetSampler every time.
+    struct SamplerMemoEntry {
+        std::array<u64, 2> sharp{};
+        u64 variant = ~0ull; ///< is_depth << 32 | the extra bias's bits
+        vk::Sampler handle{};
+        size_t lru_id = 0;
+        u64 generation = ~0ull;   ///< TextureCache::SamplerGeneration when looked up
+        u64 touched_tick = ~0ull; ///< TextureCache::GcTick of the last LRU touch
+    };
+    std::array<SamplerMemoEntry, 1024> sampler_memo{};
+    u64 sampler_memo_hits = 0, sampler_memo_misses = 0;
+    vk::Sampler CachedSampler(const AmdGpu::Sampler& sharp, bool is_depth, float lod_bias);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
     struct TextureSetEntry {
         VideoCore::ImageId id{}; ///< after the depth redirect; null descriptor when invalid
+        VideoCore::ImageId found{}; ///< what FindImage returned (before the depth redirect)
         vk::ImageView view;
         const void* backing = nullptr;
         VideoCore::SubresourceRange range;
@@ -417,13 +452,22 @@ private:
         u64 generation = ~0ull;
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u32 count = 0;
+        /// Every lookup was an exact match (TextureCache::IsExactMatch) and every null
+        /// descriptor a null T#: the set survives other images' (un)registration while its
+        /// images stay registered (RevalidateTextureSet).
+        bool exact = false;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
+        std::array<u64, MaxImages> found_uids{}; ///< image uids of entries[].found
     };
     std::array<TextureSet, 32768> texture_sets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
+    /// Hits after a registry generation change: texture sets, and single texture lookups
+    /// (ImageDescCacheEntry) outside them.
+    u64 texture_set_revalidated = 0, texture_lookups_revalidated = 0;
+    bool RevalidateTextureSet(TextureSet& set, u64 generation);
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                              u32 first_image_idx, bool& barrier, TextureSet*& slot);
@@ -533,6 +577,11 @@ private:
         // Memoized FindImage for bindings without mip overrides (TextureBindingMemo).
         u64 found_generation = ~0ULL;
         VideoCore::ImageId found_id{};
+        /// found_id was an exact match (TextureCache::IsExactMatch, found_desc unchanged by
+        /// FindImage but for texture quality's AdjustView): the memo outlives other images'
+        /// (un)registration while image found_uid stays registered (LookupMemoized).
+        bool found_exact = false;
+        u64 found_uid = 0;
         VideoCore::TextureCache::ImageDesc found_desc;
         u64 pinned = 0; ///< bind_epoch of the BindTextures call referencing found_desc
         u64 last_use = 0;
@@ -549,11 +598,15 @@ private:
     u64 bind_epoch = 0;
     // bbport: render/depth target lookups memoized by their raw register bytes while image
     // registrations are unchanged (the descriptions depend only on those registers).
+    // An exact match (TextureCache::IsExactMatch, description unchanged by FindImage) outlives
+    // other images' (un)registration while image `uid` stays registered (RevalidateTarget).
     struct TargetMemo {
         std::array<u8, 256> key{};
         u32 key_size = 0;
         u64 generation = ~0ULL;
         VideoCore::ImageId image_id{};
+        bool exact = false;
+        u64 uid = 0;
         VideoCore::TextureCache::ImageDesc desc;
     };
     std::array<TargetMemo, 64> target_memo{};
@@ -562,10 +615,15 @@ private:
     struct LastTarget {
         std::array<u8, 256> key{};
         u32 key_size = 0;
-        u64 generation = ~0ULL;
+        u64 generation = ~0ULL; ///< ~0: invalid (FindImage may have rewritten the description)
         VideoCore::ImageId image_id{};
+        bool exact = false;
+        u64 uid = 0;
     };
     std::array<LastTarget, AmdGpu::NUM_COLOR_BUFFERS + 1> last_targets{}; ///< CBs, then DB
+    u64 target_lookups_revalidated = 0;
+    template <typename Memo>
+    bool RevalidateTarget(Memo& memo, u64 generation);
     template <typename... Parts>
     VideoCore::ImageId FindTargetMemoized(VideoCore::TextureCache::ImageDesc& desc,
                                           LastTarget& last, auto&& make_desc,
@@ -575,6 +633,9 @@ private:
     /// `hash` is ImageDescHash(sharp, res), computed by a draw-preparation worker or here.
     ImageDescCacheEntry& CachedImageDescEntry(const AmdGpu::Image& sharp,
                                               const Shader::ImageResource& res, u64 hash);
+    /// Whether the entry's FindImage memo holds in registry generation `generation`: memoized
+    /// in it, or an exact match still registered (then taken into it).
+    bool LookupMemoized(ImageDescCacheEntry& entry, u64 generation);
     ImageDescCacheEntry& CachedImageDescEntry(const AmdGpu::Image& sharp,
                                               const Shader::ImageResource& res) {
         return CachedImageDescEntry(sharp, res, ImageDescHash(sharp, res));
@@ -677,6 +738,16 @@ private:
             return newest;
         }
     };
+    /// bbport (Lantern Engine, BB_READ_FILTER=1, default off): stage A lists packet reads in
+    /// pending_reads only for 64 KiB granules a guest wait (WaitForPendingReads) has touched
+    /// before; the first wait on a granule drains fully. The fault tables (NoteFaultRead) still
+    /// list every read.
+    static constexpr u32 WaitedGranuleShift = 16;
+    static constexpr u64 WaitedScanLimit = 4096;
+    static bool ReadTrackingFiltered();
+    bool WaitedOnBefore(VAddr address, u64 size) const;
+    bool NoteWaitedOn(VAddr address, u64 size);
+    std::array<u64, 1u << 16> waited_on{};
     PendingReads pending_reads;
     PendingReads pending_write_table; ///< the same per granule for GPU writes queued (NotePendingGpuWrite)
     u64 untracked_reads_packet = 0; ///< newest packet reading guest memory it does not list

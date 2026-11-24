@@ -27,6 +27,7 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/texture_cache/watched_pages.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -111,12 +112,41 @@ public:
         slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
     }
 
+    /// bbport: whether FindImage's result `image_id` for `info` is an exact match: the
+    /// registered image whose guest description has the same address, size, extent, format,
+    /// type, resources and layout (FindImage's own memo test, with equal resources). Images
+    /// register once, their descriptions never change and later images come after them in the
+    /// page table, so a new search finds that image first again for as long as it stays
+    /// registered: a lookup remembered with it outlives other images' (un)registration
+    /// (IsRegisteredImage).
+    [[nodiscard]] bool IsExactMatch(ImageId image_id, const ImageInfo& info) const;
+
+    /// bbport: whether `image_id` is still the registered image `uid` (see IsExactMatch).
+    [[nodiscard]] bool IsRegisteredImage(ImageId image_id, u64 uid) const {
+        if (!image_id || !slot_images.is_allocated(image_id)) {
+            return false;
+        }
+        const Image& image = slot_images[image_id];
+        return image.image_uid == uid && True(image.flags & ImageFlagBits::Registered);
+    }
+
+    /// bbport: the unique id of an image (slot ids are reused, these are not).
+    [[nodiscard]] u64 ImageUid(ImageId image_id) const {
+        return slot_images[image_id].image_uid;
+    }
+
     TileManager& GetTileManager() noexcept {
         return tile_manager;
     }
 
     /// Invalidates any image in the logical page range.
     void InvalidateMemory(VAddr addr, size_t size);
+
+    /// bbport: whether a tracked image protects a page of [addr, addr + size). Any thread, no
+    /// lock (WatchedPages): a write fault elsewhere needs nothing from the texture cache.
+    [[nodiscard]] bool WatchesPages(VAddr addr, size_t size) const noexcept {
+        return watched_pages.Any(addr, size);
+    }
 
     /// Marks an image as dirty if it exists at the provided address.
     /// bbport: `whole_only`: only an image the write covers whole (a partial write must keep the
@@ -220,9 +250,27 @@ public:
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: bbport, added to the S#'s bias (reduced scene rendering).
+    /// lru_id: bbport, where to store the sampler's LRU id (TouchSampler).
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
-                                         bool is_depth, float extra_lod_bias = 0.0f);
+                                         bool is_depth, float extra_lod_bias = 0.0f,
+                                         size_t* lru_id = nullptr);
+
+    /// bbport (sampler memo of the draw recording thread, Lantern Engine): a sampler GetSampler
+    /// returned stays alive while this is unchanged (the collector frees samplers only in
+    /// RunGarbageCollector, never while textures are bound: Rasterizer::OnSubmit drains the draw
+    /// pipe first; it bumps it then), provided the caller touches it once per GC period
+    /// (TouchSampler) as GetSampler does.
+    [[nodiscard]] u64 SamplerGeneration() const noexcept {
+        return sampler_generation;
+    }
+    [[nodiscard]] u64 GcTick() const noexcept {
+        return gc_tick;
+    }
+    void TouchSampler(size_t lru_id) {
+        std::scoped_lock lock{samplers_mutex};
+        sampler_lru_cache.Touch(lru_id, gc_tick);
+    }
 
     /// Retrieves the image with the specified id.
     Image* TryGetImage(ImageId id, u64 uid) {
@@ -410,6 +458,11 @@ private:
     void UntrackImageHead(ImageId image_id);
     void UntrackImageTail(ImageId image_id);
 
+    /// bbport: the page manager's write watchers of an image's pages, and watched_pages with
+    /// them (`mutex` held).
+    void WatchPages(VAddr addr, u64 size);
+    void UnwatchPages(VAddr addr, u64 size);
+
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
 
     /// Removes the image and any views/surface metas that reference it.
@@ -520,6 +573,7 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    u64 sampler_generation = 0; ///< bbport: samplers freed so far (SamplerGeneration)
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
@@ -555,6 +609,9 @@ private:
         s32 clear_mask = -1;
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
+    /// bbport: the pages tracked images protect, readable without `mutex` (WatchesPages);
+    /// changed with `mutex` held, through WatchPages and UnwatchPages.
+    WatchedPages watched_pages;
 };
 
 } // namespace VideoCore

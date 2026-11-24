@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <dlfcn.h>
 #include <map>
 #include <unordered_set>
@@ -669,6 +670,20 @@ bool Rasterizer::FilterDraw() {
     return true;
 }
 
+template <typename Memo>
+bool Rasterizer::RevalidateTarget(Memo& memo, u64 generation) {
+    // bbport (Lantern Engine): images were (un)registered since. An exact match still
+    // registered is what FindImage would find again (TextureCache::IsExactMatch).
+    // ~0: invalidated, never revalidated.
+    if (!memo.exact || memo.generation == ~0ULL || !MemoRevalidation() ||
+        !texture_cache.IsRegisteredImage(memo.image_id, memo.uid)) {
+        return false;
+    }
+    memo.generation = generation;
+    ++target_lookups_revalidated;
+    return true;
+}
+
 template <typename... Parts>
 VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::ImageDesc& desc,
                                                   LastTarget& last, auto&& make_desc,
@@ -683,16 +698,19 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     (append(parts), ...);
     const u64 generation = texture_cache.RegistryGeneration();
     const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
-    if (memo_enabled && last.generation == generation && last.key_size == key_size &&
-        std::memcmp(last.key.data(), key.data(), key_size) == 0) {
+    if (memo_enabled && last.key_size == key_size &&
+        std::memcmp(last.key.data(), key.data(), key_size) == 0 &&
+        (last.generation == generation || RevalidateTarget(last, generation))) {
         texture_cache.MarkFound(last.image_id);
         return last.image_id;
     }
-    const auto remember = [&](VideoCore::ImageId image_id) {
+    const auto remember = [&](VideoCore::ImageId image_id, bool exact, u64 uid) {
         last.key = key;
         last.key_size = key_size;
         last.generation = generation;
         last.image_id = image_id;
+        last.exact = exact;
+        last.uid = uid;
     };
     u64 hash = 0xCBF29CE484222325ull;
     for (u32 i = 0; i < key_size; i += 8) {
@@ -702,22 +720,30 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
         hash ^= hash >> 29;
     }
     auto& memo = target_memo[hash % target_memo.size()];
-    if (memo.generation == generation && memo.key_size == key_size &&
-        std::memcmp(memo.key.data(), key.data(), key_size) == 0 && memo_enabled) {
+    if (memo_enabled && memo.key_size == key_size &&
+        std::memcmp(memo.key.data(), key.data(), key_size) == 0 &&
+        (memo.generation == generation || RevalidateTarget(memo, generation))) {
         desc = memo.desc;
         texture_cache.MarkFound(memo.image_id);
-        remember(memo.image_id);
+        remember(memo.image_id, memo.exact, memo.uid);
         return memo.image_id;
     }
     make_desc();
+    const auto range = desc.view_info.range;
     const VideoCore::ImageId image_id = texture_cache.FindImage(desc);
     if (generation == texture_cache.RegistryGeneration()) {
+        // FindImage moved no view into another image's mips or layers, and found the
+        // registered image of exactly this description.
+        const bool exact =
+            desc.view_info.range == range && texture_cache.IsExactMatch(image_id, desc.info);
         memo.key = key;
         memo.key_size = key_size;
         memo.generation = generation;
         memo.image_id = image_id;
+        memo.exact = exact;
+        memo.uid = texture_cache.ImageUid(image_id);
         memo.desc = desc;
-        remember(image_id);
+        remember(image_id, exact, memo.uid);
     } else {
         last.generation = ~0ULL;
     }
@@ -953,10 +979,48 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     pending_write_table.Note(address, size, draw_pipe->NextPacket());
 }
 
+bool Rasterizer::ReadTrackingFiltered() {
+    static const bool filtered = [] {
+        const char* env = std::getenv("BB_READ_FILTER");
+        return env && env[0] == '1';
+    }();
+    return filtered;
+}
+
+bool Rasterizer::WaitedOnBefore(VAddr address, u64 size) const {
+    const u64 first = address >> WaitedGranuleShift;
+    const u64 last = (address + size - 1) >> WaitedGranuleShift;
+    if (last - first >= WaitedScanLimit) {
+        return true;
+    }
+    for (u64 granule = first; granule <= last; ++granule) {
+        if (waited_on[(granule >> 6) & (waited_on.size() - 1)] & (1ull << (granule & 63))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Rasterizer::NoteWaitedOn(VAddr address, u64 size) {
+    bool fresh = false;
+    const u64 last = (address + size - 1) >> WaitedGranuleShift;
+    for (u64 granule = address >> WaitedGranuleShift; granule <= last; ++granule) {
+        u64& word = waited_on[(granule >> 6) & (waited_on.size() - 1)];
+        const u64 bit = 1ull << (granule & 63);
+        fresh |= (word & bit) == 0;
+        word |= bit;
+    }
+    return fresh;
+}
+
 void Rasterizer::NotePendingRead(VAddr address, u64 size) {
     if (draw_pipe && size && OnStageA()) {
+        NoteFaultRead(address, size); // fault drains need every read (BB_FAULT_DRAIN)
+        // BB_READ_FILTER: a granule no wait has touched yet is drained in full at its first wait.
+        if (ReadTrackingFiltered() && !WaitedOnBefore(address, size)) {
+            return;
+        }
         pending_reads.Note(address, size, draw_pipe->NextPacket());
-        NoteFaultRead(address, size);
     }
 }
 
@@ -969,6 +1033,11 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
         return;
     }
     if (!enabled || !UseDrawPipe() || size == 0) {
+        DrainDrawPipe(DrawPipe::ReasonConstRam);
+        return;
+    }
+    if (ReadTrackingFiltered() && NoteWaitedOn(address, size)) {
+        // A granule first waited on: queued packets did not list their reads of it.
         DrainDrawPipe(DrawPipe::ReasonConstRam);
         return;
     }
@@ -1827,6 +1896,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bool gated = !all_motion;
         u64 palette = 0, instance_data = 0;
         Motion::Anchor anchor{};
+        // bbport (Lantern Engine): the object a draw belongs to (its skeleton's address) and
+        // whether it is a character, for the position budget (Motion::History::Prepare).
+        u64 motion_object = 0;
+        bool character = false;
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
@@ -1835,6 +1908,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Other) continue;
             const VAddr address = buffer.base_address;
+            if (role == Motion::BufferRole::Skeleton && !character) {
+                character = true;
+                motion_object = address;
+            } else if (role == Motion::BufferRole::SmallSkeleton && !motion_object) {
+                motion_object = address;
+            }
             if (!memory->IsValidGpuMapping(address, 0) ||
                 memory->ClampRangeSize(address, size) != size) {
                 gated &= role != Motion::BufferRole::Skeleton;
@@ -1902,7 +1981,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .instances = instances,
                 .first_instance = first_instance,
                 .vertices = range,
-            }, anchor);
+            }, anchor, motion_object, character);
         }
     }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
@@ -2451,10 +2530,10 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
             !IsKnownFormat(data_fmt, num_fmt)) {
             continue; // null descriptor
         }
-        const auto& entry =
+        auto& entry =
             prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
                      : CachedImageDescEntry(tsharp, image_desc);
-        if (entry.found_generation != generation) {
+        if (!LookupMemoized(entry, generation)) {
             return false;
         }
         VideoCore::ImageId image_id = entry.found_id;
@@ -3557,9 +3636,37 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
         entry.sharp = key;
         entry.flags = flags;
         entry.found_generation = ~0ULL;
+        entry.found_exact = false;
         entry.view_memo = {};
     }
     return entry;
+}
+
+bool Rasterizer::MemoRevalidation() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_MEMO_REVALIDATE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+bool Rasterizer::LookupMemoized(ImageDescCacheEntry& entry, u64 generation) {
+    if (entry.found_generation == generation) {
+        return true;
+    }
+    // An image (un)registered since: an exact match still registered is what FindImage would
+    // find again (TextureCache::IsExactMatch).
+    if (!entry.found_exact || entry.found_generation == ~0ULL || !MemoRevalidation() ||
+        !texture_cache.IsRegisteredImage(entry.found_id, entry.found_uid)) {
+        return false;
+    }
+    entry.found_generation = generation;
+    // A view memoized behind a depth redirect: that image may have been replaced in its slot.
+    if (entry.view_memo.image_id != entry.found_id) {
+        entry.view_memo = {};
+    }
+    ++texture_lookups_revalidated;
+    return true;
 }
 
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
@@ -3568,7 +3675,30 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     BB_SECTION(BindTextures);
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    // bbport (Lantern Engine): a stage the draw-preparation workers did not reach reads its T#s
+    // and their description hashes here, as PrepareResources does, so it can take the memoized
+    // texture set too: in heavy scenes ~40% of draws were unprepared and their full lookups were
+    // two thirds of texture binding. BB_LOCAL_TEXTURE_SETS=0: the full lookup for them, as before.
+    static const bool local_sets = [] {
+        const char* env = std::getenv("BB_LOCAL_TEXTURE_SETS");
+        return !(env && env[0] == '0');
+    }();
+    PreparedStage local{};
+    std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
+    std::array<u64, TextureSet::MaxImages> local_hashes;
+    const PreparedStage* images = prepared;
+    if (!prepared && !on_helper && local_sets && !stage.images.empty() &&
+        stage.images.size() <= TextureSet::MaxImages) {
+        for (u32 i = 0; i < stage.images.size(); ++i) {
+            local_sharps[i] = stage.images[i].GetSharp(stage);
+            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        }
+        local.image_sharps = local_sharps.data();
+        local.image_hashes = local_hashes.data();
+        local.num_images = static_cast<u32>(stage.images.size());
+        images = &local;
+    }
+    if (!on_helper && BindTexturesFromSet(stage, images, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -3591,7 +3721,19 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
     // TextureSetMemo: what this call resolves, to remember when the set qualifies.
     std::array<TextureSetEntry, TextureSet::MaxImages> resolved{};
+    std::array<u64, TextureSet::MaxImages> resolved_uids{};
     bool set_ok = set_slot != nullptr;
+    // Every lookup an exact match without a depth redirect, every null descriptor a null T#
+    // (TextureSet::exact).
+    bool set_exact = set_ok;
+    const auto note_found = [&](u32 binding_index, VideoCore::ImageId found, u64 uid,
+                                bool exact) {
+        if (binding_index < resolved.size()) {
+            resolved[binding_index].found = found;
+            resolved_uids[binding_index] = uid;
+        }
+        set_exact &= exact;
+    };
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> binding_proxy_ok;
@@ -3601,7 +3743,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+            images ? images->image_sharps[image_index] : image_desc.GetSharp(stage);
         // bbport: a hash lookup per texture per draw for a diagnostic only.
         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -3625,6 +3767,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         "data_format={}, num_format={}",
                         tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
                         static_cast<u32>(num_fmt));
+            set_exact = false; // may resolve once the memory is mapped
             image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
             image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(false);
@@ -3643,8 +3786,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
 
         auto& desc_entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
+            images ? CachedImageDescEntry(tsharp, image_desc, images->image_hashes[image_index])
+                   : CachedImageDescEntry(tsharp, image_desc);
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
         const auto debug_native = [&](const VideoCore::Image& image) {
             if (!scene_debug_frame || proxy_candidate || !image.scene_proxy) return;
@@ -3660,9 +3803,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                desc_entry.found_generation == texture_cache.RegistryGeneration() &&
-                !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+                !BbToggle::Disabled(BbToggle::TextureBindingMemo) &&
+                LookupMemoized(desc_entry, texture_cache.RegistryGeneration())) {
                 desc_entry.pinned = bind_epoch;
+                note_found(static_cast<u32>(image_bindings.size()), desc_entry.found_id,
+                           desc_entry.found_uid, desc_entry.found_exact);
                 auto& [image_id, _] =
                     image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
                 image_binding_entries.push_back(&desc_entry);
@@ -3672,6 +3817,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                     image_id = depth_image_id;
                     image = &texture_cache.GetImage(image_id);
+                    set_exact = false;
                 }
                 debug_native(*image);
                 if (image->binding.is_bound) {
@@ -3695,21 +3841,37 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             const u64 generation = texture_cache.RegistryGeneration();
+            const u32 binding_index = static_cast<u32>(image_bindings.size() - 1);
             image_id = texture_cache.FindImage(desc);
+            // FindImage moved no view into another image's mips or layers (texture quality's
+            // AdjustView aside: the same for the same image), and found the registered image of
+            // exactly this description.
+            bool exact = false;
+            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+                texture_cache.IsExactMatch(image_id, desc.info)) {
+                VideoCore::ImageViewInfo expected = desc_entry.desc.view_info;
+                VideoCore::TextureCache::AdjustView(texture_cache.GetImage(image_id), expected);
+                exact = desc.view_info.range == expected.range;
+            }
+            const u64 uid = texture_cache.ImageUid(image_id);
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 generation == texture_cache.RegistryGeneration() &&
                 desc_entry.pinned != bind_epoch) {
                 desc_entry.found_generation = generation;
                 desc_entry.found_id = image_id;
                 desc_entry.found_desc = desc;
+                desc_entry.found_exact = exact;
+                desc_entry.found_uid = uid;
                 desc_entry.view_memo = {};
             }
+            note_found(binding_index, image_id, uid, exact);
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
                 image_id = depth_image_id;
                 image = &texture_cache.GetImage(image_id);
+                set_exact = false;
             }
             debug_native(*image);
             if (image->binding.is_bound) {
@@ -3758,7 +3920,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
                     if (set_ok && binding_index < resolved.size()) {
-                        resolved[binding_index] = {image_id, proxy->view, image.backing,
+                        resolved[binding_index] = {image_id, resolved[binding_index].found,
+                                                   proxy->view, image.backing,
                                                    desc.view_info.range, true};
                     }
                     ++proxy_samples;
@@ -3810,18 +3973,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
-                resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
+                resolved[binding_index] = {image_id, resolved[binding_index].found,
+                                           *image_view.image_view, image.backing,
                                            desc.view_info.range};
                 set_ok = !is_storage && !binding.force_general && !binding.is_target;
             }
         }
     }
     if (set_ok && image_bindings.size() == stage.images.size()) {
-        // Remember the set: the same T#s resolve the same way while no image is (un)registered.
+        // Remember the set: the same T#s resolve the same way while no image is (un)registered,
+        // and with exact matches while their images stay registered (RevalidateTextureSet).
         set_slot->generation = texture_cache.RegistryGeneration();
         set_slot->scene_generation = scene_targets->Generation();
         set_slot->count = static_cast<u32>(stage.images.size());
+        set_slot->exact = set_exact;
         std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
+        std::copy_n(resolved_uids.begin(), set_slot->count, set_slot->found_uids.begin());
     } else if (set_slot) {
         set_slot->key = 0;
     }
@@ -3862,7 +4029,9 @@ void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
         static std::atomic<u64> seen{0};
         const u32 kind = u32(sharp.xy_min_filter.Value()) * 3 * 5 + u32(sharp.mip_filter.Value()) * 5 +
                          u32(sharp.max_aniso.Value());
-        if (kind < 64 && !(seen.fetch_or(1ull << kind) & (1ull << kind))) {
+        // A plain load first: the locked read-modify-write ran for every sampler of every draw.
+        if (kind < 64 && !(seen.load(std::memory_order_relaxed) & (1ull << kind)) &&
+            !(seen.fetch_or(1ull << kind) & (1ull << kind))) {
             std::printf("Sampler: game uses min filter %u, mip filter %u, anisotropy %.0fx\n",
                         u32(sharp.xy_min_filter.Value()), u32(sharp.mip_filter.Value()),
                         sharp.MaxAniso());
@@ -3887,6 +4056,41 @@ void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
     sharp.max_aniso.Assign(ratio);
 }
 
+vk::Sampler Rasterizer::CachedSampler(const AmdGpu::Sampler& sharp, bool is_depth,
+                                      float lod_bias) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_SAMPLER_MEMO");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) {
+        return texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias);
+    }
+    static_assert(sizeof(AmdGpu::Sampler) == sizeof(SamplerMemoEntry::sharp));
+    std::array<u64, 2> words;
+    std::memcpy(words.data(), &sharp, sizeof(words));
+    const u64 variant = u64(is_depth) << 32 | std::bit_cast<u32>(lod_bias);
+    u64 hash = (words[0] ^ std::rotl(words[1], 29) ^ variant) * 0x9E3779B97F4A7C15ull;
+    hash ^= hash >> 32;
+    auto& entry = sampler_memo[hash % sampler_memo.size()];
+    // Read here, not after GetSampler: only the collector changes them, never while this runs.
+    const u64 generation = texture_cache.SamplerGeneration();
+    const u64 tick = texture_cache.GcTick();
+    if (entry.generation == generation && entry.sharp == words && entry.variant == variant) {
+        if (entry.touched_tick != tick) {
+            texture_cache.TouchSampler(entry.lru_id);
+            entry.touched_tick = tick;
+        }
+        ++sampler_memo_hits;
+        return entry.handle;
+    }
+    ++sampler_memo_misses;
+    size_t lru_id = 0;
+    const vk::Sampler handle =
+        texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias, &lru_id);
+    entry = {words, variant, handle, lru_id, generation, tick};
+    return handle;
+}
+
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
@@ -3894,8 +4098,8 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         auto ssharp =
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
         ForceAnisotropy(ssharp, sampler.is_depth);
-        const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
+        const auto vk_sampler = CachedSampler(ssharp, sampler.is_depth,
+                                              sampler.is_depth ? 0.0f : sampler_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
@@ -3936,6 +4140,32 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     return sig;
 }
 
+bool Rasterizer::RevalidateTextureSet(TextureSet& set, u64 generation) {
+    // bbport (Lantern Engine): images were (un)registered since the set was remembered. Its
+    // lookups were exact matches: FindImage would find the same images again while each is
+    // still registered (uids: slots are reused) and has no depth redirect
+    // (TextureCache::IsExactMatch). Views and backings belong to those images, so the per-image
+    // checks of a hit stay as they are.
+    if (!set.exact || set.generation == ~0ull || !MemoRevalidation()) {
+        return false;
+    }
+    for (u32 i = 0; i < set.count; ++i) {
+        const auto& entry = set.entries[i];
+        if (!entry.id) {
+            continue; // a null T#
+        }
+        if (entry.found != entry.id ||
+            !texture_cache.IsRegisteredImage(entry.found, set.found_uids[i]) ||
+            texture_cache.GetAssociatedDepth(texture_cache.GetImage(entry.found))) {
+            set.exact = false;
+            return false;
+        }
+    }
+    set.generation = generation;
+    ++texture_set_revalidated;
+    return true;
+}
+
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
@@ -3954,11 +4184,12 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     auto& set = texture_sets[key % texture_sets.size()];
     slot = &set;
     const u64 generation = texture_cache.RegistryGeneration();
-    const bool match = set.key == key && set.stage == &stage && set.count == count &&
-                       set.generation == generation &&
-                       set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                  prepared->image_hashes);
+    const bool same_set = set.key == key && set.stage == &stage && set.count == count &&
+                          set.scene_generation == scene_targets->Generation() &&
+                          std::equal(set.hashes.begin(), set.hashes.begin() + count,
+                                     prepared->image_hashes);
+    const bool match =
+        same_set && (set.generation == generation || RevalidateTextureSet(set, generation));
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
@@ -3966,6 +4197,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         set.stage = &stage;
         set.count = 0;
         set.generation = ~0ull;
+        set.exact = false;
         std::copy_n(prepared->image_hashes, count, set.hashes.begin());
         return false;
     }
@@ -3989,6 +4221,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             ++texture_set_why[2];
             ++texture_set_misses;
             set.generation = ~0ull;
+            set.exact = false;
             return false;
         }
     }
@@ -4022,26 +4255,71 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     return true;
 }
 
+void Rasterizer::RememberBeginTargets() {
+    const auto& ids = begin_memo.signature.ids;
+    for (u32 i = 0; i < ids.size(); ++i) {
+        begin_memo.uids[i] = ids[i] ? texture_cache.ImageUid(ids[i]) : 0;
+        begin_memo.backings[i] = ids[i] ? texture_cache.GetImage(ids[i]).backing : nullptr;
+    }
+    begin_memo.scene_generation = scene_targets->Generation();
+}
+
+bool Rasterizer::RevalidateBeginMemo(const BeginSignature& signature) {
+    // bbport (Lantern Engine): images were (un)registered since the memo: it holds when nothing
+    // else changed and every target is still the same registered image with the same backing
+    // (its views, layouts).
+    if (signature.generation == begin_memo.signature.generation || !MemoRevalidation() ||
+        begin_memo.scene_generation != scene_targets->Generation()) {
+        return false;
+    }
+    BeginSignature same = signature;
+    same.generation = begin_memo.signature.generation;
+    if (!(same == begin_memo.signature)) {
+        return false;
+    }
+    for (u32 i = 0; i < signature.ids.size(); ++i) {
+        const auto id = signature.ids[i];
+        if (id && (!texture_cache.IsRegisteredImage(id, begin_memo.uids[i]) ||
+                   texture_cache.GetImage(id).backing != begin_memo.backings[i])) {
+            return false;
+        }
+    }
+    begin_memo.signature.generation = signature.generation;
+    ++begin_memo_revalidated;
+    return true;
+}
+
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     BB_SECTION(BeginRendering);
     // bbport: RenderStateMemo (see BeginMemo).
     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
     if (BbStats::enabled && ((begin_memo_hits + begin_memo_misses) & 0x3FFFF) == 0x3FFFF) {
-        std::printf("Render state memo: %llu hits, %llu misses; texture sets: %llu hits, %llu "
-                    "misses\n",
+        std::printf("Render state memo: %llu hits (%llu revalidated), %llu misses; texture sets: "
+                    "%llu hits (%llu revalidated), %llu misses; lookups revalidated: textures "
+                    "%llu, targets %llu\n",
                     static_cast<unsigned long long>(begin_memo_hits),
+                    static_cast<unsigned long long>(begin_memo_revalidated),
                     static_cast<unsigned long long>(begin_memo_misses),
                     static_cast<unsigned long long>(texture_set_hits),
-                    static_cast<unsigned long long>(texture_set_misses));
+                    static_cast<unsigned long long>(texture_set_revalidated),
+                    static_cast<unsigned long long>(texture_set_misses),
+                    static_cast<unsigned long long>(texture_lookups_revalidated),
+                    static_cast<unsigned long long>(target_lookups_revalidated));
         std::printf("  texture set misses: other key %llu, generation %llu, image check %llu, "
                     "other %llu\n",
                     (unsigned long long)texture_set_why[0], (unsigned long long)texture_set_why[1],
                     (unsigned long long)texture_set_why[2], (unsigned long long)texture_set_why[3]);
         std::printf("  scene proxies sampled directly: %llu bindings\n",
                     static_cast<unsigned long long>(proxy_samples));
+        std::printf("  samplers: %llu memo hits, %llu looked up\n",
+                    static_cast<unsigned long long>(sampler_memo_hits),
+                    static_cast<unsigned long long>(sampler_memo_misses));
+        sampler_memo_hits = sampler_memo_misses = 0;
         proxy_samples = 0;
         texture_set_why = {};
         begin_memo_hits = begin_memo_misses = texture_set_hits = texture_set_misses = 0;
+        begin_memo_revalidated = texture_set_revalidated = texture_lookups_revalidated = 0;
+        target_lookups_revalidated = 0;
     }
     BeginSignature signature;
     if (memo_on) {
@@ -4050,7 +4328,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         bool usable = begin_memo.valid && scheduler.IsRenderingWith(begin_memo.state) &&
                       !regs.depth_render_control.depth_clear_enable &&
                       !regs.depth_render_control.stencil_clear_enable &&
-                      signature == begin_memo.signature;
+                      (signature == begin_memo.signature || RevalidateBeginMemo(signature));
         for (const auto id : signature.ids) {
             if (usable && id) {
                 const auto& image = texture_cache.GetImage(id);
@@ -4080,6 +4358,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             // Recomputed after the full path: it may have started the scene (scene_started).
             begin_memo = {true, MakeBeginSignature(pipeline), state, push_data.scene_size,
                           target_scale, ui_placement};
+            RememberBeginTargets();
         }
     }
     return state;
@@ -4672,13 +4951,33 @@ void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
     }
 }
 
+bool Rasterizer::FaultSkipsTextureCache() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FAULT_SKIP_TEXTURES");
+        const bool on = !(env && env[0] == '0');
+        std::printf("Write faults on pages no image watches: %s (BB_FAULT_SKIP_TEXTURES)\n",
+                    on ? "leave the texture cache alone" : "take the texture cache's lock");
+        return on;
+    }();
+    return enabled;
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     BbFault::FaultScope fault_scope;
     DrainForCpuWrite(Common::AlignDown(addr, 4_KB), 4_KB);
     // bbport: within the faulting page. 8 bytes from a write to the last bytes of a mapping
     // reached past its end: IsMapped failed and the fault went unhandled (the game ended).
     const u64 size = std::min<u64>(8, VideoCore::PageManager::GetNextPageAddr(addr) - addr);
-    if (!InvalidateMemoryUndrained(addr, size, assume_locks)) {
+    // bbport (Lantern Engine): a page no tracked image watches (a buffer's page: most faults)
+    // needs nothing from the texture cache, whose lock the draw recording thread holds while it
+    // creates or uploads an image (0.6 s with memory short). Images learn of CPU writes through
+    // their own page protection only (WatchedPages).
+    if (FaultSkipsTextureCache() && !texture_cache.WatchesPages(addr, size)) {
+        if (!IsMapped(addr, size)) {
+            return false;
+        }
+        buffer_cache.InvalidateMemory(addr, size, assume_locks);
+    } else if (!InvalidateMemoryUndrained(addr, size, assume_locks)) {
         return false;
     }
     buffer_cache.ExtendWriteFault(addr, guest_rip);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include "video_core/renderer_vulkan/motion_history.h"
 
 #include "common/types.h"
@@ -30,7 +31,10 @@ public:
     }
 
     using DrawInfo = Motion::Draw;
-    u32 PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor = {});
+    /// `object`: the draw's skeleton address (0: none), `character`: a character-size skeleton
+    /// (Motion::History::Prepare budgets positions by object, characters first).
+    u32 PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor = {}, u64 object = 0,
+                    bool character = false);
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette, Motion::Anchor anchor = {}) {
         return history.Moving(key, palette, anchor);
@@ -87,6 +91,9 @@ private:
     /// The image of this size, created when missing (replacing the one used longest ago; it is
     /// destroyed once the GPU is done with it, without waiting).
     Target& GetTarget(u32 width, u32 height);
+    /// bbport (Lantern Engine): how full the positions were, and draws skipped for space, every
+    /// 60 s (5 s with BB_STATS).
+    void LogFill();
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -111,6 +118,10 @@ private:
     u32 params_used = 0;
     std::array<Target, MaxTargets> targets;
     const Target* read_target = nullptr; ///< of the last PrepareRead
+    std::chrono::steady_clock::time_point fill_start{};
+    Motion::History::Totals fill_base{};
+    u64 fill_frames = 0, fill_sum = 0;
+    u32 fill_max = 0;
 };
 
 } // namespace Vulkan

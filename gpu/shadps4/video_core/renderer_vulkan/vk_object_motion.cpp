@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,8 +77,55 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     std::memset(params_mapped, 0, 32);
     Shader::MotionVectors::params_address = params_address;
     Shader::MotionVectors::positions_address = positions_address;
+    // bbport (Lantern Engine): BB_OBJECT_MOTION_HOLD=<frames> (default 30, a quarter second at
+    // 120 FPS): how long a small skeleton (weapon, prop) keeps its history after its bone
+    // palette last changed, so bones the game moves on some frames only still get object
+    // vectors (Motion::History::Moving). 0 is the old rule: history only on frames whose palette
+    // changed.
+    static const u32 hold = [] {
+        const char* value = std::getenv("BB_OBJECT_MOTION_HOLD");
+        return value && value[0] ? u32(std::strtoul(value, nullptr, 10)) : 30u;
+    }();
+    history.SetHold(hold);
     enabled = true;
-    std::printf("Object motion: on (%u vertices per frame)\n", PositionsPerFrame);
+    std::printf("Object motion: on (%u vertices per frame, moved small skeletons held %u frames)\n",
+                PositionsPerFrame, hold);
+}
+
+void ObjectMotion::LogFill() {
+    const auto now = std::chrono::steady_clock::now();
+    if (fill_start == std::chrono::steady_clock::time_point{}) {
+        fill_start = now;
+        fill_base = history.totals;
+    }
+    const u32 used = history.Used();
+    ++fill_frames;
+    fill_sum += used;
+    fill_max = std::max(fill_max, used);
+    if (now - fill_start < std::chrono::seconds(BbStats::enabled ? 5 : 60)) {
+        return;
+    }
+    const auto& t = history.totals;
+    const u64 draws = t.draws - fill_base.draws;
+    if (draws) {
+        const double capacity = history.Capacity();
+        std::printf("Object motion: %llu frames in %.1f s, positions %.0f%% full on average, %.0f%% "
+                    "at most (%u per frame); %llu of %llu draws skipped for space (%llu of "
+                    "characters, %.1f M vertices)\n",
+                    (unsigned long long)fill_frames,
+                    std::chrono::duration<double>(now - fill_start).count(),
+                    100.0 * double(fill_sum) / (double(fill_frames) * capacity),
+                    100.0 * fill_max / capacity, history.Capacity(),
+                    (unsigned long long)(t.exhausted - fill_base.exhausted),
+                    (unsigned long long)draws,
+                    (unsigned long long)(t.exhausted_characters - fill_base.exhausted_characters),
+                    double(t.exhausted_vertices - fill_base.exhausted_vertices) / 1e6);
+    }
+    fill_start = now;
+    fill_base = t;
+    fill_frames = 0;
+    fill_sum = 0;
+    fill_max = 0;
 }
 
 ObjectMotion::~ObjectMotion() {
@@ -98,18 +146,21 @@ void ObjectMotion::OnFrameStart() {
     if (BbStats::enabled && (frame % 600) == 0 && history.stats.draws) {
         const auto& s = history.stats;
         std::printf("Object motion: %llu draws, %llu stored, %llu with history, %llu unmatched, "
-                    "%llu capacity skips, %llu invalid, %llu still (600 frames); last frame %u/%u vertices; "
+                    "%llu capacity skips, %llu invalid, %llu still, %llu held, %llu jumped (600 "
+                    "frames); last frame %u/%u vertices; "
                     "index ranges %llu reused, %llu scanned (%llu found changed), %zu cached\n",
                     (unsigned long long)s.draws, (unsigned long long)s.stored,
                     (unsigned long long)s.loaded, (unsigned long long)s.unmatched,
                     (unsigned long long)s.exhausted, (unsigned long long)s.invalid,
-                    (unsigned long long)s.still,
+                    (unsigned long long)s.still, (unsigned long long)s.held,
+                    (unsigned long long)s.jumped,
                     history.Used(), PositionsPerFrame, (unsigned long long)index_ranges.stats.hits,
                     (unsigned long long)index_ranges.stats.scans,
                     (unsigned long long)index_ranges.stats.stale, index_ranges.Size());
         index_ranges.stats = {};
         history.stats = {};
     }
+    LogFill();
     history.NextFrame();
     ++frame;
     if (frame % Motion::IndexRangeCache::Unused == 0) {
@@ -139,11 +190,13 @@ void ObjectMotion::OnFrameStart() {
     });
 }
 
-u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor) {
+u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, Motion::Anchor anchor, u64 object,
+                              bool character) {
     if (!enabled || BbToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame) {
+        history.DropGate();
         return 0;
     }
-    const auto allocation = history.Prepare(draw, anchor);
+    const auto allocation = history.Prepare(draw, anchor, object, character);
     u32 flags = (allocation.store ? Shader::MotionVectors::FlagStore : 0) |
                 (allocation.load ? Shader::MotionVectors::FlagLoad : 0);
     if (!flags) {

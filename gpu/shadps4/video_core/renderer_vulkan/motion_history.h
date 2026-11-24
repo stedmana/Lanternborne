@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -72,6 +73,9 @@ public:
         uint64_t hits{}, scans{}, stale{};
     } stats;
 
+    static uint64_t Phase(const Key& key) {
+        return (uint64_t(KeyHash{}(key)) >> 32) % Revalidate;
+    }
     template <class Scan>
     Result Get(const Key& key, uint64_t frame, Scan&& scan) {
         auto& entry = entries[key];
@@ -87,7 +91,9 @@ public:
             ++stats.stale; // the cached result was wrong for up to Revalidate frames
         }
         entry.result = fresh;
-        entry.verified = frame;
+        // bbport (Lantern Engine): a new entry starts at a phase of its own, so the entries
+        // made in one frame (a scene load) are not all scanned again in one later frame.
+        entry.verified = entry.valid ? frame : frame - Phase(key);
         entry.valid = true;
         return entry.result;
     }
@@ -248,27 +254,57 @@ public:
         uint32_t store{}, load{}, vertices{}, instances{}, first_vertex{}, first_instance{};
     };
     struct Stats {
-        uint64_t draws{}, stored{}, loaded{}, unmatched{}, exhausted{}, invalid{}, still{}, jumped{};
+        uint64_t draws{}, stored{}, loaded{}, unmatched{}, exhausted{}, invalid{}, still{}, jumped{},
+            held{}, exhausted_characters{};
     } stats;
+    struct Totals {
+        uint64_t draws{}, exhausted{}, exhausted_characters{}, exhausted_vertices{};
+    } totals;
 
     // A small skeleton (weapon, prop; most are static world pieces) only needs history
     // while its bone palette changes: with last frame's bones its motion is the camera's.
     // Checked before the index scan of Prepare, with a cheap identity. The first frame
     // of a change stores positions (nothing to load yet), the next one loads them.
+    //
+    // bbport (Lantern Engine): a draw whose palette changed keeps its history for `hold` more
+    // frames (SetHold, BB_OBJECT_MOTION_HOLD in vk_object_motion.cpp). Bones the game moves on
+    // some frames only (an attached weapon at 120 FPS) otherwise never got a vector: a changed
+    // frame after an unchanged one has nothing to load, and the next frame is "still" again.
+    // A held frame stores and loads like a moving one. A draw whose anchor jumped is another
+    // object: neither moving nor held.
     struct GateKey {
         uint64_t shader{}, geometry{}, indices{};
         uint32_t index_count{}, instances{}, first_instance{}, occurrence{};
         bool operator==(const GateKey&) const = default;
     };
+    void SetHold(uint32_t frames) { hold = frames; }
     bool Moving(GateKey key, uint64_t palette, Anchor anchor = {}) {
         key.occurrence = 0;
         key.occurrence = gate_occurrences[key]++;
         const auto* prev = gate_previous.find(key);
-        const bool moving = prev && prev->palette != palette && prev->anchor.Near(anchor);
-        gate_current.emplace(key, {palette, anchor});
+        GateState state{palette, anchor, 0};
+        bool moving = false;
+        if (prev && prev->anchor.Near(anchor)) {
+            if (prev->palette != palette) {
+                moving = true;
+                state.hold = hold;
+            } else if (prev->hold) {
+                moving = true; // unchanged, but changed within the last `hold` frames
+                state.hold = prev->hold - 1;
+                ++stats.held;
+            }
+        }
+        if (!moving && prev) {
+            Release(prev->object);
+        }
+        GateState& slot = gate_current[key];
+        slot = state;
+        gate_slot = moving ? &slot : nullptr;
         stats.still += moving ? 0 : 1;
         return moving;
     }
+    /// A Moving draw that will not reach Prepare (ObjectMotion::PrepareDraw gave up early).
+    void DropGate() { gate_slot = nullptr; }
 
     void NextFrame() {
         previous.swap(current);
@@ -277,12 +313,29 @@ public:
         gate_previous.swap(gate_current);
         gate_current.clear();
         gate_occurrences.clear();
+        gate_slot = nullptr;
+        prev_objects.swap(objects);
+        objects.clear();
+        object_ids.clear();
+        pending = {};
+        for (auto& object : prev_objects) {
+            object.tier = Tier(object.character, object.admitted);
+            object.claimed = false;
+            pending[object.tier] += object.demand;
+        }
+        promised = 0;
         ++frame;
         used = 0;
     }
 
-    Allocation Prepare(const Draw& draw, Anchor anchor = {}) {
+    // bbport (Lantern Engine): positions are budgeted by object (`object`: its skeleton's
+    // address, 0: the draw alone). When the budget runs out, characters go first, then objects
+    // that had a slot last frame, then the rest: an object admitted keeps room for all its draws.
+    Allocation Prepare(const Draw& draw, Anchor anchor = {}, uint64_t object = 0,
+                       bool character = false) {
+        GateState* const gate = std::exchange(gate_slot, nullptr);
         ++stats.draws;
+        ++totals.draws;
         Key key{draw, 0};
         key.occurrence = occurrences[key]++;
         const uint64_t count = uint64_t(draw.vertices.count) * draw.instances;
@@ -291,37 +344,109 @@ public:
             ++stats.invalid;
             return {};
         }
-        const auto* prev = previous.find(key);
+        const Slot* prev = previous.find(key);
         Allocation result{0, 0, draw.vertices.count, draw.instances,
                           draw.vertices.first, draw.first_instance};
         if (prev && !prev->anchor.Near(anchor)) {
             ++stats.jumped;
+            Release(prev->object); // another object: last frame's one claims nothing here
             prev = nullptr;
         }
-        if (prev) {
+        if (prev && prev->store) {
             result.load = prev->store;
             ++stats.loaded;
         } else {
             ++stats.unmatched;
         }
-        if (count <= capacity - used) {
+        if (!object) {
+            object = uint64_t(Hash{}(key)) | (uint64_t(1) << 63);
+        }
+        const ObjectState* last = prev && prev->object < prev_objects.size()
+                                      ? &prev_objects[prev->object]
+                                      : nullptr;
+        if (last) {
+            Release(prev->object);
+        }
+        uint32_t index;
+        if (const uint32_t* found = object_ids.find(object)) {
+            index = *found;
+        } else {
+            index = uint32_t(objects.size());
+            object_ids.emplace(object, index);
+            ObjectState& fresh = objects.emplace_back();
+            fresh.character = character;
+            const bool incumbent = last && last->admitted;
+            const uint64_t expected = last ? std::max(last->demand, count) : count;
+            const uint32_t tier = Tier(fresh.character, incumbent);
+            uint64_t ahead = 0;
+            for (uint32_t t = 0; t < tier; ++t) {
+                ahead += pending[t];
+            }
+            fresh.admitted = uint64_t(used) + promised + expected + ahead <= capacity;
+            if (fresh.admitted) {
+                fresh.remaining = expected;
+                promised += expected;
+            }
+        }
+        ObjectState& owner = objects[index];
+        owner.demand += count;
+        if (owner.admitted) {
+            const uint64_t charge = std::min(count, owner.remaining);
+            owner.remaining -= charge;
+            promised -= charge;
+        }
+        if (owner.admitted && count <= capacity - used) {
             result.store = 1 + uint32_t(frame & 1) * capacity + used;
             used += uint32_t(count);
-            current.emplace(key, {result.store, anchor});
             ++stats.stored;
         } else {
             ++stats.exhausted;
+            ++totals.exhausted;
+            totals.exhausted_vertices += count;
+            if (character) {
+                ++stats.exhausted_characters;
+                ++totals.exhausted_characters;
+            }
+        }
+        current.emplace(key, Slot{result.store, index, anchor});
+        if (gate) {
+            gate->object = index;
         }
         return result;
     }
 
     uint32_t Used() const { return used; }
+    uint32_t Capacity() const { return capacity; }
 
 private:
+    static constexpr uint32_t NoObject = UINT32_MAX;
+    static uint32_t Tier(bool character, bool incumbent) {
+        return (character ? 0u : 2u) + (incumbent ? 0u : 1u);
+    }
+    void Release(uint32_t index) {
+        if (index >= prev_objects.size() || prev_objects[index].claimed) {
+            return;
+        }
+        ObjectState& object = prev_objects[index];
+        object.claimed = true;
+        pending[object.tier] -= object.demand;
+    }
     struct Key {
         Draw draw;
         uint32_t occurrence;
         bool operator==(const Key&) const = default;
+    };
+    struct Slot {
+        uint32_t store{}, object{NoObject};
+        Anchor anchor;
+    };
+    struct ObjectState {
+        uint64_t demand{}, remaining{};
+        uint32_t tier{};
+        bool character{}, admitted{}, claimed{};
+    };
+    struct IdHash {
+        size_t operator()(uint64_t id) const { return size_t(id ^ (id >> 32)); }
     };
     struct Hash {
         size_t operator()(const Key& key) const {
@@ -335,13 +460,14 @@ private:
         }
     };
     uint32_t capacity{}, used{};
+    uint32_t hold{}; ///< frames a small skeleton keeps its history after a change (SetHold)
     uint64_t frame{};
-    struct Stored {
-        uint32_t store{};
-        Anchor anchor;
-    };
-    FlatMap<Key, Stored, Hash> previous, current;
+    FlatMap<Key, Slot, Hash> previous, current;
     FlatMap<Key, uint32_t, Hash> occurrences;
+    std::vector<ObjectState> objects, prev_objects;
+    FlatMap<uint64_t, uint32_t, IdHash> object_ids;
+    std::array<uint64_t, 4> pending{};
+    uint64_t promised{};
     struct GateHash {
         size_t operator()(const GateKey& key) const {
             uint64_t h = 0;
@@ -351,12 +477,15 @@ private:
             return size_t(h);
         }
     };
-    struct Gate {
+    struct GateState {
         uint64_t palette{};
         Anchor anchor;
+        uint32_t hold{}; ///< further frames this draw keeps its history (Moving)
+        uint32_t object{NoObject};
     };
-    FlatMap<GateKey, Gate, GateHash> gate_previous, gate_current;
+    FlatMap<GateKey, GateState, GateHash> gate_previous, gate_current;
     FlatMap<GateKey, uint32_t, GateHash> gate_occurrences;
+    GateState* gate_slot{};
 };
 
 } // namespace Vulkan::Motion

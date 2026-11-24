@@ -889,6 +889,28 @@ ImageId TextureCache::FindImageLayer(VAddr address, size_t size, u32& layer) {
     return found;
 }
 
+bool TextureCache::IsExactMatch(ImageId image_id, const ImageInfo& info) const {
+    if (!image_id || !slot_images.is_allocated(image_id)) {
+        return false;
+    }
+    const Image& image = slot_images[image_id];
+    // The guest's description: `info` may lack the levels texture quality left out.
+    const ImageInfo& guest = image.guest_info;
+    const auto layout_key = [](const ImageInfo& i) {
+        return std::array<u32, 6>{
+            i.pitch, i.num_bits, i.num_samples, u32(i.tile_mode), u32(i.array_mode),
+            u32(i.props.is_volume) | u32(i.props.is_tiled) << 1 | u32(i.props.is_pow2) << 2 |
+                u32(i.props.is_block) << 3 | u32(i.props.is_depth) << 4 |
+                u32(i.props.has_stencil) << 5 | u32(i.bank_swizzle) << 8 |
+                u32(i.alt_tile) << 16};
+    };
+    return True(image.flags & ImageFlagBits::Registered) &&
+           guest.guest_address == info.guest_address && guest.guest_size == info.guest_size &&
+           guest.size == info.size && guest.pixel_format == info.pixel_format &&
+           guest.type == info.type && guest.resources == info.resources &&
+           layout_key(guest) == layout_key(info);
+}
+
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
     ImageIds image_ids;
     ForEachImageInRegion(address, size, [&](ImageId image_id, Image& image) {
@@ -1193,7 +1215,8 @@ void TextureCache::RefreshImage(Image& image) {
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
-                                     const bool is_depth, float extra_lod_bias) {
+                                     const bool is_depth, float extra_lod_bias,
+                                     size_t* lru_id) {
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(std::bit_cast<u32>(extra_lod_bias)));
@@ -1205,6 +1228,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
         samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
+    }
+    if (lru_id) {
+        *lru_id = it->second.lru_id;
     }
 
     return it->second.Handle();
@@ -1259,6 +1285,16 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     });
 }
 
+void TextureCache::WatchPages(VAddr addr, u64 size) {
+    watched_pages.Add(addr, size, 1);
+    tracker.UpdatePageWatchers<1>(addr, size);
+}
+
+void TextureCache::UnwatchPages(VAddr addr, u64 size) {
+    tracker.UpdatePageWatchers<false>(addr, size);
+    watched_pages.Add(addr, size, -1);
+}
+
 void TextureCache::TrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
     if (!(image.flags & ImageFlagBits::Registered)) {
@@ -1274,7 +1310,7 @@ void TextureCache::TrackImage(ImageId image_id) {
         // Re-track the whole image
         image.track_addr = image_begin;
         image.track_addr_end = image_end;
-        tracker.UpdatePageWatchers<1>(image_begin, image.info.guest_size);
+        WatchPages(image_begin, image.info.guest_size);
     } else {
         if (image_begin < image.track_addr) {
             TrackImageHead(image_id);
@@ -1297,7 +1333,7 @@ void TextureCache::TrackImageHead(ImageId image_id) {
     ASSERT(image.track_addr != 0 && image_begin < image.track_addr);
     const auto size = image.track_addr - image_begin;
     image.track_addr = image_begin;
-    tracker.UpdatePageWatchers<1>(image_begin, size);
+    WatchPages(image_begin, size);
 }
 
 void TextureCache::TrackImageTail(ImageId image_id) {
@@ -1313,7 +1349,7 @@ void TextureCache::TrackImageTail(ImageId image_id) {
     const auto addr = image.track_addr_end;
     const auto size = image_end - image.track_addr_end;
     image.track_addr_end = image_end;
-    tracker.UpdatePageWatchers<1>(addr, size);
+    WatchPages(addr, size);
 }
 
 void TextureCache::UntrackImage(ImageId image_id) {
@@ -1326,7 +1362,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
     image.track_addr = 0;
     image.track_addr_end = 0;
     if (size != 0) {
-        tracker.UpdatePageWatchers<false>(addr, size);
+        UnwatchPages(addr, size);
     }
 }
 
@@ -1345,7 +1381,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
         // Cehck its hash later.
         MarkAsMaybeDirty(image_id, image);
     }
-    tracker.UpdatePageWatchers<false>(image_begin, size);
+    UnwatchPages(image_begin, size);
 }
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
@@ -1364,7 +1400,7 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
         // Cehck its hash later.
         MarkAsMaybeDirty(image_id, image);
     }
-    tracker.UpdatePageWatchers<false>(addr, size);
+    UnwatchPages(addr, size);
 }
 
 void TextureCache::GarbageCollectImages() {
@@ -1573,6 +1609,7 @@ void TextureCache::GarbageCollectSamplers() {
         const size_t lru_id = samplers.at(hash).lru_id;
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
+        ++sampler_generation; // remembered handles may be gone (SamplerGeneration)
         return false;
     };
 
