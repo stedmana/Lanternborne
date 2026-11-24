@@ -112,6 +112,12 @@ final class SettingsDialog {
         // Lantern Engine's input.cpp (bbport_lantern_hooks_visual.cpp): the 0.4 s hold before a sprint, a data write at start.
         {"sprint_at_once","Sprint at once","Holding the dodge button sprints straight away instead of after the game's short wait "
             +"(from Lantern Engine).","0"},
+        // Lantern Engine's small unlocks (S5-42): patch parts made from its verified byte sets (build_patch_parts.py).
+        {"messenger_skins","Extra messenger skins","The hidden pre-order messenger skins are offered in the Hunter's Dream "
+            +"(they are in the game's own files; from Lantern Engine).","0"},
+        {"all_languages","All languages","Every text and voice language can be chosen, online too (from Lantern Engine).","0"},
+        {"old_hunters_edition","The Old Hunters edition","The game reads its edition as The Old Hunters edition. Only with "
+            +"The Old Hunters installed (from Lantern Engine).","0"},
     };
     /** Lamp2Lamp by Disschorde (ContentFixes): lamp2lamp=0 off, 1 warps between lamps, 2 also warps to bosses. */
     private static final String[] LAMP2LAMP_VALUES={"0","1","2"};
@@ -201,7 +207,8 @@ final class SettingsDialog {
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
         MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
-        MISSING.put("sprint_at_once","0");
+        MISSING.put("sprint_at_once","0"); MISSING.put("messenger_skins","0"); MISSING.put("all_languages","0");
+        MISSING.put("old_hunters_edition","0");
         for (String[] c:LANTERN_CHOICES) MISSING.put(c[0],c[2]);
     }
     /** The choice of a LANTERN_CHOICES row that holds `value` (compared as numbers: "1.00" is "1"), else the game's own. */
