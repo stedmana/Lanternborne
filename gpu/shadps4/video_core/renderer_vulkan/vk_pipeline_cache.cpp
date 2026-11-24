@@ -586,6 +586,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 : 1;
         info.hw.fs.z_export_format = regs.z_export_format;
         info.hw.fs.motion_vectors = sel.motion;
+        // bbport (Lantern S2-F10): BB_EARLY_Z=1 follows the game's DEPTH_BEFORE_SHADER.
+        info.hw.fs.depth_first =
+            profile.early_fragment_tests && regs.depth_shader_control.depth_before_shader;
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
         info.hw.fs.mrtz_mask = regs.depth_shader_control.z_export_enable |
@@ -686,6 +689,12 @@ void PipelineCache::SetupNativeShaderProfile() {
         const char* env = std::getenv(name);
         return env && env[0] == value;
     };
+    // bbport (Lantern S2-F10): opt-in, as in Lantern (measured slower there on NVIDIA; on Adreno
+    // it may keep early-Z/LRZ for alpha-tested draws: unmeasured).
+    profile.early_fragment_tests = env_is("BB_EARLY_Z", '1');
+    if (profile.early_fragment_tests) {
+        std::puts("Early depth: DEPTH_BEFORE_SHADER honoured (BB_EARLY_Z=1)");
+    }
     const auto& limits = instance.GetPhysicalDevice().getProperties().limits;
     const vk::DriverId driver = instance.GetDriverID();
     const bool tiler = driver == vk::DriverId::eQualcommProprietary ||

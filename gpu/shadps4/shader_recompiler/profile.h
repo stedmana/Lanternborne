@@ -102,6 +102,10 @@ struct Profile {
     u8 uniform_stage_skip{};
     /// The flattened user data stays a storage buffer (BB_UBO_FLATBUF=0).
     bool flatbuf_storage{};
+    /// bbport (Lantern S2-F10): a pixel shader drawn with DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER
+    /// runs after the depth and stencil tests, as on the console (EarlyFragmentTests). Off unless
+    /// BB_EARLY_Z=1 (Lantern measured it slower on NVIDIA; unmeasured on Adreno).
+    bool early_fragment_tests{};
 
     bool operator==(const Profile&) const = default;
 };

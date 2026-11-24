@@ -431,6 +431,17 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         if (info.stores.GetAny(IR::Attribute::Depth)) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
         }
+        // bbport (Lantern S2-F10): the game asked for the depth test before this shader. Not when
+        // the shader decides what the test sees (its depth, stencil value or coverage), nor with
+        // clip distances emulated by a discard here, which must reject a fragment before it
+        // writes.
+        if (ctx.runtime_info.hw.fs.depth_first &&
+            !ctx.runtime_info.hw.fs.clip_distance_emulation &&
+            !info.stores.GetAny(IR::Attribute::Depth) &&
+            !info.stores.GetAny(IR::Attribute::StencilRef) &&
+            !info.stores.GetAny(IR::Attribute::SampleMask)) {
+            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
+        }
         break;
     case SwStage::Geometry:
         execution_model = spv::ExecutionModel::Geometry;
