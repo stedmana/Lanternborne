@@ -458,7 +458,11 @@ if [ "${BB_ONLINE:-0}" != 1 ]; then
     unset $online_vars
 fi
 # Local overrides for this device (experiments, tuning): sourced last, not part of the runtime.
-[ -f "$base/bionic-local.sh" ] && . "$base/bionic-local.sh"
+# A file whose last command fails (e.g. a final `[ -f x ] && . x`) must not end the start under
+# set -e with only "Game stopped (1)": it is said in the game log and the start goes on.
+if [ -f "$base/bionic-local.sh" ]; then
+    . "$base/bionic-local.sh" || echo "bionic-local.sh: its last command returned $? (ignored; end the file with 'true' to silence this)"
+fi
 # FPS limit (fps_limit: 30, 40, 45, 60 or 0 for none) and the game's frame rate. Hooks in the game's code
 # (gpu/shim/bbport_frame_rate.cpp, installed when the game loads) give the game each frame's real time
 # for its steps, at any limit including 30, and leave the limiting to the present thread (BB_FPS_LIMIT;
