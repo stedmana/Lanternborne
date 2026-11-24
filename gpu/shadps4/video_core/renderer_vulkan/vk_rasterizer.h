@@ -265,6 +265,9 @@ public:
     /// A guest write hit a protected page.
     /// `guest_rip`: the guest instruction that wrote (0: unknown), see BufferCache::NoteCpuWrite.
     bool OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip = 0);
+    /// bbport: write faults on pages no tracked image watches skip the texture cache
+    /// (BB_FAULT_SKIP_TEXTURES=0: they take its lock as before).
+    static bool FaultSkipsTextureCache();
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     void ProcessDownloadImages();
     bool IsMapped(VAddr addr, u64 size);

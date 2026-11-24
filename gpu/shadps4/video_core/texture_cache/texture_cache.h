@@ -27,6 +27,7 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/texture_cache/watched_pages.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -117,6 +118,12 @@ public:
 
     /// Invalidates any image in the logical page range.
     void InvalidateMemory(VAddr addr, size_t size);
+
+    /// bbport: whether a tracked image protects a page of [addr, addr + size). Any thread, no
+    /// lock (WatchedPages): a write fault elsewhere needs nothing from the texture cache.
+    [[nodiscard]] bool WatchesPages(VAddr addr, size_t size) const noexcept {
+        return watched_pages.Any(addr, size);
+    }
 
     /// Marks an image as dirty if it exists at the provided address.
     /// bbport: `whole_only`: only an image the write covers whole (a partial write must keep the
@@ -410,6 +417,11 @@ private:
     void UntrackImageHead(ImageId image_id);
     void UntrackImageTail(ImageId image_id);
 
+    /// bbport: the page manager's write watchers of an image's pages, and watched_pages with
+    /// them (`mutex` held).
+    void WatchPages(VAddr addr, u64 size);
+    void UnwatchPages(VAddr addr, u64 size);
+
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
 
     /// Removes the image and any views/surface metas that reference it.
@@ -555,6 +567,9 @@ private:
         s32 clear_mask = -1;
     };
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
+    /// bbport: the pages tracked images protect, readable without `mutex` (WatchesPages);
+    /// changed with `mutex` held, through WatchPages and UnwatchPages.
+    WatchedPages watched_pages;
 };
 
 } // namespace VideoCore

@@ -4612,10 +4612,30 @@ void Rasterizer::OnCpuWrite(VAddr addr, u64 size) {
     }
 }
 
+bool Rasterizer::FaultSkipsTextureCache() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FAULT_SKIP_TEXTURES");
+        const bool on = !(env && env[0] == '0');
+        std::printf("Write faults on pages no image watches: %s (BB_FAULT_SKIP_TEXTURES)\n",
+                    on ? "leave the texture cache alone" : "take the texture cache's lock");
+        return on;
+    }();
+    return enabled;
+}
+
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     BbFault::FaultScope fault_scope;
     DrainForCpuWrite(Common::AlignDown(addr, 4_KB), 4_KB);
-    if (!InvalidateMemoryUndrained(addr, 8, assume_locks)) {
+    // bbport (Lantern Engine): a page no tracked image watches (a buffer's page: most faults)
+    // needs nothing from the texture cache, whose lock the draw recording thread holds while it
+    // creates or uploads an image (0.6 s with memory short). Images learn of CPU writes through
+    // their own page protection only (WatchedPages).
+    if (FaultSkipsTextureCache() && !texture_cache.WatchesPages(addr, 8)) {
+        if (!IsMapped(addr, 8)) {
+            return false;
+        }
+        buffer_cache.InvalidateMemory(addr, 8, assume_locks);
+    } else if (!InvalidateMemoryUndrained(addr, 8, assume_locks)) {
         return false;
     }
     buffer_cache.ExtendWriteFault(addr, guest_rip);
