@@ -3,9 +3,22 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "common/types.h"
 
 namespace Shader {
+
+/// bbport: BB_FS_CONTRACT=0 keeps every float add, multiply and fma of a pixel shader unfused
+/// (Profile::fragment_exact_fp); unset or 1: the driver may fuse them (the default, as in Lantern
+/// Engine).
+inline bool FragmentExactFpDefault() {
+    static const bool exact = [] {
+        const char* v = std::getenv("BB_FS_CONTRACT");
+        return v != nullptr && v[0] == '0';
+    }();
+    return exact;
+}
 
 struct Profile {
     u32 max_viewport_width{};
@@ -62,6 +75,14 @@ struct Profile {
     /// bbport: the output's aspect ratio is not 16:9 (BbDisplay): vertex shaders snap the UI's
     /// full-screen fills to the output's corners (EmitUiEdgeStretch, push constant motion_param).
     bool ui_edge_stretch{};
+    /// bbport: every float add, multiply and fma of a pixel shader keeps NoContraction, as GCN's
+    /// unfused v_mad_f32 computes it (BB_FS_CONTRACT=0). By default a pixel shader's are left to
+    /// the driver to fuse (ir3: mad.f32 instead of mul.f + add.f; Lantern Engine measured 10% less
+    /// pixel-shader code on NVIDIA); results differ in the last bit at most, and a shader that
+    /// writes depth keeps them (from Lantern Engine). Its default comes from the environment so
+    /// the pipeline cache's profile check sees the switch (a change rebuilds the cache); false,
+    /// the default, keeps the byte (padding before this field, normally zero) of older caches.
+    bool fragment_exact_fp = FragmentExactFpDefault();
 
     bool operator==(const Profile&) const = default;
 };
