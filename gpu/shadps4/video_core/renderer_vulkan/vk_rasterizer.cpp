@@ -18,6 +18,7 @@
 #include "bbport_guest_memory.h"
 #include "bbport_uma.h"
 #include "gx/gx_objects.h"
+#include "gx/gx_trace.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/hash.h"
 #include "common/debug.h"
@@ -1909,6 +1910,35 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (!pipeline) {
         return;
+    }
+    // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
+    // slots (Liverpool checked the draw just before, on this thread).
+    if (BbEngine::GxTrace::On()) {
+        if (const void* sample = BbEngine::GxTrace::TakeSample()) {
+            for (const auto* stage : pipeline->GetStages()) {
+                if (!stage) {
+                    continue;
+                }
+                for (const auto& resource : stage->images) {
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceImage,
+                                                    &sharp, resource.is_r128 == false);
+                }
+                for (const auto& resource : stage->buffers) {
+                    if (resource.IsSpecial()) {
+                        continue;
+                    }
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceBuffer,
+                                                    &sharp, false);
+                }
+                for (const auto& resource : stage->samplers) {
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceSampler,
+                                                    &sharp, false);
+                }
+            }
+        }
     }
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);

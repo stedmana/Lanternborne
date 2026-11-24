@@ -18,6 +18,7 @@
 #include "bbport_timeline.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
+#include "gx/gx_trace.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -1588,6 +1589,51 @@ bool Liverpool::PredicationSkips(const PM4Header* header) {
     return predication.skip;
 }
 
+// bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a draw packet against what GX had pending when
+// the game's Gnm writer put it at this address (gx/gx_trace.h). The address is the guest's: a
+// copied submission maps back to the command buffer the game wrote.
+static void CheckGxTrace(const Regs& regs, const PM4Header* header, bool indexed,
+                         const Liverpool::SubmittedCopy* copy) {
+    u64 address = reinterpret_cast<u64>(header);
+    if (copy && copy->guest_dcb) {
+        const u32* at = reinterpret_cast<const u32*>(header);
+        const u32* first = copy->data.data();
+        if (at >= first && at < first + copy->dcb_dwords) {
+            address = reinterpret_cast<u64>(copy->guest_dcb + (at - first));
+        }
+    }
+    BbEngine::GxTrace::Seen seen{};
+    seen.programs[0] = regs.ps_program.address;
+    seen.programs[1] = regs.vs_program.address;
+    seen.programs[2] = regs.gs_program.address;
+    seen.programs[3] = regs.es_program.address;
+    seen.programs[4] = regs.hs_program.address;
+    seen.programs[5] = regs.ls_program.address;
+    seen.index_base = regs.index_base_address.Address();
+    for (u32 target = 0; target < 8; ++target) {
+        seen.color[target] = regs.color_buffers[target].Address();
+    }
+    seen.depth = regs.depth_buffer.DepthAddress();
+    seen.index_count = regs.num_indices;
+    seen.index_type = static_cast<u32>(regs.index_buffer_type.index_type);
+    seen.primitive = static_cast<u32>(regs.primitive_type);
+    seen.indexed = indexed;
+    const bool tessellated = regs.stage_enable.hs_en;
+    const bool geometry = regs.stage_enable.gs_en;
+    seen.user_data[0] = tessellated ? regs.ls_program.user_data.data()
+                        : geometry  ? regs.es_program.user_data.data()
+                                    : regs.vs_program.user_data.data();
+    seen.user_data[1] = regs.hs_program.user_data.data();
+    seen.user_data[2] = regs.vs_program.user_data.data();
+    seen.user_data[3] = regs.gs_program.user_data.data();
+    seen.user_data[4] = regs.ps_program.user_data.data();
+    seen.viewport[0] = regs.viewports[0].xscale;
+    seen.viewport[1] = regs.viewports[0].xoffset;
+    seen.viewport[2] = regs.viewports[0].yscale;
+    seen.viewport[3] = regs.viewports[0].yoffset;
+    BbEngine::GxTrace::Check(address, seen);
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq, std::shared_ptr<SubmittedCopy> copy) {
     FIBER_ENTER(dcb_task_name);
@@ -1897,6 +1943,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break; // registers: ApplyGraphicsRegisterPacket
             }
             case PM4ItOpcode::DrawIndex2: {
+                if (BbEngine::GxTrace::On()) {
+                    CheckGxTrace(regs, header, true, copy.get());
+                }
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -1915,6 +1964,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndexOffset2: {
                 const auto* draw_index_off =
                     reinterpret_cast<const PM4CmdDrawIndexOffset2*>(header);
+                if (BbEngine::GxTrace::On()) {
+                    CheckGxTrace(regs, header, true, copy.get());
+                }
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -1933,6 +1985,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::DrawIndexAuto: {
                 const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndexAuto*>(header);
+                if (BbEngine::GxTrace::On()) {
+                    CheckGxTrace(regs, header, false, copy.get());
+                }
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
