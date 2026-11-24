@@ -14,9 +14,15 @@
 
 namespace Vulkan::EffectShaders {
 
+inline constexpr u64 SsaoHash = 0xcbbca5dc; ///< the game's SSAO pixel shader (S1-F83)
+
 /// The host shader to create in place of this program's SPIR-V, or empty for the game's own.
 /// `start` is where the stage's bindings begin (before EmitSPIRV advanced them).
 std::span<const u32> Replacement(const Shader::Info& info, const Shader::Profile& profile,
                                  const Shader::Backend::Bindings& start);
 
-} // namespace Vulkan::EffectShaders
+/// GTAO replaced the game's SSAO in some module: its draws then need the strength in
+/// PushData::motion_param (Rasterizer::EffectsBeforeBind).
+bool GtaoActive();
+
+}// namespace Vulkan::EffectShaders
