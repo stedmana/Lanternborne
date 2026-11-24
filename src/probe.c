@@ -608,12 +608,13 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
 }
 #ifndef _WIN32
 /* bbport: live cheats (the Android app's Cheats menu). The cheat hooks (patch part cheats.bin,
- * build_thor_patch_parts.py) test flag bytes in the unused end of the data segment's last page;
- * BB_CHEATS_FILE holds them as digits ("10": infinite health on, items off). The file is read a
+ * build_thor_patch_parts.py, and the keep-echoes hook slot of gpu/shim/bbport_lantern_hooks_visual.cpp) test flag
+ * bytes in the unused end of the data segment's last page; BB_CHEATS_FILE holds them as digits ("100": infinite
+ * health on, items off, keep Blood Echoes off; a shorter file leaves the rest off). The file is read a
  * few times a second and the bytes follow it: the cheats switch while the game runs. A game started
  * online (BB_ONLINE=1) has them forced off for the whole session: the flags are zeroed once and the
  * file is never read, so nothing turns them on until the game restarts offline. */
-enum { CheatFlags = 0x56d3f00, CheatCount = 2 };
+enum { CheatFlags = 0x56d3f00, CheatCount = 3 };
 static void *cheat_poller(void *arg) {
     const char *path = arg;
     char last[CheatCount + 1] = "";
@@ -628,8 +629,8 @@ static void *cheat_poller(void *arg) {
         if (strcmp(now, last) != 0) {
             for (int i = 0; i < CheatCount; ++i)
                 __atomic_store_n(image + CheatFlags + i, (unsigned char)(now[i] == '1'), __ATOMIC_RELAXED);
-            printf("Cheats: infinite health %s, infinite items %s\n", now[0] == '1' ? "on" : "off",
-                   now[1] == '1' ? "on" : "off");
+            printf("Cheats: infinite health %s, infinite items %s, keep Blood Echoes %s\n", now[0] == '1' ? "on" : "off",
+                   now[1] == '1' ? "on" : "off", now[2] == '1' ? "on" : "off");
             fflush(stdout);
             memcpy(last, now, sizeof(last));
         }

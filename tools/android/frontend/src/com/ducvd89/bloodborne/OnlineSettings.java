@@ -233,13 +233,14 @@ final class OnlineSettings {
     void syncCheatState(File base) {
         try {
             File state=new File(base,"cheats.state");
-            if (playingOnline() || launchedOnline()) { SafeWrite.write(state,"00\n"); return; }
-            String health="0", items="0";
+            if (playingOnline() || launchedOnline()) { SafeWrite.write(state,"000\n"); return; }
+            String health="0", items="0", echoes="0";
             for (String line:SafeWrite.readLines(new File(base,"bbport.ini"))) {
                 if (line.startsWith("cheat_health=")) health=line.substring(13).trim();
                 else if (line.startsWith("cheat_items=")) items=line.substring(12).trim();
+                else if (line.startsWith("cheat_keep_echoes=")) echoes=line.substring(18).trim();
             }
-            SafeWrite.write(state,("1".equals(health) ? "1" : "0")+("1".equals(items) ? "1" : "0")+"\n");
+            SafeWrite.write(state,("1".equals(health) ? "1" : "0")+("1".equals(items) ? "1" : "0")+("1".equals(echoes) ? "1" : "0")+"\n");
         } catch (IOException e) { android.util.Log.w("Bloodborne","cheats.state: "+e); }
     }
 
