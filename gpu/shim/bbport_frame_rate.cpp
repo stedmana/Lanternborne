@@ -30,6 +30,7 @@
 #include "bbport_patch_notes.h"
 #include "bbport_toggles.h"
 #include "lantern_frame_clock.h"
+#include "lantern_pacing_stats.h"
 #include "../../src/guest_cpu.h"
 
 #include <sys/mman.h>
@@ -117,6 +118,7 @@ float PaceFrameStart(bool loading_paced) {
     if (start > now) {
         LanternFrameClock::WaitUntil(start);
     }
+    LanternPacingStats::Paced(start > now ? start - now : 0);
     const std::int64_t step = LanternFrameClock::Step(start, last_start, grid, step_carry);
     last_start = start;
     return float(double(step) / 1e9);
@@ -309,6 +311,13 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
     live->dt = dt;
     Slope::Tick(dt);
+    if (LanternPacingStats::Enabled()) {
+        // Lantern Engine's pacing statistics: the step against its own average (an EMA here) and
+        // against the display's refreshes.
+        static float average = 0.0f;
+        average = average > 0.0f ? average + (dt - average) * 0.05f : dt;
+        LanternPacingStats::Step(dt, average, LanternFrameClock::LockedVblank());
+    }
     const float decay95 = std::pow(0.95f, frames);
     for (float& d : live->decay95) d = decay95;
     live->approach30 = 1.0f - std::pow(1.0f - Frame30, frames);

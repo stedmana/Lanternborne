@@ -28,6 +28,7 @@
 #include "lantern_frame_clock.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
+#include "lantern_pacing_stats.h"
 #include "lantern_vblank_watch.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -675,6 +676,7 @@ void VideoOutDriver::Flip(const Request& req) {
             std::this_thread::sleep_until(shown + half);
         }
         presenter->Present(frame);
+        LanternPacingStats::Presented();
         if (done_after_present) {
             FlipDone(req);
         }
@@ -1060,6 +1062,13 @@ void VideoOutDriver::Flip(const Request& req) {
                             median, std::sqrt(std::max(0.0, sq / intervals.size() - mean * mean)),
                             sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)], spikes);
             }
+            // bbport: Lantern Engine's pacing statistics (lantern_pacing_stats.h; BB_PACING_STATS=0
+            // leaves this line out).
+            if (LanternPacingStats::Enabled()) {
+                static char line[1536];
+                LanternPacingStats::Line(line, sizeof(line));
+                std::printf("%s\n", line);
+            }
             intervals.clear();
             window_start = now;
             frames = 0;
@@ -1337,15 +1346,18 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     const auto receive_request = [this] -> Request {
         Request request{};
+        std::size_t queued = 0;
         {
             std::scoped_lock lk{mutex};
             if (requests.empty()) {
                 return {};
             }
+            queued = requests.size();
             request = requests.front();
             requests.pop();
         }
         request_taken.notify_all(); // bbport: low latency (SubmitFlipInternal)
+        LanternPacingStats::PresentTaken(queued);
         return request;
     };
 
