@@ -405,14 +405,16 @@ static void present_frame(const bb_present_msg* m, int acquire_fd) {
 }
 
 /* Held frames come back at once, so the game would render without any pacing: the receive thread spaces them (about
- * 60 per second at most). Receive thread only, lock not held. */
+ * 30 per second at most: Lantern Engine's background frame limit, BB_BACKGROUND_FPS=30; the game's own rate, so it
+ * keeps real time while nothing shows it, with half the work of 60). Receive thread only, lock not held. */
+#define HOLD_FRAME_NS 33333333
 static void hold_pace(void) {
     static struct timespec last;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t since = (int64_t)(now.tv_sec - last.tv_sec) * 1000000000 + (now.tv_nsec - last.tv_nsec);
-    if (since >= 0 && since < 16000000) {
-        struct timespec nap = {0, (long)(16000000 - since)};
+    if (since >= 0 && since < HOLD_FRAME_NS) {
+        struct timespec nap = {0, (long)(HOLD_FRAME_NS - since)};
         nanosleep(&nap, NULL);
         clock_gettime(CLOCK_MONOTONIC, &now);
     }
