@@ -183,11 +183,7 @@ public:
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
         const auto& flatbuf_buffer{buffers[flatbuf_index]};
         ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
-            flatbuf_buffer.aliases[u32(PointerType::U32)];
-        const auto ptr{
-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
-        return OpLoad(U32[1], ptr);
+        return LoadBufferDword(flatbuf_buffer, flatbuf_offset);
     }
 
     Info& info;
@@ -263,9 +259,10 @@ public:
     Id motion_in_cur{};
     Id motion_in_prev{};
     Id motion_frag_out{};
+    Id motion_addresses{}; ///< set 1 UBO {params, positions} (MotionVectors::Addresses)
     [[nodiscard]] bool VertexMotion() const {
         return sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex &&
-               runtime_info.hw.vs.motion_vectors && MotionVectors::positions_address != 0;
+               runtime_info.hw.vs.motion_vectors;
     }
     [[nodiscard]] bool FragmentMotion() const {
         return sw_stage == SwStage::Fragment && runtime_info.hw.fs.motion_vectors;
@@ -358,6 +355,14 @@ public:
         /// bbport BB_LAYER_MEMORY: reached through the page table (IsPagedBuffer); the descriptor
         /// holds {guest address lo, hi, size, write-through, trash address lo, hi} (PagedPointer).
         bool paged = false;
+        /// bbport (Lantern S2-F8): a uniform buffer of uvec4s (std140: an array of scalars would
+        /// have a 16-byte stride), read a dword at a time (EmitReadConstBuffer). Invalid for
+        /// storage buffers.
+        Id uniform_id{};
+        Id uniform_vec_pointer{};
+        /// The uniform buffer is an array of dwords (Profile::uniform_dword_layout);
+        /// uniform_vec_pointer then points to one dword.
+        bool uniform_dwords{};
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {
@@ -381,6 +386,25 @@ public:
                              Id pointee, bool guest_write = false);
     /// A PhysicalStorageBuffer pointer to `pointee` (cached per type).
     Id PhysicalPointer(Id pointee);
+
+    /// bbport (Lantern S2-F8): a dword of a buffer read as data, from a storage buffer's u32
+    /// alias or a uniform buffer (its dword, or its uvec4 then the component).
+    Id LoadBufferDword(const BufferDefinition& buffer, Id index) {
+        if (Sirit::ValidId(buffer.uniform_id) && buffer.uniform_dwords) {
+            return OpLoad(U32[1], OpAccessChain(buffer.uniform_vec_pointer, buffer.uniform_id,
+                                                u32_zero_value, index));
+        }
+        if (Sirit::ValidId(buffer.uniform_id)) {
+            const Id vec_index{OpShiftRightLogical(U32[1], index, ConstU32(2U))};
+            const Id component{OpBitwiseAnd(U32[1], index, ConstU32(3U))};
+            const Id vec{OpLoad(U32[4], OpAccessChain(buffer.uniform_vec_pointer,
+                                                      buffer.uniform_id, u32_zero_value,
+                                                      vec_index))};
+            return OpVectorExtractDynamic(U32[1], vec, component);
+        }
+        const auto [id, pointer_type] = buffer.aliases[u32(PointerType::U32)];
+        return OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, index));
+    }
 
 
     Bindings& binding;
@@ -433,6 +457,7 @@ private:
     void DefineVertexBlock();
     void DefineOutputs();
     void DefinePushDataBlock();
+    void DefineMotionAddressBlock();
     void DefineBuffers();
     void DefineImagesAndSamplers();
     void DefineSharedMemory();
@@ -449,6 +474,12 @@ private:
 
     Id DefineGetBdaPointer();
     std::unordered_map<u32, Id> physical_pointer_types; ///< by pointee Id (PhysicalPointer)
+    /// bbport (Lantern S2-F8): a uniform buffer for a constant-only guest buffer.
+    void DefineUniformBuffer(BufferDefinition& buffer);
+    /// The uniform buffers' block type and element pointer, declared once (SPIR-V forbids
+    /// decorating the same array type twice).
+    Id uniform_block_type{};
+    Id uniform_vec_pointer_type{};
 
     Id DefineReadConst(bool dynamic);
 

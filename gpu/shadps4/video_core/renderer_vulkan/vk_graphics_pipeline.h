@@ -117,6 +117,8 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    /// bbport (Lantern S1-F45): set 1 of a motion pipeline (object-motion address table).
+    vk::UniqueDescriptorSetLayout motion_address_layout;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };
 

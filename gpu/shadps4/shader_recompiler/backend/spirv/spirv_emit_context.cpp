@@ -182,6 +182,9 @@ void EmitContext::DefineArithmeticTypes() {
 
 void EmitContext::DefineInterfaces() {
     DefinePushDataBlock();
+    if (VertexMotion()) {
+        DefineMotionAddressBlock();
+    }
     DefineInputs();
     DefineOutputs();
 }
@@ -220,12 +223,8 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
     // Can this be done with memory access? Like we do now with ReadConst
     const auto& srt_flatbuf = buffers[flatbuf_index];
     ASSERT(srt_flatbuf.buffer_type == BufferType::Flatbuf);
-    const auto [id, pointer_type] = srt_flatbuf.Alias(PointerType::U32);
-
-    const auto rsrc1{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 1)))};
-    const auto rsrc2{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 2)))};
+    const auto rsrc1{LoadBufferDword(srt_flatbuf, ConstU32(sharp_idx + 1))};
+    const auto rsrc2{LoadBufferDword(srt_flatbuf, ConstU32(sharp_idx + 2))};
 
     const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
     const auto num_records{rsrc2};
@@ -244,6 +243,11 @@ void EmitContext::DefineBufferProperties() {
         const auto& desc = info.buffers[i];
         const u32 binding = buffer.binding;
         if (buffer.buffer_type != BufferType::Guest) {
+            continue;
+        }
+        // bbport (Lantern S2-F8): bound at the guest's address itself (Rasterizer::BindBuffers):
+        // no offset.
+        if (desc.is_uniform && profile.uniform_exact_base) {
             continue;
         }
 
@@ -802,6 +806,20 @@ void EmitContext::DefineOutputs() {
     }
 }
 
+// bbport (Lantern S2-F11): the motion address table, a UBO the renderer binds at set 1
+// (ObjectMotion::BindAddresses).
+void EmitContext::DefineMotionAddressBlock() {
+    const Id type = TypeStruct(U64, U64);
+    Decorate(type, spv::Decoration::Block);
+    MemberDecorate(type, 0, spv::Decoration::Offset, 0U);
+    MemberDecorate(type, 1, spv::Decoration::Offset, 8U);
+    motion_addresses = DefineVar(type, spv::StorageClass::Uniform);
+    Decorate(motion_addresses, spv::Decoration::DescriptorSet, MotionVectors::DescriptorSet);
+    Decorate(motion_addresses, spv::Decoration::Binding, MotionVectors::AddressBinding);
+    Name(motion_addresses, "motion_addresses");
+    interfaces.push_back(motion_addresses);
+}
+
 void EmitContext::DefinePushDataBlock() {
     // Create push constants block for instance steps rates
     const Id struct_type{Name(TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[4],
@@ -837,6 +855,33 @@ void EmitContext::DefinePushDataBlock() {
     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
     Name(push_data_block, "push_data");
     interfaces.push_back(push_data_block);
+}
+
+void EmitContext::DefineUniformBuffer(BufferDefinition& buffer) {
+    // 64 KiB, the uniform buffer range Profile::uniform_constant_buffers requires (the bound
+    // range is the buffer's size; reads past it are out of bounds as in a storage buffer).
+    constexpr u32 kVec4s = 4096;
+    const bool dwords = profile.uniform_dword_layout;
+    if (!Sirit::ValidId(uniform_block_type)) {
+        // Dwords: 16384 of them with a 4-byte stride (std430 for a uniform block); else uvec4s.
+        const Id element{dwords ? U32[1] : U32[4]};
+        const Id array_type{TypeArray(element, ConstU32(dwords ? kVec4s * 4 : kVec4s))};
+        Decorate(array_type, spv::Decoration::ArrayStride, dwords ? 4U : 16U);
+        uniform_block_type = TypeStruct(array_type);
+        Decorate(uniform_block_type, spv::Decoration::Block);
+        MemberName(uniform_block_type, 0, "data");
+        MemberDecorate(uniform_block_type, 0, spv::Decoration::Offset, 0U);
+        uniform_vec_pointer_type = TypePointer(spv::StorageClass::Uniform, element);
+    }
+    buffer.uniform_dwords = dwords;
+    const Id id{AddGlobalVariable(TypePointer(spv::StorageClass::Uniform, uniform_block_type),
+                                  spv::StorageClass::Uniform)};
+    Decorate(id, spv::Decoration::Binding, binding.unified);
+    Decorate(id, spv::Decoration::DescriptorSet, 0U);
+    Name(id, fmt::format("ubo_{}", buffer.binding));
+    buffer.uniform_id = id;
+    buffer.uniform_vec_pointer = uniform_vec_pointer_type;
+    interfaces.push_back(id);
 }
 
 EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
@@ -913,6 +958,13 @@ void EmitContext::DefineBuffers() {
 
         // Define aliases depending on the shader usage.
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+        // bbport (Lantern S2-F8): a constant-only buffer (Info: is_uniform), before the paged
+        // check: it is bound as a uniform window even when its V# is a paged one.
+        if (desc.is_uniform) {
+            DefineUniformBuffer(spv_buffer);
+            ++binding.unified;
+            continue;
+        }
         // bbport BB_LAYER_MEMORY: its descriptor holds the page table record (read as U32).
         spv_buffer.paged = desc.buffer_type == BufferType::Guest &&
                            IsPagedBuffer(profile.paged_buffers, buf_sharp);
