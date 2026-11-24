@@ -129,6 +129,39 @@ void TextureCache::ProcessDownloadImages() {
     download_images.clear();
 }
 
+/// Lantern Engine: the part of an image's guest memory whose pages the image still watches. A
+/// write beside the image on its first or last page (the game's heap header in front of it) ends
+/// the watch of that page, and later writes there, inside the image too, go unseen: after the
+/// game freed the block, its heap kept the free list in those bytes, and a write-back of the
+/// whole image put pixels over it (crash in the game's heap after a death and reload).
+/// Those pages are left as the game has them. BB_STORE_UNWATCHED=1: the whole image, as before.
+static std::pair<VAddr, u64> WatchedPart(Image& image, VAddr address, u64 size,
+                                         const char* outcome) {
+    static const bool whole = [] {
+        const char* env = std::getenv("BB_STORE_UNWATCHED");
+        return env && env[0] == '1';
+    }();
+    if (whole || !image.IsTracked()) {
+        return {address, size};
+    }
+    const VAddr begin = std::max(address, image.track_addr);
+    const VAddr end = std::min(address + size, image.track_addr_end);
+    if (begin >= end) {
+        return {address, 0};
+    }
+    if (end - begin != size && outcome != nullptr) {
+        static std::atomic<u32> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
+            std::printf("Texture cache: image at %#llx %s: %llu bytes on its first or last page "
+                        "are no longer watched (the game wrote beside it there; "
+                        "BB_STORE_UNWATCHED=1: all of it)\n",
+                        static_cast<unsigned long long>(address), outcome,
+                        static_cast<unsigned long long>(size - (end - begin)));
+        }
+    }
+    return {begin, end - begin};
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
@@ -191,10 +224,20 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         download.Invalidate();
         BbFreeCheck::Check(image.info.guest_address, download_size, download.mapped,
                            BbFreeCheck::ImageDownload);
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
-                                                  download.mapped, download_size);
+        // Lantern Engine: the caches' own thread (the collector, fence processing on the GPU
+        // side): a readback the range needs runs here, inline (assume_locks), and before the
+        // write so it cannot land over the image's data. Sent to the GPU command thread, it
+        // waited for that thread, or for this one, which never came back to run it.
         if (!WriteTracking()) {
-            buffer_cache.InvalidateMemory(image.info.guest_address, download_size);
+            buffer_cache.InvalidateMemory(image.info.guest_address, download_size, true);
+        }
+        // Only the pages the image still watches (WatchedPart).
+        const auto watched =
+            WatchedPart(image, image.info.guest_address, download_size, "written back without them");
+        if (watched.second != 0) {
+            Core::Memory::Instance()->TryWriteBacking(
+                std::bit_cast<u8*>(watched.first),
+                download.mapped + (watched.first - image.info.guest_address), watched.second);
         }
     } else {
         scheduler.DeferPriorityOperation(
