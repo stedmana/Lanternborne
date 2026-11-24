@@ -3,6 +3,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -29,6 +34,16 @@ class DescriptorHeap;
 /// saved during play while any are: S1-F01).
 std::uint64_t PipelineJobsUnfinished();
 
+/// bbport (Lantern S1-F03): the start's cached pipelines are created on several threads
+/// (PipelineCache::WarmUp, BB_WARMUP_THREADS). While this is set on the thread that rebuilds
+/// them, a pipeline that would be created at once hands its creation over instead (its handle
+/// waits as for a compile thread's); a job returns false when the driver refuses the pipeline (a
+/// damaged cache entry).
+struct WarmupJobs {
+    std::vector<std::function<bool()>> jobs;
+};
+inline thread_local WarmupJobs* warmup_jobs = nullptr;
+
 class Pipeline {
 public:
     Pipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
@@ -36,8 +51,24 @@ public:
              bool is_compute = false);
     virtual ~Pipeline();
 
+    /// bbport: a pipeline may still be created on another thread (WarmupJobs, compile threads):
+    /// the first caller that needs the handle waits for it.
     vk::Pipeline Handle() const noexcept {
+        if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
+            WaitReady();
+        }
         return *pipeline;
+    }
+
+    /// bbport: false while the pipeline is still being created on another thread.
+    [[nodiscard]] bool IsReady() const noexcept {
+        return ready.load(std::memory_order_acquire);
+    }
+
+    /// bbport: the handle once the pipeline is created, else null without waiting (the caller
+    /// leaves the draw out or binds the pipeline on a recording thread).
+    [[nodiscard]] vk::Pipeline HandleIfReady() const noexcept {
+        return ready.load(std::memory_order_acquire) ? *pipeline : vk::Pipeline{};
     }
 
     vk::PipelineLayout GetLayout() const noexcept {
@@ -70,7 +101,13 @@ public:
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
+    /// bbport: blocks until another thread has stored `pipeline` (Handle, destructors).
+    void WaitReady() const noexcept;
+    /// bbport: the creating thread stores `pipeline`, then sets this (release) and wakes waiters.
+    void MarkReady() noexcept;
 
+    /// bbport: cleared by a pipeline whose creation went to another thread.
+    std::atomic<bool> ready{true};
     const Instance& instance;
     Scheduler& scheduler;
     DescriptorHeap& desc_heap;

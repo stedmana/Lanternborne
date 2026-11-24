@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
 #include <span>
 
 #include <boost/container/small_vector.hpp>
@@ -20,7 +22,32 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
     : instance{instance_}, scheduler{scheduler_}, desc_heap{desc_heap_}, profile{profile_},
       is_compute{is_compute_} {}
 
-Pipeline::~Pipeline() = default;
+Pipeline::~Pipeline() {
+    // bbport: another thread may still be writing `pipeline` (WarmupJobs, compile threads).
+    WaitReady();
+}
+
+// bbport: time spent waiting for pipelines created on other threads; reported with the compile
+// time of the GPU thread (BB_FRAME_STATS).
+extern std::atomic<u64> g_bb_compile_ns;
+
+void Pipeline::WaitReady() const noexcept {
+    if (ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    while (!ready.load(std::memory_order_acquire)) {
+        ready.wait(false, std::memory_order_acquire);
+    }
+    g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count());
+}
+
+void Pipeline::MarkReady() noexcept {
+    ready.store(true, std::memory_order_release);
+    ready.notify_all();
+}
 
 
 void Pipeline::BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,

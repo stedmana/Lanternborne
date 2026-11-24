@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <boost/container/small_vector.hpp>
+#include <boost/container/static_vector.hpp>
 
 #include "common/serdes.h"
 #include "common/assert.h"
@@ -18,6 +20,39 @@
 namespace Vulkan {
 
 using Shader::Backend::SPIRV::AuxShaderType;
+
+namespace {
+/// bbport (Lantern S1-F02/F03): a graphics pipeline's create info with everything it points to
+/// owned by the job, for a creation that runs after the constructor returned (WarmupJobs, compile
+/// threads).
+struct PendingPipeline {
+    vk::GraphicsPipelineCreateInfo info;
+    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> stages;
+    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size;
+    VertexInputs<vk::VertexInputBindingDescription> bindings;
+    VertexInputs<vk::VertexInputAttributeDescription> attributes;
+    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+    vk::PipelineVertexInputDivisorStateCreateInfo divisor_state;
+    vk::PipelineVertexInputStateCreateInfo vertex_input;
+    vk::PipelineInputAssemblyStateCreateInfo input_assembly;
+    vk::PipelineTessellationStateCreateInfo tessellation;
+    vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control;
+    vk::PipelineViewportStateCreateInfo viewport;
+    vk::PipelineRasterizationStateCreateInfo raster;
+    vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking;
+    vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip;
+    vk::PipelineMultisampleStateCreateInfo multisample;
+    vk::PipelineDepthStencilStateCreateInfo depth_stencil;
+    std::array<vk::PipelineColorBlendAttachmentState, AmdGpu::NUM_COLOR_BUFFERS> attachments;
+    vk::PipelineColorBlendStateCreateInfo color_blend;
+    boost::container::static_vector<vk::DynamicState, 32> dynamic_states;
+    vk::PipelineDynamicStateCreateInfo dynamic;
+    std::array<vk::Format, Shader::IR::NumRenderTargets> color_formats;
+    std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
+    vk::AttachmentSampleCountInfoAMD mixed_samples;
+    vk::PipelineRenderingCreateInfo rendering;
+};
+} // namespace
 
 static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eFragment,
@@ -431,6 +466,110 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
+    // bbport (Lantern S1-F03): the start's cached pipelines are created in parallel
+    // (WarmupJobs): the driver's part runs after this constructor, so everything the create info
+    // points to is copied into the job.
+    WarmupJobs* const warmup = preloading ? warmup_jobs : nullptr;
+    if (warmup) {
+        auto job = std::make_shared<PendingPipeline>();
+        auto& j = *job;
+        bool ok = true;
+        j.stages.assign(shader_stages.begin(), shader_stages.end());
+        j.subgroup_size = subgroup_size_ci;
+        ok &= subgroup_size_ci.pNext == nullptr;
+        for (auto& s : j.stages) {
+            ok &= s.pNext == nullptr || s.pNext == &subgroup_size_ci;
+            s.pNext = s.pNext ? &j.subgroup_size : nullptr;
+        }
+        j.bindings = sdata.vertex_bindings;
+        j.attributes = sdata.vertex_attributes;
+        j.divisors = sdata.divisors;
+        j.divisor_state = divisor_state;
+        ok &= divisor_state.pNext == nullptr &&
+              divisor_state.pVertexBindingDivisors == sdata.divisors.data();
+        j.divisor_state.pVertexBindingDivisors = j.divisors.data();
+        j.vertex_input = vertex_input_info;
+        ok &= vertex_input_info.pNext == nullptr || vertex_input_info.pNext == &divisor_state;
+        j.vertex_input.pNext = vertex_input_info.pNext ? &j.divisor_state : nullptr;
+        j.vertex_input.pVertexBindingDescriptions = j.bindings.data();
+        j.vertex_input.pVertexAttributeDescriptions = j.attributes.data();
+        j.input_assembly = input_assembly;
+        j.tessellation = tessellation_state;
+        j.clip_control = clip_control;
+        j.viewport = viewport_info;
+        ok &= viewport_info.pNext == nullptr || viewport_info.pNext == &clip_control;
+        j.viewport.pNext = viewport_info.pNext ? &j.clip_control : nullptr;
+        // The rasterization chain, linked again in the same order without unlinked parts.
+        j.raster = raster_chain.get<vk::PipelineRasterizationStateCreateInfo>();
+        j.provoking = raster_chain.get<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>();
+        j.depth_clip = raster_chain.get<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>();
+        {
+            const void** next = &j.raster.pNext;
+            if (instance.IsProvokingVertexSupported()) {
+                *next = &j.provoking;
+                next = &j.provoking.pNext;
+            }
+            if (instance.IsDepthClipEnableSupported()) {
+                *next = &j.depth_clip;
+                next = &j.depth_clip.pNext;
+            }
+            *next = nullptr;
+        }
+        j.multisample = sdata.multisampling;
+        ok &= sdata.multisampling.pNext == nullptr && sdata.multisampling.pSampleMask == nullptr;
+        j.depth_stencil = depth_stencil_info;
+        j.attachments = attachments;
+        j.color_blend = color_blending;
+        ok &= color_blending.pNext == nullptr;
+        j.color_blend.pAttachments = j.attachments.data();
+        j.dynamic_states.assign(dynamic_states.begin(), dynamic_states.end());
+        j.dynamic = dynamic_info;
+        j.dynamic.pDynamicStates = j.dynamic_states.data();
+        j.color_formats = color_formats;
+        j.color_samples = color_samples;
+        j.mixed_samples = mixed_samples;
+        j.mixed_samples.pColorAttachmentSamples = j.color_samples.data();
+        j.rendering = pipeline_rendering_ci;
+        ok &= pipeline_rendering_ci.pNext == nullptr || pipeline_rendering_ci.pNext == &mixed_samples;
+        j.rendering.pNext = pipeline_rendering_ci.pNext ? &j.mixed_samples : nullptr;
+        j.rendering.pColorAttachmentFormats = j.color_formats.data();
+        j.info = pipeline_info;
+        ok &= input_assembly.pNext == nullptr && tessellation_state.pNext == nullptr &&
+              clip_control.pNext == nullptr && dynamic_info.pNext == nullptr &&
+              mixed_samples.pNext == nullptr &&
+              pipeline_info.pRasterizationState == &raster_chain.get() &&
+              pipeline_info.pMultisampleState == &sdata.multisampling;
+        j.info.pNext = &j.rendering;
+        j.info.stageCount = static_cast<u32>(j.stages.size());
+        j.info.pStages = j.stages.data();
+        j.info.pVertexInputState = pipeline_info.pVertexInputState ? &j.vertex_input : nullptr;
+        j.info.pInputAssemblyState = &j.input_assembly;
+        j.info.pTessellationState = &j.tessellation;
+        j.info.pViewportState = &j.viewport;
+        j.info.pRasterizationState = &j.raster;
+        j.info.pMultisampleState = &j.multisample;
+        j.info.pDepthStencilState = pipeline_info.pDepthStencilState ? &j.depth_stencil : nullptr;
+        j.info.pColorBlendState = &j.color_blend;
+        j.info.pDynamicState = &j.dynamic;
+        // Anything this copy does not know how to own (a chain added later): created here.
+        if (ok) {
+            ready.store(false, std::memory_order_relaxed);
+            warmup->jobs.push_back([this, job, device, cache = pipeline_cache, name = debug_str] {
+                auto [result, created] = device.createGraphicsPipelineUnique(cache, job->info);
+                ReportPipelineFailure(fmt::format("graphics {}", name), result,
+                                      std::span<const vk::PipelineShaderStageCreateInfo>{
+                                          job->stages.data(), job->stages.size()});
+                if (result == vk::Result::eSuccess) {
+                    pipeline = std::move(created);
+                    SetObjectName(device, *pipeline, "Graphics Pipeline {}", name);
+                }
+                MarkReady();
+                return result == vk::Result::eSuccess;
+            });
+            return;
+        }
+    }
+
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     ReportPipelineFailure(fmt::format("graphics {}", debug_str), pipeline_result,
@@ -447,7 +586,10 @@ GraphicsPipeline::GraphicsPipeline(
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
 }
 
-GraphicsPipeline::~GraphicsPipeline() = default;
+GraphicsPipeline::~GraphicsPipeline() {
+    // bbport: another thread may still be creating it (its job points at this object).
+    WaitReady();
+}
 
 template <typename Attribute, typename Binding>
 void GraphicsPipeline::GetVertexInputs(
