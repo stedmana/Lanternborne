@@ -15,10 +15,17 @@
 //   after the instruction; the load's own readiness checks stay.
 // - Render guard (Lantern render_guard.cpp; BB_FIX_RENDER_GUARD=0 off): the render-target bind (0x21c2100) skips a pass
 //   whose colour or depth target has no surface (left after memory pressure) instead of binding it.
+// - Fixed steps (Lantern frame_rate.cpp; BB_FRAME_CODE_STEPS=0 off): 58 subsystems and update contexts are stepped by a
+//   1/30 s written as an immediate (`mov dword [rbp - 0x20], 1/30`), which bbport_frame_rate.cpp's operand redirects
+//   cannot reach: above 30 FPS they ran fast. Value slots store the step of the rate the game holds
+//   (BbFrameRate::HeldStepRate, not the frame's own time: Lantern saw elevators shake with live values). Only with the
+//   frame rate hooks on; all sites or none.
 #include "bbport_lantern_hooks.h"
+#include "bbport_frame_rate.h"
 #include "bbport_hook_sites.h"
 #include "../../src/guest_cpu.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -210,6 +217,193 @@ const char* Install(int& no_slot) {
     return BbLanternHooks::Install(Bind, BindEntry.data(), 6, BindTarget, nullptr, no_slot);
 }
 } // namespace RenderGuard
+
+// ---- Fixed steps in code immediates (Lantern Engine frame_rate.cpp, frame_rate_sites.inc) ----
+namespace FrameSteps {
+enum class StepKind : u8 {
+    Step,  ///< 1/30 s per frame -> 1/rate (a subsystem's step, or an update context's, Lantern's Step / ContextStep)
+    High,  ///< 1/30 up to 60 FPS, 1/rate above (Lantern's HighStep)
+    Sixth, ///< a count of frames, 5 at 30 FPS -> rate/6 (Lantern's CountSixth)
+    Third, ///< a count of frames, 10 at 30 FPS -> rate/3 (Lantern's CountThird)
+};
+struct Site {
+    u64 offset;
+    StepKind kind;
+    std::array<u8, 11> code; ///< the instruction, 1.09's bytes (the immediate last; zeros after a shorter one)
+};
+/// `mov dword [base + disp], imm32` ([REX.B] C7 /0, disp8 or disp32, no SIB) and `mov r32, imm32` (B8+r) with the
+/// game's 30 FPS value. Found by Lantern's tools/re/frame_rate_sites.py (the community 60/90/uncap FPS patches set the
+/// same immediates); the instruction starts and lengths come from a disassembly of 1.09. Not here: the main loop's step
+/// (0x2018e36) and the physics world's (0x17f9b71), which bbport_frame_rate.cpp hooks with the frame's time, and the
+/// pacer's target (0x2034608, the pacer's mode slot owns it).
+constexpr Site Sites[] = {
+    {0x063fc3c, StepKind::Step, {0xc7, 0x47, 0x70, 0x89, 0x88, 0x08, 0x3d}},
+    {0x0b383c3, StepKind::High, {0x41, 0xc7, 0x86, 0xd4, 0x00, 0x00, 0x00, 0x89, 0x88, 0x08, 0x3d}},
+    {0x0eb5452, StepKind::Step, {0xc7, 0x80, 0x80, 0x00, 0x00, 0x00, 0x89, 0x88, 0x08, 0x3d}},
+    {0x0eb55b3, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x0f734ed, StepKind::Step, {0xc7, 0x85, 0x68, 0xff, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d}},
+    {0x12efe59, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1529675, StepKind::Sixth, {0xba, 0x05, 0x00, 0x00, 0x00}},
+    {0x152c3ff, StepKind::Third, {0xc7, 0x83, 0xf8, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00}},
+    {0x180ca97, StepKind::Step, {0xc7, 0x40, 0x60, 0x89, 0x88, 0x08, 0x3d}},
+    {0x19aa658, StepKind::Step, {0xc7, 0x83, 0xc8, 0x00, 0x00, 0x00, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa4000, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa409d, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa4143, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa49cb, StepKind::Step, {0xc7, 0x45, 0x80, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa4bd7, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa5245, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa5473, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa552a, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa57bd, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa5ac2, StepKind::Step, {0xc7, 0x45, 0xb8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa6012, StepKind::Step, {0xc7, 0x45, 0xb8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa6042, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa6272, StepKind::Step, {0xc7, 0x45, 0xb8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa62a2, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1aa632c, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ab5408, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ab54d9, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ab90a7, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ab9114, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1abb10e, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1abf0d0, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac3f66, StepKind::Step, {0xc7, 0x45, 0x88, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac3f97, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac3fd5, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac4006, StepKind::Step, {0xc7, 0x45, 0x98, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac404b, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac40a1, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac40dd, StepKind::Step, {0xc7, 0x45, 0xb8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac4133, StepKind::Step, {0xc7, 0x45, 0xc8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac4164, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac41a2, StepKind::Step, {0xc7, 0x45, 0xa8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1ac41d6, StepKind::Step, {0xc7, 0x85, 0x78, 0xff, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1b032ef, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1b0375f, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1b6aa2f, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1b96d94, StepKind::Step, {0xc7, 0x85, 0x48, 0xfe, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c0d8df, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c0e13f, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c0e2d1, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c0fa4f, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c119cf, StepKind::Step, {0xc7, 0x45, 0xd8, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c1264f, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c127c9, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c1292f, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c12ac1, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1c12c2f, StepKind::Step, {0xc7, 0x45, 0xe0, 0x89, 0x88, 0x08, 0x3d}},
+    {0x1e2bcd1, StepKind::Step, {0xc7, 0x85, 0x48, 0xfe, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d}},
+    {0x2018f32, StepKind::Step, {0xc7, 0x85, 0x68, 0xff, 0xff, 0xff, 0x89, 0x88, 0x08, 0x3d}},
+};
+constexpr std::size_t SiteCount = sizeof(Sites) / sizeof(Sites[0]);
+
+/// What one site's instruction does, decoded from its bytes.
+struct Decoded {
+    u64 next = 0;     ///< the address after the instruction
+    int base = -1;    ///< the store's base register, or -1
+    int dest = -1;    ///< the register `mov r32, imm32` loads, or -1
+    std::int64_t disp = 0;
+    StepKind kind = StepKind::Step;
+};
+std::array<Decoded, SiteCount> decoded;
+std::atomic<int> set_count{0};
+
+/// The instruction's length, from its form (the table pads shorter instructions with zeros, and an immediate may end in one).
+std::size_t Length(const Site& s) {
+    const u8* c = s.code.data();
+    const std::size_t rex = (c[0] & 0xf0) == 0x40 ? 1 : 0;
+    if (c[rex] >= 0xb8 && c[rex] <= 0xbf) return rex + 5;
+    if (c[rex] == 0xc7) return rex + 2 + ((c[rex + 1] >> 6) == 1 ? 1 : 4) + 4;
+    return 0;
+}
+
+bool Decode(const Site& s, Decoded& d) {
+    const u8* c = s.code.data();
+    const std::size_t rex = (c[0] & 0xf0) == 0x40 ? 1 : 0;
+    if (rex && (c[0] & 0x08)) return false; // REX.W: not a 32-bit store
+    const int b = rex && (c[0] & 1) ? 8 : 0;
+    const std::size_t length = Length(s);
+    if (c[rex] >= 0xb8 && c[rex] <= 0xbf) {
+        d.dest = (c[rex] - 0xb8) + b;
+    } else if (c[rex] == 0xc7) {
+        const u8 modrm = c[rex + 1], mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
+        if (reg != 0 || rm == 4 || (mod != 1 && mod != 2)) return false;
+        d.base = rm + b;
+        if (mod == 1) {
+            d.disp = std::int8_t(c[rex + 2]);
+        } else {
+            std::int32_t v;
+            std::memcpy(&v, c + rex + 2, 4);
+            d.disp = v;
+        }
+    } else {
+        return false;
+    }
+    d.next = image_base + s.offset + length;
+    d.kind = s.kind;
+    return true;
+}
+
+std::uint32_t Value(StepKind kind, float rate) {
+    float f = 1.0f / 30.0f;
+    std::int32_t i = 0;
+    switch (kind) {
+    case StepKind::Step: f = 1.0f / rate; break;
+    case StepKind::High: f = rate > 60.0f ? 1.0f / rate : 1.0f / 30.0f; break;
+    case StepKind::Sixth: i = std::max(5, int(rate / 6.0f)); break;
+    case StepKind::Third: i = std::max(10, int(rate / 3.0f)); break;
+    }
+    std::uint32_t bits;
+    if (kind == StepKind::Sixth || kind == StepKind::Third) std::memcpy(&bits, &i, 4);
+    else std::memcpy(&bits, &f, 4);
+    return bits;
+}
+
+/// Instead of the instruction: its store (or load) with the held rate's value, then the next instruction.
+std::uint32_t StepSlot(void* context, GuestRegsEx* r) {
+    const Decoded& d = *static_cast<const Decoded*>(context);
+    const float held = BbFrameRate::HeldStepRate();
+    const std::uint32_t bits = Value(d.kind, held >= 30.0f ? held : 30.0f);
+    if (d.dest >= 0) {
+        r->gpr[d.dest] = bits; // a 32-bit load clears the register's upper half
+    } else {
+        Store<std::uint32_t>(r->gpr[d.base] + u64(d.disp), bits);
+    }
+    r->rip = d.next;
+    return GUEST_HOOK_JUMP;
+}
+
+const char* Install(int& no_slot) {
+    if (Off("BB_FRAME_CODE_STEPS")) return "off (BB_FRAME_CODE_STEPS=0)";
+    if (!BbFrameRate::Unlocked()) return "off (the frame rate hooks are off: the game's 30 FPS, or the community patch)";
+    int checked = 0, missing = 0;
+    for (std::size_t k = 0; k < SiteCount; ++k) {
+        const Site& s = Sites[k];
+        if (!Decode(s, decoded[k]) || !Matches(s.offset, s.code.data(), Length(s))) continue;
+        if (!BbHookSites::Available(image_base + s.offset)) {
+            ++missing;
+            continue;
+        }
+        ++checked;
+    }
+    if (checked == 0 && missing == 0) return "off (the game's code is not 1.09's)";
+    if (missing) {
+        ++no_slot;
+        return "inactive (no hook slots)"; // all or none: a subsystem stepped at 1/30 next to one at 1/rate would drift apart
+    }
+    for (std::size_t k = 0; k < SiteCount; ++k) {
+        const Site& s = Sites[k];
+        if (decoded[k].next == 0 || !Matches(s.offset, s.code.data(), Length(s))) continue;
+        if (BbHookSites::Slot(image_base + s.offset, image_base, Length(s), StepSlot, &decoded[k], {decoded[k].next})) {
+            set_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    static char text[64];
+    std::snprintf(text, sizeof(text), "on (%d of %zu sites)", set_count.load(), SiteCount);
+    return text;
+}
+} // namespace FrameSteps
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -220,7 +414,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* jobs = JobSlots::Install(no_slot);
     const char* respawn = Respawn::Install(no_slot);
     const char* guard = RenderGuard::Install(no_slot);
-    std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s%s\n", jobs, respawn, guard,
+    const char* steps = FrameSteps::Install(no_slot);
+    std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s, fixed steps at the held "
+                "frame rate %s%s\n", jobs, respawn, guard, steps,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
