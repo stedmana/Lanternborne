@@ -2174,6 +2174,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // a corner; upstream bloodborne_pc 0.6).
     {
         BB_SECTION(PipelineBind);
+        if (effects_wanted) [[unlikely]] {
+            EffectsBeforeBind(pipeline); // bbport (Lantern S1-F90): push data of replaced shaders
+        }
         pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                                 {buffer_infos.data(), buffer_infos.size()});
         if (pipeline->GetGraphicsKey().motion_vectors) {

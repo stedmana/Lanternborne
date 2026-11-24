@@ -38,6 +38,10 @@ int main(void) {
            (BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC));
     assert(((BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC) & BB_PRESENT_FLAG_FIFO) ==
            BB_PRESENT_FLAG_FIFO);
+    /* Every HELLO flag is its own bit (HDR10 came from another lane: 0x8, not SAVE's 0x2). */
+    assert((BB_PRESENT_FLAG_HDR10 & (BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC)) == 0 &&
+           (BB_PRESENT_FLAG_SAVE & (BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_VSYNC)) == 0 &&
+           (BB_PRESENT_FLAG_FIFO & BB_PRESENT_FLAG_VSYNC) == 0 && (BB_PRESENT_FLAGS_KNOWN & BB_PRESENT_FLAG_HDR10));
     bb_present_msg save = bb_present_make(BB_PRESENT_SAVE);
     save.frame = 5;
     assert(bb_present_send(sv[0], &save, -1) == 0);

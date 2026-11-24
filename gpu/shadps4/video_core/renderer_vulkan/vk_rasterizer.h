@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
+#include "video_core/renderer_vulkan/vk_visual_effects.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -542,6 +543,10 @@ private:
     UiPlacement ui_placement;                      ///< the same pass on an output of another aspect ratio
     /// The UI's full-screen fills reach the output's edges (motion_param, EmitUiEdgeStretch).
     void UiEdgeStretch(const GraphicsPipeline* pipeline);
+    /// bbport (Lantern S1-F90): optional visual effects' per-draw hooks (vk_rasterizer_effects.cpp),
+    /// called only while `effects_wanted` (a BB_FX_* switch is on, vk_visual_effects.h).
+    void EffectsBeforeBind(const GraphicsPipeline* pipeline);
+    const bool effects_wanted = VisualEffects::AnyDrawHooks();
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
 

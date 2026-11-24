@@ -22,10 +22,39 @@ namespace Vulkan {
 
 namespace {
 
-constexpr u32 AhbFormat = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+constexpr u32 SdrFormat = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+constexpr u32 Hdr10Format = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM; // bbport (Lantern S1-F92)
 constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
                          AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                          AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+
+/// bbport (Lantern Engine S1-F92): BB_HDR=1 asks the app for HDR10 frames (off by default). Not
+/// with Lossless Scaling frame generation configured for the run (its generated frames reach the
+/// buffers without the post process, so they would stay SDR-encoded), and only when the system
+/// can allocate 10:10:10:2 buffers for the display.
+bool Hdr10Wanted() {
+    const char* value = std::getenv("BB_HDR");
+    if (!value || value[0] != '1') {
+        return false;
+    }
+    if (BbLsfgState::FilePath()) {
+        std::printf("HDR: off - Lossless Scaling frame generation is set up for this run and its "
+                    "frames are SDR\n");
+        return false;
+    }
+    const AHardwareBuffer_Desc desc{
+        .width = 64,
+        .height = 64,
+        .layers = 1,
+        .format = Hdr10Format,
+        .usage = AhbUsage,
+    };
+    if (!AHardwareBuffer_isSupported(&desc)) {
+        std::printf("HDR: off - this device has no 10:10:10:2 display buffers\n");
+        return false;
+    }
+    return true;
+}
 
 /// BB_PRESENT_BUFFERS: the number of buffers (3 by default: one shown, one pending, one rendered).
 /// With Lossless Scaling frame generation (multiplier 2-4) a cycle holds one buffer per frame it shows
@@ -105,13 +134,26 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     // The app waits 300 ms at most; this keeps within 250.
     BbPresent::Client::SetSaveHandler(
         [] { return PipelineCache::SaveAllNow(std::chrono::milliseconds{250}); });
+    const bool hdr10_wanted = BbPresent::Client::Configured() && Hdr10Wanted();
     if (BbPresent::Client::Configured()) {
-        if (!client.Connect(window.GetWidth(), window.GetHeight(), AhbFormat, image_count,
-                            BbPresent::Client::VsyncRequested() || lsfg_multiplier >= 2)) {
+        if (!client.Connect(window.GetWidth(), window.GetHeight(), hdr10_wanted ? Hdr10Format : SdrFormat,
+                            image_count, BbPresent::Client::VsyncRequested() || lsfg_multiplier >= 2,
+                            hdr10_wanted)) {
             std::printf("Present: no connection to the app: frames are rendered but not shown\n");
         }
     } else {
         std::printf("Present: BB_PRESENT_SOCKET is not set: frames are rendered but not shown\n");
+    }
+    // bbport (Lantern S1-F92): HDR10 buffers only when the app tags them BT2020_PQ; otherwise the
+    // SDR buffers as before (the app takes each buffer's format from the buffer itself).
+    hdr10 = hdr10_wanted && client.Connected() && client.Hdr10();
+    ahb_format = hdr10 ? Hdr10Format : SdrFormat;
+    if (hdr10) {
+        surface_format.colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT;
+        // The Vulkan format of AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM. CreateBuffer sets the
+        // driver's mapping; this covers a first Create that fails (F60 retries later) so ImGui is
+        // not set up for RGBA8 while the buffers are 10:10:10:2.
+        surface_format.format = vk::Format::eA2B10G10R10UnormPack32;
     }
     Create(window.GetWidth(), window.GetHeight());
     ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
@@ -151,7 +193,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     extent = vk::Extent2D{width, height};
     ++generation;
     if (client.Connected()) {
-        if (!client.BeginGeneration(generation, width, height, AhbFormat, image_count)) {
+        if (!client.BeginGeneration(generation, width, height, ahb_format, image_count)) {
             PeerGone();
         }
     }
@@ -195,7 +237,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
         SetObjectName(device, present_ready[i], "AHB swapchain present_ready {}", i);
         free_queue.push_back(i);
         if (client.Connected() &&
-            !client.SendBuffer(generation, i, width, height, AhbFormat, buffers[i].ahb)) {
+            !client.SendBuffer(generation, i, width, height, ahb_format, buffers[i].ahb)) {
             PeerGone();
         }
     }
@@ -216,7 +258,7 @@ const char* Swapchain::CreateBuffer(u32 index) {
         .width = width,
         .height = height,
         .layers = 1,
-        .format = AhbFormat,
+        .format = ahb_format,
         .usage = AhbUsage,
     };
     const int allocated = AHardwareBuffer_allocate(&desc, &buffer.ahb);

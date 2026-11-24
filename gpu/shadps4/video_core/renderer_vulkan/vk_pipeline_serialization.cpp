@@ -25,6 +25,7 @@
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/gpu_cache_identity.h"
+#include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -421,12 +422,16 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
     // bbport: a module the driver rejects is a damaged entry (WarmUp rebuilds the cache), not a
     // fatal error as in CompileSPV.
     const auto compile = [&] {
+        // bbport (Lantern S1-F90): an optional effect's host shader in place of the cached one.
+        const auto effect_shader = EffectShaders::Replacement(program->info, profile, spec.start);
+        const std::span<const u32> code =
+            effect_shader.empty() ? std::span<const u32>{spv} : effect_shader;
         auto [result, created] = instance.GetDevice().createShaderModule(
-            {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
+            {.codeSize = code.size_bytes(), .pCode = code.data()});
         if (result != vk::Result::eSuccess) {
             throw Serialization::CorruptData{"cached SPIR-V rejected by the driver"};
         }
-        Vulkan::RegisterModuleSpirv(created, spv,
+        Vulkan::RegisterModuleSpirv(created, code,
                                     fmt::format("cached shader {:#x} perm {}", program->info.pgm_hash, perm_idx));
         return created;
     };

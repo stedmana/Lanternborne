@@ -29,6 +29,8 @@
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -427,6 +429,29 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
+    // bbport (Lantern S1-F92): HDR10 output (BB_HDR=1, vk_swapchain_ahb.h): the post process
+    // encodes the SDR frame as PQ. BB_HDR_PAPER_WHITE (nits of SDR white, 10..500, 200),
+    // BB_HDR_PEAK (the display's peak, 100..4000, 1000) and BB_HDR_BOOST (0..1, 0.25: how far
+    // SDR white's highlights reach toward the peak), read once.
+    if (swapchain.OutputHdr10()) {
+        static const std::array<float, 3> levels = [] {
+            const auto read = [](const char* name, float fallback, float lo, float hi) {
+                const char* value = std::getenv(name);
+                const float v = value ? std::strtof(value, nullptr) : fallback;
+                return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+            };
+            const std::array<float, 3> l{read("BB_HDR_PAPER_WHITE", 200.0f, 10.0f, 500.0f),
+                                         read("BB_HDR_PEAK", 1000.0f, 100.0f, 4000.0f),
+                                         read("BB_HDR_BOOST", 0.25f, 0.0f, 1.0f)};
+            std::printf("HDR: HDR10 output, paper white %.0f nits, peak %.0f nits, boost %.2f\n",
+                        l[0], l[1], l[2]);
+            return l;
+        }();
+        pp_settings.hdr10 = 1;
+        pp_settings.paper_white = levels[0];
+        pp_settings.peak = levels[1];
+        pp_settings.boost = levels[2];
+    }
 
     // bbport: the passes into a presentation frame, flushed (the generated frame, then this one).
     const auto render_frame = [&](Frame* frame, vk::ImageView image_view, vk::Extent2D image_size) {

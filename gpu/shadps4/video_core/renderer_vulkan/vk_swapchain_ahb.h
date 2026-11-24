@@ -90,10 +90,13 @@ public:
         return present_ready[image_index];
     }
 
-    // No HDR through AHardwareBuffers (RGBA8 only).
+    // The guest's HDR switch (VideoOut, upstream shadPS4) does nothing here: the game is SDR.
     bool HasHDR() const { return false; }
     void SetHDR(bool) {}
     bool GetHDR() const { return false; }
+    /// bbport (Lantern S1-F92, BB_HDR=1): the buffers are 10:10:10:2 and the app shows them as
+    /// HDR10 (BT.2020, PQ); the presenter's post process encodes the SDR frame for that ("expand").
+    bool OutputHdr10() const { return hdr10; }
 
     /// The layout and queue-family ownership the image has when handed to the app.
     vk::ImageLayout PresentLayout() const { return vk::ImageLayout::eGeneral; }
@@ -143,6 +146,8 @@ private:
     bool sync_import_ok = true; ///< importing sync files as semaphores works (else poll them)
     bool create_failed = false; ///< the last Create failed (retried after CreateRetryInterval)
     std::chrono::steady_clock::time_point create_failed_at{};
+    u32 ahb_format = 0;  ///< AHARDWAREBUFFER_FORMAT_* of the buffers (RGBA8, or 10:10:10:2 for HDR10)
+    bool hdr10 = false;  ///< OutputHdr10()
 };
 
 } // namespace Vulkan
