@@ -273,6 +273,10 @@ export BB_VRAM_IDLE_SECONDS=${BB_VRAM_IDLE_SECONDS:-20}
 # (BB_PRESENT_MODE) while frame generation runs, so BB_VSYNC is the setting alone. BB_VSYNC=0/1 in
 # bionic-local.sh overrides.
 if [ "$(setting vsync)" = 1 ]; then export BB_VSYNC=1; else export BB_VSYNC=0; fi
+# Low latency (low_latency=1, off by default; from Lantern Engine): at most one flip queued, the flip reported
+# done to the game after its present, no submissions ahead of the previous frame (BB_SUBMIT_AHEAD 0). Less input
+# lag, a little less frame rate. BB_LOW_LATENCY=1 in bionic-local.sh does the same.
+[ "$(setting low_latency)" = 1 ] && export BB_LOW_LATENCY=1
 # Texture quality (texture_quality: full, half, quarter, auto; auto when missing): big mipmapped textures leave out
 # their top levels (half: one, quarter: two), which saves memory and bandwidth. Auto is half on a phone with 12 GB of
 # RAM or less, else full (libbbgpu resolves auto the same way when BB_TEXTURE_QUALITY is not set). BB_TEXTURE_QUALITY

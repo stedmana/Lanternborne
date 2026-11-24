@@ -24,6 +24,7 @@
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
 #include "bb_lsfg_state.h"
+#include "bbport_settings.h"
 #include "lantern_frame_clock.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
@@ -663,8 +664,10 @@ void VideoOutDriver::Flip(const Request& req) {
     last_flip = flip_time;
     const auto half = std::chrono::microseconds(s64(std::clamp(interval_ms, 8.0, 100.0) * 500.0));
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
+    // bbport: Lantern Engine's low latency (BbSettings::LowLatency): the flip is reported done to
+    // the guest only after its present, so the game cannot run more than a frame ahead of it.
     RunPresenter([this, frame = req.frame, generated = req.generated, hdr = req.port->is_hdr,
-                  half] {
+                  half, req, done_after_present = BbSettings::LowLatency()] {
         presenter->SetHDR(hdr);
         if (generated) {
             const auto shown = Clock::now();
@@ -672,6 +675,9 @@ void VideoOutDriver::Flip(const Request& req) {
             std::this_thread::sleep_until(shown + half);
         }
         presenter->Present(frame);
+        if (done_after_present) {
+            FlipDone(req);
+        }
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
@@ -1061,6 +1067,13 @@ void VideoOutDriver::Flip(const Request& req) {
         }
     }
 
+    // bbport: with low latency the flip is done after its present (on the swap thread, above).
+    if (!BbSettings::LowLatency()) {
+        FlipDone(req);
+    }
+}
+
+void VideoOutDriver::FlipDone(const Request& req) {
     // bbport BB_HONEST_FLIPS=1 (experiment): the flip completes once the GPU has finished the
     // frame, as on the PS4, where the display flips at a vblank after the end of the frame's
     // commands, instead of when the frame is queued. It did not change how often the game drew
@@ -1179,7 +1192,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     Vulkan::Frame* const generated = presenter->TakeGeneratedFrame();
 
     {
-        std::scoped_lock lock{mutex};
+        std::unique_lock lock{mutex};
+        // bbport: Lantern Engine's low latency: at most one flip queued (a wait of up to 100 ms
+        // for the present thread to take the last one).
+        if (BbSettings::LowLatency()) {
+            request_taken.wait_for(lock, std::chrono::milliseconds(100), [this] { return requests.empty(); });
+        }
         requests.push({
             .frame = frame,
             .generated = generated,
@@ -1297,6 +1315,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     };
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS, precise pacing %s\n",
                 EmulatorSettings.GetVblankFrequency(), frame_limit, precise_pacing ? "on" : "off");
+    if (BbSettings::LowLatency()) {
+        std::printf("VideoOut: low latency on (BB_LOW_LATENCY): one flip queued at most, the flip is reported "
+                    "done after its present, no submissions ahead of the previous frame\n");
+    }
     const auto follow_limit = [&] {
         const u32 wanted = wanted_limit();
         if (wanted == frame_limit) {
@@ -1314,13 +1336,17 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     publish_grid();
 
     const auto receive_request = [this] -> Request {
-        std::scoped_lock lk{mutex};
-        if (!requests.empty()) {
-            const auto request = requests.front();
+        Request request{};
+        {
+            std::scoped_lock lk{mutex};
+            if (requests.empty()) {
+                return {};
+            }
+            request = requests.front();
             requests.pop();
-            return request;
         }
-        return {};
+        request_taken.notify_all(); // bbport: low latency (SubmitFlipInternal)
+        return request;
     };
 
     // bbport: with a frame limit or the uncapped presets a queued flip is presented as soon as
