@@ -219,6 +219,7 @@ BB_GX_TEXTURES	string	native
 BB_GX_TRACE	string	native
 BB_HDR	string	native,shell
 BB_HDR_BOOST	string	native
+BB_HDR_MODE	string	native
 BB_HDR_PAPER_WHITE	string	native
 BB_HDR_PEAK	string	native,shell,app
 BB_HEAP_HOOKS	bool	native

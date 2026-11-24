@@ -360,6 +360,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 
     Frame* frame = GetRenderFrame(true);
+    // bbport (Lantern Engine S1-F92): native HDR mode (BB_HDR_MODE=native): the gain map made at
+    // this display buffer's display pass (for the frame it holds, a frame earlier in the command
+    // stream) goes with the frame; the frame's old one, presented (its fence was waited in
+    // GetRenderFrame), goes back to the display buffer's slot.
+    HdrNative::SetOutputHdr10(swapchain.OutputHdr10());
+    frame->hdr_native = swapchain.OutputHdr10() && rasterizer->GetUpscaler().HdrNativeOn() &&
+                        rasterizer->GetUpscaler().TakeHdrGainMap(cpu_address, frame->hdr_gain);
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -433,24 +440,30 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // encodes the SDR frame as PQ. BB_HDR_PAPER_WHITE (nits of SDR white, 10..500, 200),
     // BB_HDR_PEAK (the display's peak, 100..4000, 1000) and BB_HDR_BOOST (0..1, 0.25: how far
     // SDR white's highlights reach toward the peak), read once.
+    // Native mode (BB_HDR_MODE=native, vk_hdr_native.h): a frame with its gain map has it
+    // applied (hdr10 = 2, post_process.frag HDR_NATIVE); one without (title, menus, loading,
+    // movies) is plain SDR at paper white (boost 0): nothing in them is meant to be brighter.
+    vk::ImageView hdr_gain_view{};
     if (swapchain.OutputHdr10()) {
-        static const std::array<float, 3> levels = [] {
-            const auto read = [](const char* name, float fallback, float lo, float hi) {
-                const char* value = std::getenv(name);
-                const float v = value ? std::strtof(value, nullptr) : fallback;
-                return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
-            };
-            const std::array<float, 3> l{read("BB_HDR_PAPER_WHITE", 200.0f, 10.0f, 500.0f),
-                                         read("BB_HDR_PEAK", 1000.0f, 100.0f, 4000.0f),
-                                         read("BB_HDR_BOOST", 0.25f, 0.0f, 1.0f)};
+        static const HdrNative::Levels levels = [] {
+            const HdrNative::Levels l = HdrNative::GetLevels();
             std::printf("HDR: HDR10 output, paper white %.0f nits, peak %.0f nits, boost %.2f\n",
-                        l[0], l[1], l[2]);
+                        l.paper_white, l.peak, l.boost);
             return l;
         }();
-        pp_settings.hdr10 = 1;
-        pp_settings.paper_white = levels[0];
-        pp_settings.peak = levels[1];
-        pp_settings.boost = levels[2];
+        const bool native_mode = rasterizer->GetUpscaler().HdrNativeOn();
+        if (frame->hdr_native && pp_pass.HasNative()) {
+            hdr_gain_view = *frame->hdr_gain->view;
+        }
+        pp_settings.hdr10 = hdr_gain_view ? 2 : 1;
+        pp_settings.paper_white = levels.paper_white;
+        pp_settings.peak = levels.peak;
+        pp_settings.boost = native_mode && !hdr_gain_view ? 0.0f : levels.boost;
+        if (native_mode) {
+            LogHdrNative(bool(hdr_gain_view));
+        }
+    } else {
+        pp_settings.hdr10 = 0;
     }
 
     // bbport: the passes into a presentation frame, flushed (the generated frame, then this one).
@@ -461,8 +474,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         const u32 fsr_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter FSR"}) : 0;
         const u32 pp_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter post process"}) : 0;
         draw_scheduler.Record([this, frame, image_view, image_size, frame_subresources, stream,
-                               fsr_crumb, pp_crumb, fsr = fsr_settings,
-                               pp = pp_settings](vk::CommandBuffer cmdbuf) {
+                               fsr_crumb, pp_crumb, fsr = fsr_settings, pp = pp_settings,
+                               hdr_gain_view](vk::CommandBuffer cmdbuf) {
             // Frames of different submissions may be recorded on two threads at once.
             std::scoped_lock lock{passes_mutex};
             const auto pre_barrier = vk::ImageMemoryBarrier2{
@@ -489,7 +502,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 Breadcrumbs::Mark(cmdbuf, stream, fsr_crumb, true);
                 Breadcrumbs::Mark(cmdbuf, stream, pp_crumb, false);
             }
-            pp_pass.Render(cmdbuf, input, image_size, *frame, pp);
+            pp_pass.Render(cmdbuf, input, image_size, *frame, pp, hdr_gain_view);
             if (pp_crumb) {
                 Breadcrumbs::Mark(cmdbuf, stream, pp_crumb, true);
             }
@@ -574,6 +587,28 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }
     }
     return frame;
+}
+
+void Presenter::LogHdrNative(bool has_map) {
+    // Menus, loading screens and movies have no scene: frames come and go without a gain map.
+    const int state = has_map ? 1 : 0;
+    if (state != hdr_native_state) {
+        hdr_native_state = state;
+        ++hdr_native_switches;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (hdr_native_state == hdr_logged_native || now < hdr_next_log) {
+        return;
+    }
+    std::printf("HDR native: %s", state ? "gain maps from the game's scene"
+                                        : "no gain map (no scene: title, menu, loading, movie), SDR");
+    if (hdr_native_switches > 1) {
+        std::printf(" (%u switches since the last line)", hdr_native_switches);
+    }
+    std::printf("\n");
+    hdr_logged_native = state;
+    hdr_native_switches = 0;
+    hdr_next_log = now + std::chrono::seconds(5);
 }
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {

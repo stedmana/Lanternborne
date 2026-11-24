@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/renderer_vulkan/vk_gsr2.h"
+#include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/texture_cache/image.h"
 
@@ -76,6 +77,19 @@ public:
     /// bbport: the display pass begins (before CameraMotion::OnDisplayPass clears the scene depth): a
     /// scaled frame that drew no UI (cinematics) is finished at the output's size here.
     void OnDisplayPassStart();
+
+    /// bbport (Lantern Engine S1-F92 native mode, BB_HDR_MODE=native): the display pass into the
+    /// display buffer at `address`, whose previous draw's target is `frame`: native HDR's gain
+    /// map for it (vk_hdr_native.h). After OnDisplayPassStart, before OnFrameStart.
+    void OnDisplayPassHdr(VAddr address, VideoCore::ImageId frame);
+    /// Native HDR mode runs this session (requested, supported, the hooks available).
+    [[nodiscard]] bool HdrNativeOn() const noexcept {
+        return hdr_native != nullptr;
+    }
+    /// Presenter: the gain map made for the display buffer at `address` (HdrNative::TakeGainMap).
+    bool TakeHdrGainMap(VAddr address, std::unique_ptr<HdrGainMap>& map) {
+        return hdr_native && hdr_native->TakeGainMap(address, map);
+    }
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
@@ -160,6 +174,16 @@ private:
     std::array<ViewEntry, 6> view_cache{};
     u64 view_uses = 0;
 
+    /// The upscale part of OnDispatch.
+    void UpscaleOnDispatch(u64 cs_hash);
+    /// bbport (native HDR): a frame-size RGBA8 target that is not a display buffer (the game's
+    /// finished frame before the display pass).
+    [[nodiscard]] bool LdrFrame(VideoCore::ImageId id) const;
+    /// bbport (native HDR): the output-size UI image (scaled presets) as a source.
+    HdrNative::Source HdrUiImage();
+    /// bbport (native HDR): the scaled presets' UI image is ready: the frame before its UI.
+    void HdrUiStartScaled();
+
     void Run();
     void RunScaled();
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
@@ -227,6 +251,10 @@ private:
     std::atomic<bool> dispatch_failed{false};
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
+    /// bbport (Lantern Engine S1-F92): native HDR mode, made only when it is requested and can
+    /// run; its target the first UI pass drew into (non-scaled), this frame.
+    std::unique_ptr<HdrNative> hdr_native;
+    VideoCore::ImageId hdr_ui_target{};
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< BB_PRESET_FILE polling
     int applied_output = -1;

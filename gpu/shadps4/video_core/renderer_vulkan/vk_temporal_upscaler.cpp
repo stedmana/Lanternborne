@@ -292,6 +292,17 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    // bbport (Lantern Engine S1-F92): native HDR mode (BB_HDR=1 BB_HDR_MODE=native, off by
+    // default) needs this class's hooks: the scene color, the first UI draw, the display pass.
+    if (HdrNative::Requested()) {
+        if (!enabled) {
+            std::printf("HDR native: needs the upscaler's frame hooks (BB_UPSCALER=none): expand "
+                        "mode is used\n");
+        } else if (HdrNative::Supported(instance)) {
+            hdr_native = std::make_unique<HdrNative>(instance, scheduler, texture_cache, runtime);
+            std::printf("HDR native: on (used while the app shows HDR10 frames)\n");
+        }
+    }
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -400,6 +411,7 @@ void TemporalUpscaler::OnDisplayPassStart() {
     if (!ui_phase) {
         RunUiOnly(ldr_target, camera_motion.Depth());
     }
+    HdrUiStartScaled();
     if (ui_phase) {
         static u64 count = 0;
         if (++count <= 3 || (count & (count - 1)) == 0) {
@@ -559,6 +571,16 @@ void TemporalUpscaler::NoteResolvedFrame(bool active) {
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
+    UpscaleOnDispatch(cs_hash);
+    // bbport (Lantern Engine S1-F92): native HDR output: the scene color the post-processing
+    // starts from, upscaled by now at 1080p output; a reduced scene is resolved into it, as the
+    // game's own compute passes reading it would.
+    if (hdr_native && cs_hash == trigger_hash && scene_color && HdrNative::Wanted()) [[unlikely]] {
+        hdr_native->OnSceneColor(scene_color);
+    }
+}
+
+void TemporalUpscaler::UpscaleOnDispatch(u64 cs_hash) {
     if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
         return;
     }
@@ -1616,6 +1638,19 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
     if (!Scaled() && vs_hash == ui_trigger_vs) done_this_frame = true;
+    // bbport (Lantern Engine S1-F92): native HDR output: the game's tonemapped frame before the
+    // first UI pixel (the first Scaleform draw of any kind; a draw without colour target does not
+    // come here). (WantsUiStart first: false unless native HDR saw this frame's scene and no UI.)
+    if (hdr_native && hdr_native->WantsUiStart() && !Scaled() &&
+        (vs_hash == ui_trigger_vs || UiComposition::MovieShader(vs_hash)) &&
+        HdrNative::Wanted()) [[unlikely]] {
+        hdr_ui_target = LdrFrame(color)        ? color
+                        : LdrFrame(ldr_target) ? ldr_target
+                                               : VideoCore::ImageId{};
+        hdr_native->OnUiStart(hdr_ui_target
+                                  ? hdr_native->Guest(hdr_ui_target, vk::Format::eR8G8B8A8Unorm)
+                                  : HdrNative::Source{});
+    }
     // bbport (issue #67, patch by bmy): a UI draw without a color target (a Scaleform mask, color
     // writes off) writes the stencil the UI's next draws test, so it must go into the UI's
     // output-size depth like them. Left in the guest depth, the mask was lost when the next UI
@@ -1677,14 +1712,65 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
     case UiComposition::Background::Temporal:
         RunScaled();
         if (ui_phase) {
-            return;
+            break;
         }
         // A failed FSR dispatch must not force UI text back to the scene resolution.
         [[fallthrough]];
     case UiComposition::Background::Copy:
         RunUiOnly(color, depth);
+        break;
+    }
+    HdrUiStartScaled();
+}
+
+void TemporalUpscaler::HdrUiStartScaled() {
+    // bbport (Lantern Engine S1-F92): native HDR output, scaled presets: the output-size frame
+    // the UI is about to be drawn into.
+    if (ui_phase && hdr_native && hdr_native->WantsUiStart() && HdrNative::Wanted()) [[unlikely]] {
+        hdr_native->OnUiStart(HdrUiImage());
+    }
+}
+
+bool TemporalUpscaler::LdrFrame(VideoCore::ImageId id) const {
+    if (!id) {
+        return false;
+    }
+    const auto& image = texture_cache.GetImage(id);
+    return (image.info.pixel_format == vk::Format::eR8G8B8A8Unorm ||
+            image.info.pixel_format == vk::Format::eR8G8B8A8Srgb) &&
+           RenderTarget(image.info.size.width, image.info.size.height) &&
+           !FrameCapture::IsDisplayBuffer(image.info.guest_address);
+}
+
+HdrNative::Source TemporalUpscaler::HdrUiImage() {
+    // The upscaler's own image, in General layout (written by the upscaler or the background
+    // copy, then the UI draws): the native passes' barriers order their reads against both.
+    return {vk::Image(ui_image),
+            Mirror(vk::Image(ui_image), ui_views, vk::Format::eR8G8B8A8Unorm, {}), ui_width,
+            ui_height};
+}
+
+void TemporalUpscaler::OnDisplayPassHdr(VAddr address, VideoCore::ImageId frame) {
+    if (!hdr_native) {
         return;
     }
+    HdrNative::Source source{};
+    if (HdrNative::Wanted()) {
+        if (ui_phase) {
+            // The scaled presets: the display pass is redirected to the output-size UI image.
+            source = HdrUiImage();
+        } else if (!Scaled()) {
+            // The game's UI target: the one the UI-free copy came from, else (no UI pass) the
+            // previous draw's target. Another frame-size RGBA8 target there (the display pass
+            // could read either) is a mismatch: no gain map for this frame.
+            const VideoCore::ImageId id = hdr_ui_target ? hdr_ui_target : frame;
+            if (LdrFrame(id) && (!LdrFrame(frame) || frame == id)) {
+                source = hdr_native->Guest(id, vk::Format::eR8G8B8A8Unorm);
+            }
+        }
+    }
+    hdr_native->OnDisplayPass(address, source);
+    hdr_ui_target = {};
 }
 
 void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth) {
