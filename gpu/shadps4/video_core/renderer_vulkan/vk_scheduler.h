@@ -1155,6 +1155,7 @@ private:
 
     /// A recording thread. It owns a command pool (worker 0: the scheduler's) and records the
     /// segments i with i % workers.size() == its index.
+    static constexpr u32 NoPeer = ~0u; ///< Worker::wake_next: no peer to wake
     struct Worker {
         CommandPool* pool{};
         std::unique_ptr<CommandPool> own_pool;
@@ -1162,6 +1163,11 @@ private:
         std::atomic<size_t> queued{0};                  ///< queue.size() for lock-free polling
         bool busy = false;     ///< running a chunk (guarded by recorder_mutex)
         bool sleeping = false; ///< waiting on cv (guarded by recorder_mutex)
+        /// bbport (Lantern Engine, S1-F40): the sleeping worker this one wakes when it takes its
+        /// next chunk (NoPeer: none), and whether a peer will wake this one (the producer does
+        /// not then). Guarded by recorder_mutex.
+        u32 wake_next = NoPeer;
+        bool peer_wakes = false;
         std::condition_variable_any cv;
         std::jthread thread;
     };
