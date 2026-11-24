@@ -250,9 +250,27 @@ public:
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: bbport, added to the S#'s bias (reduced scene rendering).
+    /// lru_id: bbport, where to store the sampler's LRU id (TouchSampler).
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
-                                         bool is_depth, float extra_lod_bias = 0.0f);
+                                         bool is_depth, float extra_lod_bias = 0.0f,
+                                         size_t* lru_id = nullptr);
+
+    /// bbport (sampler memo of the draw recording thread, Lantern Engine): a sampler GetSampler
+    /// returned stays alive while this is unchanged (the collector frees samplers only in
+    /// RunGarbageCollector, never while textures are bound: Rasterizer::OnSubmit drains the draw
+    /// pipe first; it bumps it then), provided the caller touches it once per GC period
+    /// (TouchSampler) as GetSampler does.
+    [[nodiscard]] u64 SamplerGeneration() const noexcept {
+        return sampler_generation;
+    }
+    [[nodiscard]] u64 GcTick() const noexcept {
+        return gc_tick;
+    }
+    void TouchSampler(size_t lru_id) {
+        std::scoped_lock lock{samplers_mutex};
+        sampler_lru_cache.Touch(lru_id, gc_tick);
+    }
 
     /// Retrieves the image with the specified id.
     Image* TryGetImage(ImageId id, u64 uid) {
@@ -555,6 +573,7 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    u64 sampler_generation = 0; ///< bbport: samplers freed so far (SamplerGeneration)
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
