@@ -2775,6 +2775,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &prepared->vertex
             : nullptr;
+    // bbport (Lantern Engine, S1-F28): the V#s this draw's packet carries are the truth. If the
+    // worker's copy differs (the game rewrote the table after the worker read it), its
+    // addresses or strides are stale and vertex fetch reads the wrong data ("vertex
+    // explosion"): read them here instead.
+    if (ready && packet_vsharps.size() == ready->count &&
+        std::memcmp(ready->buffers, packet_vsharps.data(),
+                    ready->count * sizeof(AmdGpu::Buffer)) != 0) {
+        ready = nullptr;
+    }
     if (ready) {
         attributes.assign(ready->attributes, ready->attributes + ready->count);
         bindings.assign(ready->bindings, ready->bindings + ready->count);
