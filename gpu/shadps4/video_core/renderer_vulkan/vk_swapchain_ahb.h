@@ -20,6 +20,7 @@
 #pragma once
 
 #ifdef __ANDROID__
+#include <chrono>
 #include <deque>
 #include <vector>
 #include "bb_present_client.h"
@@ -114,7 +115,8 @@ private:
     };
 
     void Destroy();
-    void CreateBuffer(u32 index);
+    /// Null on success, else what failed (the handles made so far are left for Destroy).
+    const char* CreateBuffer(u32 index);
     void HandleRelease(BbPresent::Release& release);
     void PeerGone() const;
     int ExportPresentReady();
@@ -139,6 +141,8 @@ private:
     bool zero_extent = false;
     bool needs_recreation = true;
     bool sync_import_ok = true; ///< importing sync files as semaphores works (else poll them)
+    bool create_failed = false; ///< the last Create failed (retried after CreateRetryInterval)
+    std::chrono::steady_clock::time_point create_failed_at{};
 };
 
 } // namespace Vulkan

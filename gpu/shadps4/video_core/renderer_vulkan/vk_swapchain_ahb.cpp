@@ -4,7 +4,9 @@
 #include <android/hardware_buffer.h>
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include "bb_lsfg_state.h"
@@ -38,6 +40,35 @@ u32 BufferCount(u32 lsfg_multiplier) {
         return lsfg_multiplier + 3;
     }
     return 3;
+}
+
+/// Lantern Engine F60 (present resilience), for the AHB present: a failed buffer creation is
+/// retried at most this often (the presenter asks for a recreation on every frame while the
+/// swapchain is not presentable).
+constexpr auto CreateRetryInterval = std::chrono::milliseconds(500);
+
+/// BB_PRESENT_FENCE_TIMEOUT_MS: the CPU wait for a release fence (only when sync files cannot be
+/// imported as semaphores) gives up after this long and the buffer is reused (at worst a torn
+/// frame instead of a hang). Default 2000; 0 waits forever (as before).
+int FenceTimeoutMs() {
+    static const int ms = [] {
+        const char* value = std::getenv("BB_PRESENT_FENCE_TIMEOUT_MS");
+        const long v = value ? std::strtol(value, nullptr, 10) : 2000;
+        return v < 0 ? 2000 : static_cast<int>(std::min<long>(v, 60000));
+    }();
+    return ms;
+}
+
+/// BB_PRESENT_RELEASE_TIMEOUT_MS: when every buffer is at the app and none comes back for this
+/// long, the frame is skipped and the buffers are made again (a new generation: the app drops the
+/// old set). Default 0: wait for the app as before (FIFO pacing holds releases on purpose).
+int ReleaseTimeoutMs() {
+    static const int ms = [] {
+        const char* value = std::getenv("BB_PRESENT_RELEASE_TIMEOUT_MS");
+        const long v = value ? std::strtol(value, nullptr, 10) : 0;
+        return v <= 0 ? 0 : static_cast<int>(std::clamp<long>(v, 250, 60000));
+    }();
+    return ms;
 }
 
 /// Waits (up to timeout_ms) for a sync file to signal. True when signaled.
@@ -104,6 +135,12 @@ void Swapchain::Create(u32 width_, u32 height_) {
         return;
     }
     zero_extent = false;
+    // A creation that failed a moment ago is not retried on every frame (CreateRetryInterval).
+    if (create_failed &&
+        std::chrono::steady_clock::now() - create_failed_at < CreateRetryInterval) {
+        needs_recreation = true;
+        return;
+    }
     Destroy();
     extent = vk::Extent2D{width, height};
     ++generation;
@@ -116,19 +153,37 @@ void Swapchain::Create(u32 width_, u32 height_) {
     buffers.resize(image_count);
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
+    // Lantern Engine F60: a failed creation (out of memory while rotating, a driver refusing the
+    // buffer) is not fatal: the set is dropped, frames are skipped (not presentable) and the
+    // creation is retried after CreateRetryInterval.
+    const auto fail = [&](u32 index, const char* what, const std::string& detail) {
+        LOG_ERROR(Render_Vulkan, "AHB swapchain: {} for buffer {} ({}x{}){}; retrying", what, index,
+                  width, height, detail);
+        Destroy();
+        create_failed = true;
+        create_failed_at = std::chrono::steady_clock::now();
+        needs_recreation = true;
+    };
     for (u32 i = 0; i < image_count; ++i) {
-        CreateBuffer(i);
+        if (const char* error = CreateBuffer(i)) {
+            fail(i, error, "");
+            return;
+        }
         auto [acquired_result, acquired] = device.createSemaphore({});
-        ASSERT_MSG(acquired_result == vk::Result::eSuccess, "Failed to create semaphore: {}",
-                   vk::to_string(acquired_result));
+        if (acquired_result != vk::Result::eSuccess) {
+            fail(i, "creating a semaphore failed", ": " + vk::to_string(acquired_result));
+            return;
+        }
         image_acquired[i] = acquired;
         // The present-ready semaphore is exported as a sync file after its signal is submitted.
         const vk::ExportSemaphoreCreateInfo export_info{
             .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd,
         };
         auto [ready_result, ready] = device.createSemaphore({.pNext = &export_info});
-        ASSERT_MSG(ready_result == vk::Result::eSuccess, "Failed to create exportable semaphore: {}",
-                   vk::to_string(ready_result));
+        if (ready_result != vk::Result::eSuccess) {
+            fail(i, "creating an exportable semaphore failed", ": " + vk::to_string(ready_result));
+            return;
+        }
         present_ready[i] = ready;
         SetObjectName(device, image_acquired[i], "AHB swapchain image_acquired {}", i);
         SetObjectName(device, present_ready[i], "AHB swapchain present_ready {}", i);
@@ -139,11 +194,15 @@ void Swapchain::Create(u32 width_, u32 height_) {
         }
     }
     image_index = 0;
+    if (create_failed) {
+        LOG_INFO(Render_Vulkan, "AHB swapchain: buffers made again after a failed creation");
+        create_failed = false;
+    }
     LOG_INFO(Render_Vulkan, "AHB swapchain: {} buffers {}x{} (generation {}, {})", image_count, width,
              height, generation, client.Connected() ? "app connected" : "no app");
 }
 
-void Swapchain::CreateBuffer(u32 index) {
+const char* Swapchain::CreateBuffer(u32 index) {
     const vk::Device device = instance.GetDevice();
     Buffer& buffer = buffers[index];
 
@@ -155,14 +214,21 @@ void Swapchain::CreateBuffer(u32 index) {
         .usage = AhbUsage,
     };
     const int allocated = AHardwareBuffer_allocate(&desc, &buffer.ahb);
-    ASSERT_MSG(allocated == 0 && buffer.ahb, "AHardwareBuffer_allocate {}x{} failed: {}", width,
-               height, allocated);
+    if (allocated != 0 || !buffer.ahb) {
+        LOG_ERROR(Render_Vulkan, "AHardwareBuffer_allocate {}x{} failed: {}", width, height,
+                  allocated);
+        buffer.ahb = nullptr;
+        return "AHardwareBuffer_allocate failed";
+    }
 
     auto [props_result, props_chain] = device.getAndroidHardwareBufferPropertiesANDROID<
         vk::AndroidHardwareBufferPropertiesANDROID, vk::AndroidHardwareBufferFormatPropertiesANDROID>(
         *buffer.ahb);
-    ASSERT_MSG(props_result == vk::Result::eSuccess,
-               "vkGetAndroidHardwareBufferPropertiesANDROID failed: {}", vk::to_string(props_result));
+    if (props_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "vkGetAndroidHardwareBufferPropertiesANDROID failed: {}",
+                  vk::to_string(props_result));
+        return "reading the AHardwareBuffer's properties failed";
+    }
     const auto& props = props_chain.get<vk::AndroidHardwareBufferPropertiesANDROID>();
     const auto& format_props = props_chain.get<vk::AndroidHardwareBufferFormatPropertiesANDROID>();
     ASSERT_MSG(format_props.format != vk::Format::eUndefined,
@@ -199,8 +265,10 @@ void Swapchain::CreateBuffer(u32 index) {
         .initialLayout = vk::ImageLayout::eUndefined,
     };
     auto [image_result, image] = device.createImage(image_info);
-    ASSERT_MSG(image_result == vk::Result::eSuccess, "Failed to create the AHB image: {}",
-               vk::to_string(image_result));
+    if (image_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Failed to create the AHB image: {}", vk::to_string(image_result));
+        return "creating the image failed";
+    }
     buffer.image = image;
 
     const auto memory_properties = instance.GetPhysicalDevice().getMemoryProperties();
@@ -229,12 +297,17 @@ void Swapchain::CreateBuffer(u32 index) {
         .allocationSize = props.allocationSize,
         .memoryTypeIndex = memory_type,
     });
-    ASSERT_MSG(memory_result == vk::Result::eSuccess, "Failed to import the AHardwareBuffer: {}",
-               vk::to_string(memory_result));
+    if (memory_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Failed to import the AHardwareBuffer: {}",
+                  vk::to_string(memory_result));
+        return "importing the AHardwareBuffer failed";
+    }
     buffer.memory = memory;
     const auto bind_result = device.bindImageMemory(image, memory, 0);
-    ASSERT_MSG(bind_result == vk::Result::eSuccess, "Failed to bind the AHB image: {}",
-               vk::to_string(bind_result));
+    if (bind_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Failed to bind the AHB image: {}", vk::to_string(bind_result));
+        return "binding the image failed";
+    }
 
     auto [view_result, view] = device.createImageView({
         .image = image,
@@ -244,11 +317,15 @@ void Swapchain::CreateBuffer(u32 index) {
                              .levelCount = 1,
                              .layerCount = 1},
     });
-    ASSERT_MSG(view_result == vk::Result::eSuccess, "Failed to create the AHB image view: {}",
-               vk::to_string(view_result));
+    if (view_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Failed to create the AHB image view: {}",
+                  vk::to_string(view_result));
+        return "creating the image view failed";
+    }
     buffer.view = view;
     SetObjectName(device, image, "AHB swapchain image {}", index);
     SetObjectName(device, view, "AHB swapchain view {}", index);
+    return nullptr;
 }
 
 void Swapchain::SetFrameGeneration(u32 lsfg_multiplier) {
@@ -342,14 +419,29 @@ bool Swapchain::AcquireNextImage() {
     // All buffers are at the app: the display is slower than the game. Wait for one.
     const auto wait_start = std::chrono::steady_clock::now();
     bool warned = false;
+    const int release_timeout = ReleaseTimeoutMs();
     while (free_queue.empty()) {
-        const int got = client.WaitRelease(release, 1000);
+        const int got =
+            client.WaitRelease(release, release_timeout ? std::min(release_timeout, 1000) : 1000);
         if (got < 0) {
             PeerGone();
         }
         if (got > 0) {
             HandleRelease(release);
-        } else if (!warned && std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(5)) {
+            continue;
+        }
+        const auto waited = std::chrono::steady_clock::now() - wait_start;
+        // Lantern Engine F60 (BB_PRESENT_RELEASE_TIMEOUT_MS, off by default): a bounded wait. The
+        // frame is skipped and the presenter makes the buffers again (Recreate).
+        if (release_timeout && waited >= std::chrono::milliseconds(release_timeout)) {
+            LOG_WARNING(Render_Vulkan,
+                        "AHB swapchain: no buffer released by the app for {} ms: skipping the "
+                        "frame and making the buffers again",
+                        release_timeout);
+            needs_recreation = true;
+            return false;
+        }
+        if (!warned && waited > std::chrono::seconds(5)) {
             warned = true;
             LOG_WARNING(Render_Vulkan, "AHB swapchain: no buffer released by the app for 5 s");
         }
@@ -385,8 +477,19 @@ void Swapchain::ImportAcquire(u32 index) {
                     vk::to_string(result));
         sync_import_ok = false;
     }
-    // CPU wait: the fence signals when the display is done with the buffer.
+    // CPU wait: the fence signals when the display is done with the buffer. Lantern Engine F60:
+    // bounded (BB_PRESENT_FENCE_TIMEOUT_MS); a fence that never signals costs a torn frame, not a
+    // hang.
+    const int timeout = FenceTimeoutMs();
+    const auto wait_start = std::chrono::steady_clock::now();
     while (!WaitSyncFile(fd, 1000)) {
+        if (timeout && std::chrono::steady_clock::now() - wait_start >=
+                           std::chrono::milliseconds(timeout)) {
+            LOG_WARNING(Render_Vulkan,
+                        "AHB swapchain: release fence of buffer {} pending for {} ms: reusing it",
+                        index, timeout);
+            break;
+        }
         LOG_WARNING(Render_Vulkan, "AHB swapchain: release fence of buffer {} still pending", index);
     }
     close(fd);
@@ -408,7 +511,10 @@ int Swapchain::ExportPresentReady() {
                       vk::to_string(result));
         }
         const auto idle = instance.GetDevice().waitIdle();
-        ASSERT_MSG(idle == vk::Result::eSuccess, "waitIdle failed: {}", vk::to_string(idle));
+        if (idle != vk::Result::eSuccess) {
+            // Lantern Engine F60: not fatal here; a lost device stops at the next submission.
+            LOG_ERROR(Render_Vulkan, "waitIdle failed: {}", vk::to_string(idle));
+        }
         return -1;
     }
     return fd; // -1 is possible too: the semaphore was already signaled
