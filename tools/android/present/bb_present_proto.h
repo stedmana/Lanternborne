@@ -59,6 +59,13 @@
  *
  * Version 3 added MODE. The app and the game must be the same version: HELLO with another one is
  * refused and logged on both sides.
+ *
+ * BB_PRESENT_FLAG_HDR10 (HELLO only; Lantern Engine S1-F92, the game's BB_HDR=1): the game asks to
+ * send HDR10 frames (BT.2020 primaries, PQ; RGBA 10:10:10:2 buffers). The app answers it only when
+ * it can tag the buffers with that dataspace (ASurfaceTransaction_setBufferDataSpace, API 29); then
+ * every frame of the connection is shown as BT2020_PQ. An app that does not know the flag masks it
+ * out of its answer (BB_PRESENT_FLAGS_KNOWN), and the game sends SDR frames as before, so the
+ * protocol version stays 3. The formats of the buffers are always the ones BUFFER/RESET name.
  */
 #ifndef BB_PRESENT_PROTO_H
 #define BB_PRESENT_PROTO_H
@@ -76,7 +83,8 @@
 
 /* HELLO flags. */
 #define BB_PRESENT_FLAG_FIFO 0x1u /* show every frame for at least one refresh, in order (VSync) */
-#define BB_PRESENT_FLAGS_KNOWN BB_PRESENT_FLAG_FIFO
+#define BB_PRESENT_FLAG_HDR10 0x2u /* HDR10 frames: the app tags every buffer BT2020_PQ (HELLO only) */
+#define BB_PRESENT_FLAGS_KNOWN (BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_HDR10)
 
 enum bb_present_type {
     BB_PRESENT_HELLO = 1,

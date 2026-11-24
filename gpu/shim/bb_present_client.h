@@ -35,8 +35,11 @@ public:
 
     /// Connects to BB_PRESENT_SOCKET (retries for a while: the app may be a moment late), says HELLO
     /// (with the presentation mode: `fifo`) and checks the app's version. Returns false (logged)
-    /// when there is no app to talk to.
-    bool Connect(u32 width, u32 height, u32 format, u32 count, bool fifo);
+    /// when there is no app to talk to. `hdr10` asks for HDR10 frames (BB_PRESENT_FLAG_HDR10,
+    /// Lantern S1-F92); Hdr10() says whether the app accepted.
+    bool Connect(u32 width, u32 height, u32 format, u32 count, bool fifo, bool hdr10 = false);
+    /// The app shows this connection's frames as HDR10 (BT.2020, PQ).
+    bool Hdr10() const { return hdr10_mode; }
     /// Changes the presentation mode of the connection (BB_PRESENT_MODE) when it differs from the
     /// current one; the app follows at once. False: the message could not be sent.
     bool SetFifo(bool fifo);
@@ -64,6 +67,7 @@ private:
     std::mutex send_mutex; ///< a BUFFER message and its buffer go out as one pair
     u32 hello_count{};
     bool fifo_mode{false}; ///< the mode the app was last told (HELLO or MODE)
+    bool hdr10_mode{false}; ///< the app accepted BB_PRESENT_FLAG_HDR10 in its HELLO answer
 };
 
 } // namespace BbPresent

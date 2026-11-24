@@ -114,6 +114,10 @@ public:
     bool GetHDR() const {
         return needs_hdr;
     }
+    /// bbport (Lantern S1-F92): the Bionic swapchain's HDR10 expand output; not on this one.
+    bool OutputHdr10() const {
+        return false;
+    }
 
 private:
     /// Selects the best available swapchain image format

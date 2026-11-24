@@ -38,7 +38,7 @@ bool Client::VsyncRequested() {
     return value && std::strtol(value, nullptr, 10) != 0;
 }
 
-bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
+bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo, bool hdr10) {
     const char* path = SocketPath();
     if (!path) {
         return false;
@@ -84,7 +84,8 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
     hello.height = height;
     hello.format = format;
     hello.count = count;
-    hello.flags = fifo ? BB_PRESENT_FLAG_FIFO : 0;
+    hello.flags = (fifo ? BB_PRESENT_FLAG_FIFO : 0) | (hdr10 ? BB_PRESENT_FLAG_HDR10 : 0);
+    hdr10_mode = false;
     if (!SendRaw(&hello, -1)) {
         Disconnect();
         return false;
@@ -114,6 +115,12 @@ bool Client::Connect(u32 width, u32 height, u32 format, u32 count, bool fifo) {
                     hello.flags, answer.flags);
     }
     fifo_mode = fifo;
+    // bbport (Lantern S1-F92): an app without the HDR10 flag masks it out of its answer.
+    hdr10_mode = hdr10 && (answer.flags & BB_PRESENT_FLAG_HDR10) != 0;
+    if (hdr10) {
+        std::printf("Present: HDR10 frames %s\n",
+                    hdr10_mode ? "accepted by the app" : "not accepted by the app: SDR frames");
+    }
     std::printf("Present: connected to the app (protocol %u), %u buffers %ux%u, %s\n", answer.version,
                 count, width, height,
                 (answer.flags & BB_PRESENT_FLAG_FIFO) ? "VSync on (every frame shown for a refresh)"

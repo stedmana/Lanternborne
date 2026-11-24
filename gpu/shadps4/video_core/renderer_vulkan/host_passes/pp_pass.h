@@ -18,7 +18,13 @@ public:
         float gamma = 1.0f;
         u32 hdr = 0;
         u32 srgb_input = 0;
+        // bbport (Lantern S1-F92): HDR10 output (post_process.frag); the levels in nits.
+        u32 hdr10 = 0;
+        float paper_white = 200.0f;
+        float peak = 1000.0f;
+        float boost = 0.25f;
     };
+    static_assert(sizeof(Settings) == 28, "post_process.frag's push constant block");
 
     void Create(vk::Device device, vk::Format surface_format);
 

@@ -89,13 +89,19 @@ static struct {
     int (*prev_release_fence)(ASurfaceTransactionStats*, ASurfaceControl*);
     void (*get_controls)(ASurfaceTransactionStats*, ASurfaceControl***, size_t*);
     void (*release_controls)(ASurfaceControl**);
+    /* API 29, optional: HDR10 frames (BB_PRESENT_FLAG_HDR10). The ADataSpace enum is an int. */
+    void (*set_dataspace)(ASurfaceTransaction*, ASurfaceControl*, int32_t);
     int ok;
 } api;
+
+/* ADATASPACE_BT2020_PQ (android/data_space.h): STANDARD_BT2020 | TRANSFER_ST2084 | RANGE_FULL. */
+#define BBP_DATASPACE_BT2020_PQ 163971072
 
 static void load_api(void) {
     void* lib = dlopen("libandroid.so", RTLD_NOW);
     if (!lib) return;
     *(void**)&api.set_on_commit = dlsym(lib, "ASurfaceTransaction_setOnCommit"); /* optional */
+    *(void**)&api.set_dataspace = dlsym(lib, "ASurfaceTransaction_setBufferDataSpace"); /* optional */
 #define SYM(field, name) if (!(*(void**)&api.field = dlsym(lib, name))) return
     SYM(create_from_window, "ASurfaceControl_createFromWindow");
     SYM(release, "ASurfaceControl_release");
@@ -134,6 +140,9 @@ static struct {
      * outstanding. inflight is the id (txn_seq) of the newest transaction not yet completed, 0 none;
      * on_complete of an older one (after a surface loss, say) does not clear it. */
     int fifo;
+    /* HDR10 frames (the connection's HELLO asked for BB_PRESENT_FLAG_HDR10 and the API has the dataspace call):
+     * every transaction tags its buffer BT2020_PQ. */
+    int hdr10;
     /* The app asks for no display work (an online game while the app is in the background or the screen is off: the
      * game must keep running, never block on a frame that nobody shows). Frames are released at once, paced. */
     int hold;
@@ -295,6 +304,7 @@ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint
     }
     ASurfaceTransaction* t = api.txn_create();
     api.set_buffer(t, S.sc, S.bufs[index], acquire_fd); /* takes the fd */
+    if (S.hdr10) api.set_dataspace(t, S.sc, BBP_DATASPACE_BT2020_PQ);
     api.set_geometry(t, S.sc, &src, &dst, 0);
     api.set_transparency(t, S.sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     api.set_visibility(t, S.sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
@@ -481,9 +491,13 @@ static void serve(int fd) {
             S.fifo = (m.flags & BB_PRESENT_FLAG_FIFO) != 0;
             LOGI("presentation: %s", S.fifo ? "FIFO (VSync on)" : "newest frame (VSync off)");
             if (S.fifo) warn_fifo_without_commit();
+            S.hdr10 = (m.flags & BB_PRESENT_FLAG_HDR10) != 0 && api.set_dataspace != NULL;
+            if (m.flags & BB_PRESENT_FLAG_HDR10)
+                LOGI("HDR10 frames: %s", S.hdr10 ? "on (BT2020_PQ)" : "refused (no ASurfaceTransaction_setBufferDataSpace)");
             bb_present_msg a = bb_present_make(BB_PRESENT_HELLO);
             a.generation = m.generation;
             a.flags = m.flags & BB_PRESENT_FLAGS_KNOWN; /* what the app will do */
+            if (!S.hdr10) a.flags &= ~BB_PRESENT_FLAG_HDR10;
             stop = bb_present_send(fd, &a, -1) != 0;
             break;
         }
