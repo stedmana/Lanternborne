@@ -517,8 +517,10 @@ if [ "${1:-game}" = game ]; then
         # A texture pack at the game's own 1080p scene: the heaps without the scene patch.
         patch_args="$patch_args --patches $parts/$heap_part"
     fi
+    # messenger_skins, all_languages, old_hunters_edition: Lantern Engine's small unlocks (off unless set to 1).
     for key in effect_chromatic_aberration effect_dof effect_motion_blur effect_ssao \
-               effect_game_aa effect_dynamic_shadows effect_ssr skip_intro debug_camera debug_menu model_lod; do
+               effect_game_aa effect_dynamic_shadows effect_ssr skip_intro debug_camera debug_menu model_lod \
+               messenger_skins all_languages old_hunters_edition; do
         value=$(setting "$key")
         [ -f "$parts/$key=$value.bin" ] && patch_args="$patch_args --patches $parts/$key=$value.bin"
     done
@@ -545,10 +547,11 @@ if [ "${1:-game}" = game ]; then
         if [ "${BB_ONLINE:-0}" = 1 ]; then
             # Online play: cheats off (the app's Cheats menu shows "Off while playing online"); the player's choice stays in
             # bbport.ini and applies again at the next offline start.
-            printf '00\n' > "$BB_CHEATS_FILE"
+            printf '000\n' > "$BB_CHEATS_FILE"
         else
-            printf '%s%s\n' "$([ "$(setting cheat_health)" = 1 ] && echo 1 || echo 0)" \
-                "$([ "$(setting cheat_items)" = 1 ] && echo 1 || echo 0)" > "$BB_CHEATS_FILE"
+            printf '%s%s%s\n' "$([ "$(setting cheat_health)" = 1 ] && echo 1 || echo 0)" \
+                "$([ "$(setting cheat_items)" = 1 ] && echo 1 || echo 0)" \
+                "$([ "$(setting cheat_keep_echoes)" = 1 ] && echo 1 || echo 0)" > "$BB_CHEATS_FILE"
         fi
     fi
 fi

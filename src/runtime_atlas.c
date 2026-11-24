@@ -14,7 +14,9 @@
  *    0 u32 magic 0x54414242 ("BBAT")      4 u32 version = 1
  *    8 u32 seq (odd while being written)  12 u32 valid (position valid)
  *   16 f32 x   20 f32 y   24 f32 z   28 f32 yaw   32 u32 block
- *   36 u32 menu_open   40 u32 tick   44 u32 flags_gen   48 u32 flag_count   52..63 reserved
+ *   36 u32 menu_open   40 u32 tick   44 u32 flags_gen   48 u32 flag_count
+ *   52 i32 boss (the first boss on the boss gauge, its id; 0 none)   56 u16 level (0: unknown)   58 u16 insight
+ *   60 u32 Blood Echoes   (52..63: the game status of Lantern Engine's game_status.cpp; zero in older files)
  *   64.. i8 flags[min(flag_count, 8128)]: -1 unreadable, 0 off, 1 on, in request order */
 #define _GNU_SOURCE
 #include "runtime.h"
@@ -62,7 +64,7 @@ static uint64_t le64(const unsigned char *p) { uint64_t v; memcpy(&v, p, 8); ret
 
 /* The image: eboot offsets of the 1.09 build. */
 static uintptr_t base;
-static uintptr_t world_slot, menu_slot, flag_slot;
+static uintptr_t world_slot, menu_slot, flag_slot, game_data_slot, gauge_slot;
 static int flags_supported;
 
 static int guard(uint64_t size, uint64_t at, const unsigned char *bytes, size_t n) {
@@ -77,10 +79,13 @@ static const unsigned char menu_guard[] = {0x48,0x8b,0x05,0xd6,0x6f,0xdf,0x03,0x
 static const unsigned char focus_guard[] = {0x8b,0x8b,0xe8,0x0a,0,0,0x85,0xc9,0x79,0x06,0x8b,0x8b,0xe4,0x0a,0,0};
 static const unsigned char flag_guard[] = {0x53,0x49,0x89,0xd0,0x8b,0x4f,0x1c,0x31,0xd2,0x89,0xf0,0xf7,0xf1,0x41,0x89,0xc2,0x44,0x0f,0xaf,0xd1,0x48,0x8b,0x5f,0x38};
 
+static const unsigned char gauge_load_guard[] = {0x4c,0x8b,0x3d,0x2d,0x39,0x24,0x04};
+static const unsigned char gauge_store_guard[] = {0x48,0x63,0xcb,0x8b,0x40,0x08,0x48,0x8d,0x0c,0x89,0x41,0x89,0x84,0x8f,0x5c,0x16,0,0};
+
 /* 1 when the position reader is usable (the image is the supported executable). */
 static int bind_image(void *image, uint64_t size) {
     base = (uintptr_t)image;
-    world_slot = menu_slot = flag_slot = 0;
+    world_slot = menu_slot = flag_slot = game_data_slot = gauge_slot = 0;
     flags_supported = 0;
     if (!image || size < 0x553e880) return 0;
     if (!guard(size, 0x18db3c0, build_guard, sizeof(build_guard))) return 0;
@@ -92,6 +97,13 @@ static int bind_image(void *image, uint64_t size) {
         flags_supported = 1;
         flag_slot = base + 0x553b100;
     }
+    /* Lantern Engine game_status.cpp / engine_state.cpp: GameDataMan (its player record at +8) and the boss gauge (the
+     * menu manager's +0x1658, three slots of 0x14: the id, then the target, -1 when empty), guarded by the gauge's load
+     * and store in SetBossGauge. */
+    game_data_slot = base + 0x553b130;
+    if (size > 0x5562880 && guard(size, 0x131ef44, gauge_load_guard, sizeof(gauge_load_guard)) &&
+        guard(size, 0x131ef59, gauge_store_guard, sizeof(gauge_store_guard)))
+        gauge_slot = base + 0x5562878;
     return 1;
 }
 
@@ -123,6 +135,30 @@ static int read_menu_open(void) {
     uint32_t value = 0;
     if (!menu || !read_mem(menu + 0x54, &value, sizeof(value))) return 0;
     return value == 2;
+}
+
+/* The game status (Lantern Engine game_status.cpp): the player record's insight (+0x84), level (+0x90) and Blood
+ * Echoes (+0x94), and the first boss on the gauge. Zero when unreadable. */
+typedef struct { int32_t boss; uint16_t level, insight; uint32_t echoes; } Status;
+static void read_status(Status *out) {
+    memset(out, 0, sizeof(*out));
+    const uintptr_t man = game_data_slot ? ptr(game_data_slot) : 0, record = man ? ptr(man + 8) : 0;
+    unsigned char r[0x18]; /* record + 0x84 .. + 0x98 */
+    if (record && read_mem(record + 0x84, r, sizeof(r))) {
+        const int32_t insight = (int32_t)le32(r), level = (int32_t)le32(r + 0xc), echoes = (int32_t)le32(r + 0x10);
+        if (level >= 1 && level <= 999 && insight >= 0 && insight <= 999 && echoes >= 0) {
+            out->level = (uint16_t)level; out->insight = (uint16_t)insight; out->echoes = (uint32_t)echoes;
+        }
+    }
+    const uintptr_t gauge = gauge_slot ? ptr(gauge_slot) : 0;
+    if (gauge < 0x10000) return;
+    for (int i = 0; i < 3; ++i) {
+        int32_t slot[2]; /* id, target */
+        if (read_mem(gauge + 0x1658 + (uintptr_t)i * 0x14, slot, sizeof(slot)) && slot[1] != -1 && slot[0] > 0) {
+            out->boss = slot[0];
+            return;
+        }
+    }
 }
 
 /* The app's flag request. */
@@ -250,7 +286,7 @@ static unsigned char *map;
 static uint32_t file_seq, publish_tick;
 static void put32(unsigned at, uint32_t v) { __atomic_store_n((uint32_t *)(map + at), v, __ATOMIC_RELAXED); }
 static void putf(unsigned at, float v) { uint32_t u; memcpy(&u, &v, 4); put32(at, u); }
-static void publish(const Position *p, int menu_open) {
+static void publish(const Position *p, int menu_open, const Status *s) {
     const uint32_t n = flag_count < MaxFlags ? flag_count : MaxFlags;
     __atomic_store_n((uint32_t *)(map + 8), file_seq + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -261,6 +297,9 @@ static void publish(const Position *p, int menu_open) {
     put32(40, ++publish_tick);
     put32(44, request_gen);
     put32(48, n);
+    put32(52, (uint32_t)s->boss);
+    put32(56, (uint32_t)s->level | (uint32_t)s->insight << 16);
+    put32(60, s->echoes);
     memcpy(map + FlagsAt, flag_values, n);
     __atomic_store_n((uint32_t *)(map + 8), file_seq + 2, __ATOMIC_RELEASE);
     file_seq += 2;
@@ -298,9 +337,11 @@ static void *atlas_thread(void *argument) {
     if (!bind_image(args.image, args.size)) {
         /* The fingerprint does not match: no position, every flag unreadable, and the thread ends. */
         Position none;
+        Status no_status;
         memset(&none, 0, sizeof(none));
+        memset(&no_status, 0, sizeof(no_status));
         memset(flag_values, 0xff, sizeof(flag_values));
-        publish(&none, 0);
+        publish(&none, 0, &no_status);
         puts("Atlas: executable layout mismatch; position and flags disabled");
         fflush(stdout);
         return NULL;
@@ -311,13 +352,16 @@ static void *atlas_thread(void *argument) {
     fflush(stdout);
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
+    Status status;
+    memset(&status, 0, sizeof(status));
     for (uint32_t tick = 0;; ++tick) {
         Position p;
         read_position(&p);
         int refresh = tick % FlagEvery == 0;
         if (tick % ReloadEvery == 0 && tick && reload_request(args.flags_file, &seen, 0)) refresh = 1;
         if (refresh) read_flags();
-        publish(&p, read_menu_open());
+        if (tick % FlagEvery == 0) read_status(&status);
+        publish(&p, read_menu_open(), &status);
         next_tick(&next);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);

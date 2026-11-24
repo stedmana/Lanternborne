@@ -8,8 +8,10 @@ passes the loader the files bbport.ini selects (the loader applies them in order
 fps=uncap.bin: the frame rate patches for any limit above the game's 30.
 """
 import argparse
+import json
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -122,6 +124,38 @@ def item_use_writes(text):
     return out
 
 
+# Lantern Engine (S5-34, start/patches.cpp CheckedPatches): every write of a patch is checked against the 1.09 eboot's
+# bytes before it goes into a part: patches/Bloodborne-1.09-sites.json holds, per patch name, the CRC-32 of the original
+# bytes under each of its writes, in the order of its lines (made from the 1.09 eboot; the entries Lantern Engine's XML
+# has line for line match its own table). A patch whose sites hold other bytes stops the build: a part is never made
+# from a patch that would land on the wrong code. Names without an entry are not checked.
+def original_bytes(elf, offset, size):
+    phoff, = struct.unpack_from('<Q', elf, 0x20)
+    phentsize, phnum = struct.unpack_from('<HH', elf, 0x36)
+    for i in range(phnum):
+        kind, _, file_offset, vaddr, _, filesz, memsz, _ = struct.unpack_from('<IIQQQQQQ', elf, phoff + i * phentsize)
+        if kind == 1 and vaddr <= offset and offset + size <= vaddr + memsz:
+            start = offset - vaddr
+            data = elf[file_offset + start:file_offset + min(filesz, start + size)] if start < filesz else b''
+            return bytes(data) + bytes(size - len(data))
+    return None
+
+
+def check_sites(sites, elf, xml, names, app_version, segments):
+    for name in names:
+        if name not in sites:
+            continue
+        writes = patches.compile_patches(xml, [name], app_version, segments)
+        expected = sites[name]
+        if len(expected) != len(writes):
+            raise SystemExit(f'patch sites: "{name}" has {len(writes)} writes, the sites table {len(expected)}')
+        for (offset, data), crc in zip(writes, expected):
+            original = original_bytes(elf, offset, len(data))
+            if original is None or zlib.crc32(original) & 0xffffffff != crc:
+                raise SystemExit(f'patch sites: "{name}" at image offset {offset:#x} does not hold the 1.09 bytes '
+                                 '(not the 1.09 eboot, or the patch changed without its sites)')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='directory for the patch files')
@@ -129,40 +163,44 @@ def main():
     parser.add_argument('--xml', type=Path, default=ROOT / 'patches/Bloodborne.xml')
     parser.add_argument('--app-version', default='01.09')
     args = parser.parse_args()
-    segments = patches.eboot_segments(args.eboot.read_bytes())
+    elf = args.eboot.read_bytes()
+    segments = patches.eboot_segments(elf)
+    sites_path = args.xml.parent / 'Bloodborne-1.09-sites.json'
+    sites = json.loads(sites_path.read_text()) if sites_path.is_file() else {}
+
+    def compile_checked(names):
+        check_sites(sites, elf, args.xml, names, args.app_version, segments)
+        return patches.compile_patches(args.xml, names, args.app_version, segments)
+
     args.out.mkdir(parents=True, exist_ok=True)
     count = 0
     for key, choices in patches.EFFECTS.items():
         for value, name in (('0', choices[0]), ('1', choices[1])):
-            write(args.out / f'{key}={value}.bin',
-                  patches.compile_patches(args.xml, [name], args.app_version, segments) if name else [])
+            write(args.out / f'{key}={value}.bin', compile_checked([name]) if name else [])
             count += 1
     for value, name in patches.MODEL_LOD.items():
-        write(args.out / f'model_lod={value}.bin',
-              patches.compile_patches(args.xml, [name], args.app_version, segments))
+        write(args.out / f'model_lod={value}.bin', compile_checked([name]))
         count += 1
     # The delta-time patch with the sprint fix (patches.FPS_PRESETS['uncap']), the frame rate before the
     # hooks (gpu/shim/bbport_frame_rate.cpp): run-bionic.sh gives it to bb-probe only as --fallback-patches
     # (the hooks did not install) or with BB_FRAME_HOOKS=0; the present thread limits the rate
     # (BB_FPS_LIMIT).
-    write(args.out / 'fps=uncap.bin',
-          patches.compile_patches(args.xml, patches.FPS_PRESETS['uncap'], args.app_version, segments))
+    write(args.out / 'fps=uncap.bin', compile_checked(patches.FPS_PRESETS['uncap']))
     count += 1
     # The title screen straight to the main menu, offline (only with skip_network_choice=1; off by default since 1.2.0).
-    write(args.out / 'skip_network_choice=1.bin',
-          patches.compile_patches(args.xml, [patches.SKIP_NETWORK_CHOICE], args.app_version, segments))
+    write(args.out / 'skip_network_choice=1.bin', compile_checked([patches.SKIP_NETWORK_CHOICE]))
     count += 1
     text = args.eboot.read_bytes()[0x4000:0x4000 + 0x50d96dc]  # the code segment (offset 0x4000, vaddr 0)
     write(args.out / 'cheats.bin', cheat_writes(text))
     count += 1
     # The GX per-frame command heaps 256 KiB -> 1 MiB (upstream bloodborne_pc #162, PR #224): a full
     # heap returned NULL to code that writes through it unchecked (a guest fault at 0x2199310).
-    write(args.out / 'gx-heap.bin',
-          patches.compile_patches(args.xml, ['Larger GX Per-Frame Command Heap'], args.app_version, segments))
+    write(args.out / 'gx-heap.bin', compile_checked(['Larger GX Per-Frame Command Heap']))
     count += 1
+    check_sites(sites, elf, args.xml, [patches.RESOLUTION_TEMPLATE], args.app_version, segments)
     write(args.out / 'res-scene.bin',
           patches.resolution_writes(args.xml, SCENE_TEMPLATE, args.app_version, segments))
-    heap_writes = patches.compile_patches(args.xml, ['Increased Graphics Heap Sizes'], args.app_version, segments)
+    heap_writes = compile_checked(['Increased Graphics Heap Sizes'])
     write(args.out / 'graphics-heap.bin', heap_writes)
     # Lantern Engine (S5-40, start/game_heaps.h): the same two heap-table words (bits 16..31 of the
     # graphics private heap and of heap B, 0x4736dd8 / +8), written as data with sizes between the
@@ -174,6 +212,14 @@ def main():
     write(args.out / 'graphics-heap=mid.bin',
           [(offset, struct.pack('<H', mid[i])) for i, (offset, _) in enumerate(sorted(heap_writes))])
     count += 3
+    # Lantern Engine's small unlocks (S5-42), each an optional part (off unless bbport.ini asks, run-bionic.sh): the
+    # hidden pre-order messenger skins, every text and voice language (online too; Lantern's verified byte set), and The
+    # Old Hunters edition (the package edition reads as 1, Lantern's BB_DLC=1).
+    for key, name in (('messenger_skins', 'Enable Extra Messenger Skins'),
+                      ('all_languages', 'Unlock All Languages (Works Online)'),
+                      ('old_hunters_edition', 'The Old Hunters Edition')):
+        write(args.out / f'{key}=1.bin', compile_checked([name]))
+        count += 1
     print(f'{count} patch files in {args.out}')
 
 

@@ -178,7 +178,8 @@ final class SettingsDefaults {
         // The cheats follow cheats.state while the game runs (run-bionic.sh writes it at start too).
         Map<String,String> now=values(out);
         List<String> state=new ArrayList<>();
-        state.add(("1".equals(now.get("cheat_health")) ? "1" : "0")+("1".equals(now.get("cheat_items")) ? "1" : "0"));
+        state.add(("1".equals(now.get("cheat_health")) ? "1" : "0")+("1".equals(now.get("cheat_items")) ? "1" : "0")
+            +("1".equals(now.get("cheat_keep_echoes")) ? "1" : "0"));
         write(new File(base,"cheats.state"),state);
         List<String> mark=new ArrayList<>(); mark.add(String.valueOf(REVISION));
         write(marker,mark);

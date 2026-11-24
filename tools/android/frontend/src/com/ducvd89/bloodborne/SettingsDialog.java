@@ -109,6 +109,15 @@ final class SettingsDialog {
             +"another area swapped in). Only with the 1.09 files: a mod that changes them takes their place.","1"},
         {"jump_button","Jump on its own button","L3 jumps and the dodge button always dodges (the game's action script). "
             +"Handy on the touch controls. A mod that changes the action script takes its place.","0"},
+        // Lantern Engine's input.cpp (bbport_lantern_hooks_visual.cpp): the 0.4 s hold before a sprint, a data write at start.
+        {"sprint_at_once","Sprint at once","Holding the dodge button sprints straight away instead of after the game's short wait "
+            +"(from Lantern Engine).","0"},
+        // Lantern Engine's small unlocks (S5-42): patch parts made from its verified byte sets (build_patch_parts.py).
+        {"messenger_skins","Extra messenger skins","The hidden pre-order messenger skins are offered in the Hunter's Dream "
+            +"(they are in the game's own files; from Lantern Engine).","0"},
+        {"all_languages","All languages","Every text and voice language can be chosen, online too (from Lantern Engine).","0"},
+        {"old_hunters_edition","The Old Hunters edition","The game reads its edition as The Old Hunters edition. Only with "
+            +"The Old Hunters installed (from Lantern Engine).","0"},
     };
     /** Lamp2Lamp by Disschorde (ContentFixes): lamp2lamp=0 off, 1 warps between lamps, 2 also warps to bosses. */
     private static final String[] LAMP2LAMP_VALUES={"0","1","2"};
@@ -118,6 +127,10 @@ final class SettingsDialog {
         {"cheat_health","Infinite health","Your HP refills to full every frame","0"},
         {"cheat_items","Infinite blood vials and items","Using a blood vial, bullet or other item leaves its count as it was "
             +"(items moved to storage or given away stay too)","0"},
+        // Lantern Engine's KeepEchoes (bbport_lantern_hooks_visual.cpp): a native hook slot, so it needs a libbbaot.so from a
+        // Rebuild Tool with that slot; with an older one the switch does nothing.
+        {"cheat_keep_echoes","Keep Blood Echoes on death","Dying leaves your Blood Echoes with you instead of in a bloodstain "
+            +"(needs native code rebuilt with a Rebuild Tool that has this slot)","0"},
     };
     private static final String[] UPSCALER_VALUES={"off","fsr3","gsr2"};
     private static final String[] UPSCALER_NAMES={"Off","FSR 3.1",
@@ -174,9 +187,39 @@ final class SettingsDialog {
     private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
 
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
+    /** Lantern Engine's picture, shadow and camera options (bbport_lantern_hooks_visual.cpp, read at start): {key, heading, the
+     *  game's own value, "value=name" ...}. They are native hook slots: they need a libbbaot.so from a Rebuild Tool that has
+     *  them, else the game stays as it is. Every default is the game's own. */
+    private static final String[][] LANTERN_CHOICES={
+        {"sun_shadow_resolution","Sun shadow map","0","-1=Low (1024, lighter on the GPU)","0=Game default (2048)"},
+        {"local_shadow_resolution","Lamp and spotlight shadow maps","0","-1=Low (half size)","0=Game default",
+            "1=High (more GPU memory)","2=Very high (much more GPU memory)"},
+        {"post_bloom","Bloom and glare","1","0=Off","0.5=Half","1=Game default","1.5=Stronger"},
+        {"post_saturation","Colour saturation","1","0.8=Muted","1=Game default","1.2=Vivid"},
+        {"post_contrast","Contrast","1","0.9=Softer","1=Game default","1.1=Stronger"},
+        {"post_vignette","Vignette (darker screen edges)","1","0=Off","1=Game default (on)"},
+        {"ao_strength","Ambient occlusion strength","1","0.5=Lighter","1=Game default","1.5=Stronger"},
+        {"fog_density","Fog density","1","0.5=Thin","0.75=Lighter","1=Game default","1.5=Thicker"},
+        {"camera_distance","Camera distance","1","0.85=Closer","1=Game default","1.25=Farther","1.5=Far"},
+        {"camera_height","Camera height","1","1=Game default","1.25=Higher"},
+        {"camera_fov","Camera field of view","1","0.9=Narrower","1=Game default","1.1=Wider","1.2=Widest"},
+    };
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
         MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
+        MISSING.put("sprint_at_once","0"); MISSING.put("messenger_skins","0"); MISSING.put("all_languages","0");
+        MISSING.put("old_hunters_edition","0");
+        for (String[] c:LANTERN_CHOICES) MISSING.put(c[0],c[2]);
+    }
+    /** The choice of a LANTERN_CHOICES row that holds `value` (compared as numbers: "1.00" is "1"), else the game's own. */
+    private static int lanternIndex(String[] row,String value) {
+        int game=0;
+        for (int i=3;i<row.length;++i) {
+            String v=row[i].substring(0,row[i].indexOf('='));
+            if (v.equals(row[2])) game=i-3;
+            if (Math.abs(floatOr(v,Float.NaN)-floatOr(value,Float.NaN))<0.001f) return i-3;
+        }
+        return game;
     }
 
     private final Activity activity;
@@ -469,6 +512,20 @@ final class SettingsDialog {
             +"2x or 4x is a good trade on a phone. Applies at the next start.");
         box.addView(anisoNote);
 
+        heading(box,"Picture, shadows and camera (Lantern Engine)");
+        TextView lanternNote=new TextView(activity); lanternNote.setTextSize(13); lanternNote.setAlpha(0.7f);
+        lanternNote.setText("These need the native code rebuilt with a Rebuild Tool that has their hook slots (Menu \u2192 Native CPU); "
+            +"with older native code the game stays as it is. They apply at the next start.");
+        box.addView(lanternNote);
+        final RadioGroup[] lantern=new RadioGroup[LANTERN_CHOICES.length];
+        for (int i=0;i<LANTERN_CHOICES.length;++i) {
+            String[] row=LANTERN_CHOICES[i];
+            TextView t=new TextView(activity); t.setText(row[1]); t.setTextSize(14); t.setPadding(0,dp(8),0,0); box.addView(t);
+            String[] names=new String[row.length-3];
+            for (int k=3;k<row.length;++k) names[k-3]=row[k].substring(row[k].indexOf('=')+1);
+            lantern[i]=choices(box,names,lanternIndex(row,get(row[0],row[2])));
+        }
+
         // ---- the look presets' buttons (the choices above exist now) ----
         final java.util.function.Consumer<Map<String,String>> setLook=look -> {
             for (Map.Entry<String,String> e:look.entrySet()) {
@@ -550,6 +607,11 @@ final class SettingsDialog {
                 changed.put("shadow_distance",SHADOW_VALUES[Math.max(0,checkedIndex(shadows))]);
                 changed.put("texture_quality",TEXTURE_VALUES[Math.max(0,checkedIndex(textures))]);
                 changed.put("anisotropy",ANISO_VALUES[Math.max(0,checkedIndex(aniso))]);
+                for (int i=0;i<LANTERN_CHOICES.length;++i) {
+                    String[] row=LANTERN_CHOICES[i];
+                    int pick=checkedIndex(lantern[i]);
+                    changed.put(row[0],pick<0 ? row[2] : row[pick+3].substring(0,row[pick+3].indexOf('=')));
+                }
                 keepLooks(lookChosen[0],backChosen[0]);
                 apply(changed);
             }).show();
@@ -678,15 +740,16 @@ final class SettingsDialog {
                 for (int i=0;i<CHEATS.length;++i) changed.put(CHEATS[i][0],toggles[i].isChecked() ? "1" : "0");
                 // The running game follows cheats.state (probe.c reads it): no restart.
                 boolean ok=save(changed) && writeCheatState(new File(file.getParentFile(),"cheats.state"),
-                    toggles[0].isChecked(),toggles[1].isChecked());
+                    toggles[0].isChecked(),toggles[1].isChecked(),toggles[2].isChecked());
                 android.widget.Toast.makeText(activity,ok ? "Cheats applied" : "The cheats could not be saved",
                     android.widget.Toast.LENGTH_SHORT).show();
             }).show();
     }
 
-    /** "10": infinite health on, items off (run-bionic.sh's BB_CHEATS_FILE), written whole and synced, then renamed. */
-    private static boolean writeCheatState(File state,boolean health,boolean items) {
-        try { SafeWrite.write(state,(health ? "1" : "0")+(items ? "1" : "0")+"\n"); }
+    /** "100": infinite health on, items off, keep echoes off (run-bionic.sh's BB_CHEATS_FILE), written whole and synced,
+     *  then renamed. */
+    private static boolean writeCheatState(File state,boolean health,boolean items,boolean echoes) {
+        try { SafeWrite.write(state,(health ? "1" : "0")+(items ? "1" : "0")+(echoes ? "1" : "0")+"\n"); }
         catch (Exception ex) { android.util.Log.e("Bloodborne","cheats: "+ex); return false; }
         return true;
     }
