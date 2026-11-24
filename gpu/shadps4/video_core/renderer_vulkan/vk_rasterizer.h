@@ -727,6 +727,16 @@ private:
             return newest;
         }
     };
+    /// bbport (Lantern Engine, BB_READ_FILTER=1, default off): stage A lists packet reads in
+    /// pending_reads only for 64 KiB granules a guest wait (WaitForPendingReads) has touched
+    /// before; the first wait on a granule drains fully. The fault tables (NoteFaultRead) still
+    /// list every read.
+    static constexpr u32 WaitedGranuleShift = 16;
+    static constexpr u64 WaitedScanLimit = 4096;
+    static bool ReadTrackingFiltered();
+    bool WaitedOnBefore(VAddr address, u64 size) const;
+    bool NoteWaitedOn(VAddr address, u64 size);
+    std::array<u64, 1u << 16> waited_on{};
     PendingReads pending_reads;
     PendingReads pending_write_table; ///< the same per granule for GPU writes queued (NotePendingGpuWrite)
     u64 untracked_reads_packet = 0; ///< newest packet reading guest memory it does not list

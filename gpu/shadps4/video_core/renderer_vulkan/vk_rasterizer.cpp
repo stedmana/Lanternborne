@@ -951,10 +951,48 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     pending_write_table.Note(address, size, draw_pipe->NextPacket());
 }
 
+bool Rasterizer::ReadTrackingFiltered() {
+    static const bool filtered = [] {
+        const char* env = std::getenv("BB_READ_FILTER");
+        return env && env[0] == '1';
+    }();
+    return filtered;
+}
+
+bool Rasterizer::WaitedOnBefore(VAddr address, u64 size) const {
+    const u64 first = address >> WaitedGranuleShift;
+    const u64 last = (address + size - 1) >> WaitedGranuleShift;
+    if (last - first >= WaitedScanLimit) {
+        return true;
+    }
+    for (u64 granule = first; granule <= last; ++granule) {
+        if (waited_on[(granule >> 6) & (waited_on.size() - 1)] & (1ull << (granule & 63))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Rasterizer::NoteWaitedOn(VAddr address, u64 size) {
+    bool fresh = false;
+    const u64 last = (address + size - 1) >> WaitedGranuleShift;
+    for (u64 granule = address >> WaitedGranuleShift; granule <= last; ++granule) {
+        u64& word = waited_on[(granule >> 6) & (waited_on.size() - 1)];
+        const u64 bit = 1ull << (granule & 63);
+        fresh |= (word & bit) == 0;
+        word |= bit;
+    }
+    return fresh;
+}
+
 void Rasterizer::NotePendingRead(VAddr address, u64 size) {
     if (draw_pipe && size && OnStageA()) {
+        NoteFaultRead(address, size); // fault drains need every read (BB_FAULT_DRAIN)
+        // BB_READ_FILTER: a granule no wait has touched yet is drained in full at its first wait.
+        if (ReadTrackingFiltered() && !WaitedOnBefore(address, size)) {
+            return;
+        }
         pending_reads.Note(address, size, draw_pipe->NextPacket());
-        NoteFaultRead(address, size);
     }
 }
 
@@ -967,6 +1005,11 @@ void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
         return;
     }
     if (!enabled || !UseDrawPipe() || size == 0) {
+        DrainDrawPipe(DrawPipe::ReasonConstRam);
+        return;
+    }
+    if (ReadTrackingFiltered() && NoteWaitedOn(address, size)) {
+        // A granule first waited on: queued packets did not list their reads of it.
         DrainDrawPipe(DrawPipe::ReasonConstRam);
         return;
     }
