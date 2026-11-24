@@ -20,6 +20,7 @@
 #include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
+#include "lifter/bridge.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
@@ -541,15 +542,24 @@ namespace {
 struct ShaderSettings {
     static constexpr std::array<const char*, 1> Names = {"BB_DIRECT_MEMORY_ACCESS"};
     std::array<u32, 1 + Names.size()> words{};
+    /// bbport (Lantern S2-F17): the lifter's mode (Lifter::Mode: 0 off, 1 on, 2 compare) sits
+    /// in bits 8-15 of the first setting's word, so the record keeps its size and a cache made
+    /// with the lifter off (zero there) is still the same; a change of mode rebuilds the cache.
+    static constexpr u32 LifterShift = 8;
+    static constexpr u32 LifterMask = 0xffu << LifterShift;
 
     static ShaderSettings Current() {
         ShaderSettings settings;
         settings.words[0] = 0x31534342u; // "BCS1"
-        settings.words[1] = u32(EmulatorSettings.IsDirectMemoryAccessEnabled());
+        settings.words[1] = u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) |
+                            (u32(Lifter::GetMode()) << LifterShift);
         return settings;
     }
     /// The first setting that differs, or null.
     const char* FirstDifference(const ShaderSettings& other) const {
+        if ((words[1] & LifterMask) != (other.words[1] & LifterMask)) {
+            return "BB_LIFTER";
+        }
         for (size_t i = 0; i < Names.size(); ++i) {
             if (words[1 + i] != other.words[1 + i]) {
                 return Names[i];

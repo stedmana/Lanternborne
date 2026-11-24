@@ -38,6 +38,7 @@
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/pipeline_cache_blob.h"
+#include "video_core/renderer_vulkan/vk_pipeline_lifter.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/pipeline_compile_queue.h"
@@ -1549,15 +1550,25 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     // bbport (Lantern S2-F14): BB_SHADER_STATES=1 keeps the compile inputs beside the cached
     // permutation; the runtime info as it was before the compile (which may change it).
+    // bbport (Lantern S2-F17): the lifter needs it as well.
+    const auto lifter_mode = Lifter::GetMode();
     std::optional<Shader::RuntimeInfo> runtime_before;
-    if (Shader::Native::StatesEnabled()) {
+    if (Shader::Native::StatesEnabled() || lifter_mode != Lifter::Mode::Off) {
         runtime_before = runtime_info;
     }
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    if (runtime_before) {
+    if (runtime_before && Shader::Native::StatesEnabled()) {
         Shader::Native::StoreState(info, *runtime_before, code, perm_idx);
     }
+    const auto binding_before = binding;
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    if (lifter_mode != Lifter::Mode::Off) {
+        // BB_LIFTER=1 replaces spv with the lifter's module; 2 (compare) only checks it.
+        if (const auto lifted = LiftShader(info, *runtime_before, profile, binding_before, code,
+                                           lifter_mode, spv)) {
+            DumpShader(*lifted, info.pgm_hash, info.hw_stage, perm_idx, "lifted.spv");
+        }
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
