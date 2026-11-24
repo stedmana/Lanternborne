@@ -2303,6 +2303,16 @@ u32 BufferCache::VramIdleSeconds() {
     return seconds;
 }
 
+u32 BufferCache::VramIdleEvictSeconds() {
+    // Lantern Engine (S3-25): BB_VRAM_IDLE_EVICT_S, default 180 (three times the cap's idle
+    // test: only data an area left behind); 0 = copies stay until the cap or memory pressure.
+    static const u32 seconds = [] {
+        const char* env = std::getenv("BB_VRAM_IDLE_EVICT_S");
+        return env && env[0] ? std::min<u32>(u32(std::strtoul(env, nullptr, 10)), 3600) : 180u;
+    }();
+    return seconds;
+}
+
 void BufferCache::NoteResidencyMix(u64 first_block, u64 last_block, u64 size, bool is_written) {
     // Per class (0 in place, 1 VRAM, 2 mixed): bindings and bytes; mixed by read/write too.
     static std::array<std::atomic<u64>, 3> count{}, bytes{};
@@ -2609,7 +2619,16 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     } else if (bytes <= low) {
         copy_fifo_draining = false;
     }
-    if (!copy_fifo_draining || copy_fifo.empty() || copy_fifo_miss_second == now) {
+    // Lantern Engine (S3-25, vram_evict.h): below the cap, a sweep every 5 s returns copies not
+    // bound for VramIdleEvictSeconds (on a phone a copy is system RAM the game's memory already
+    // holds once), at most 32 MiB a second; GPU-only data and copies bound recently stay.
+    const u32 idle_evict_seconds = VramIdleEvictSeconds();
+    const bool idle_sweep = !copy_fifo_draining && idle_evict_seconds != 0 && !copy_fifo.empty() &&
+                            now - copy_idle_sweep_second >= 5;
+    if (idle_sweep) {
+        copy_idle_sweep_second = now;
+        idle_seconds = idle_evict_seconds;
+    } else if (!copy_fifo_draining || copy_fifo.empty() || copy_fifo_miss_second == now) {
         return;
     }
     if (copy_budget_second != now) {
@@ -2621,7 +2640,10 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     }
     // bbport (S1-F66): under memory pressure, idle copies go back below the cap too.
     const u64 over = bytes > low ? (bytes - low + block_size - 1) >> block_shift : 0;
-    const u64 wanted = vram_level != 0 ? copy_budget_blocks : std::min<u64>(copy_budget_blocks, over);
+    const u64 wanted =
+        idle_sweep ? std::min<u64>(copy_budget_blocks, std::max<u64>(1, 32_MB >> block_shift))
+        : vram_level != 0 ? copy_budget_blocks
+                          : std::min<u64>(copy_budget_blocks, over);
     std::vector<u64> take;
     std::vector<CopyEntry> second_chance;
     const size_t limit = std::min<size_t>(copy_fifo.size(), 8192);
@@ -2651,6 +2673,9 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
         copy_fifo_seq[entry.block] = entry.seq;
         copy_fifo.push_back(entry);
     }
+    if (take.empty() && idle_sweep) {
+        return; // nothing idle that long: the next sweep in 5 s
+    }
     if (take.empty()) {
         // Nothing to return: not looked for again in this second.
         copy_fifo_miss_second = now;
@@ -2674,9 +2699,19 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
         }
         const u64 now_bytes = CopyBytes();
         BbStats::vram_copy_bytes.store(now_bytes, std::memory_order_relaxed);
-        std::printf("Guest memory: %llu VRAM copies returned (FIFO), %llu MiB in use\n",
-                    (unsigned long long)returned, (unsigned long long)(now_bytes >> 20));
-        std::fflush(stdout);
+        if (!idle_sweep) {
+            std::printf("Guest memory: %llu VRAM copies returned (FIFO), %llu MiB in use\n",
+                        (unsigned long long)returned, (unsigned long long)(now_bytes >> 20));
+            std::fflush(stdout);
+        } else if (const u64 before = copy_idle_returned_total;
+                   (copy_idle_returned_total += returned) != 0 &&
+                   std::bit_width(before) != std::bit_width(copy_idle_returned_total)) {
+            std::printf("Guest memory: %llu VRAM copies returned below the cap after %u s idle "
+                        "(BB_VRAM_IDLE_EVICT_S), %llu MiB in use\n",
+                        (unsigned long long)copy_idle_returned_total, idle_evict_seconds,
+                        (unsigned long long)(now_bytes >> 20));
+            std::fflush(stdout);
+        }
     }
     // Entries of copies that left another way pile up: drop them now and then.
     if (copy_fifo.size() > 4 * (CopyBytes() >> block_shift) + 4096) {
@@ -3306,7 +3341,8 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     //                    (dynamic marks, GPU writes over armed blocks, images becoming GPU-written);
     //                    not for texel buffers (any image or metadata there counts: evaluated);
     //   Mapping / Cross  the mapping table (phys and mapping bounds; the granule size is fixed);
-    //   Dynamic          the mapping table (marks are dropped only when the mapping changes).
+    //   Dynamic          the mapping table (marks are dropped when the mapping changes) and
+    //                    BbUma::Dynamic::RetryEpoch (a retry dropped them, BB_UMA_DYNAMIC_RETRY).
     // GPU data, image and backoff refusals and promotions are not remembered (evaluated each time).
     enum class Verdict : u8 { None, Direct, Mapping, Cross, Dynamic };
     struct Memo {
@@ -3323,6 +3359,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     // Read before anything is evaluated: a change during the evaluation leaves the memo stale.
     const u64 generation = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
     const u64 epoch = BbUma::verdict_epoch.load(std::memory_order_acquire);
+    const u64 retry_epoch = BbUma::Dynamic::RetryEpoch();
     const bool memo_usable = (generation & 1) == 0; // odd: the table is being changed
     Memo& memo = memos[((device_addr >> 4) ^ (u64(size) * 0x9E3779B1u) ^ (is_texel_buffer ? 1 : 0)) %
                        memos.size()];
@@ -3348,8 +3385,12 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
             by_class(1);
             return std::nullopt;
         case Verdict::Dynamic:
+            if (memo.epoch != retry_epoch) {
+                break; // a retry may have dropped the marks: evaluated again
+            }
             counters.refused_dynamic.fetch_add(1, std::memory_order_relaxed);
             by_class(2);
+            BbUma::Dynamic::NoteWanted(device_addr, size);
             return std::nullopt;
         case Verdict::Direct:
             // A granule being demoted refuses (UmaUse): evaluated again below (it may be another
@@ -3367,7 +3408,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     const auto remember = [&](Verdict verdict, std::pair<const Buffer*, u64> source = {},
                               const BbGuestMemory::Chunk* chunk = nullptr) {
         if (memo_usable && !(verdict == Verdict::Direct && is_texel_buffer)) {
-            memo = {device_addr, size, is_texel_buffer, verdict, generation, epoch, source, chunk};
+            memo = {device_addr, size,   is_texel_buffer,
+                    verdict,     generation, verdict == Verdict::Dynamic ? retry_epoch : epoch,
+                    source,      chunk};
         }
     };
     // One direct mapping and one granule: the granule's buffer holds the whole range.
@@ -3393,6 +3436,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     if (BbUma::Dynamic::Any(device_addr, size)) {
         counters.refused_dynamic.fetch_add(1, std::memory_order_relaxed);
         by_class(2);
+        BbUma::Dynamic::NoteWanted(device_addr, size);
         remember(Verdict::Dynamic);
         return std::nullopt;
     }
@@ -3749,6 +3793,32 @@ void BufferCache::UmaDemoterLoop(std::stop_token stop) {
             std::fflush(stdout);
         }
         const u32 now = std::max<u32>(BbStats::coarse_second.load(std::memory_order_relaxed), 1);
+        // 0. Dynamic regions due for a retry (BB_UMA_DYNAMIC_RETRY): bound in place again, their
+        // trap armed again by the next binding. Not one with a trap bit left on a page this
+        // manager held when it became dynamic (its release lifts it; retried after that).
+        if (BbUma::Dynamic::ProcessRetries(
+                [](void*, u64 region) {
+                    const VAddr base = VAddr(region) << BbUma::Dynamic::RegionShift;
+                    for (VAddr p = base; p < base + BbUma::Dynamic::RegionBytes; p += 4096) {
+                        if (BbLayer::WriteTraps::Reasons(p) & BbLayer::WriteTraps::UmaWatch) {
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+                nullptr) != 0) {
+            const u64 retries = counters.dynamic_retries.load(std::memory_order_relaxed);
+            if ((retries & (retries - 1)) == 0) {
+                std::printf("UMA: %llu dynamic regions retried in place (BB_UMA_DYNAMIC_RETRY=%u s, "
+                            "%u MiB/s), %llu written again soon after (wait doubled), %llu not "
+                            "tracked\n",
+                            (unsigned long long)retries, BbUma::Dynamic::RetrySeconds(),
+                            BbUma::Dynamic::RetryMiBPerSecond(),
+                            (unsigned long long)counters.dynamic_retry_strikes.load(),
+                            (unsigned long long)counters.dynamic_retry_untracked.load());
+                std::fflush(stdout);
+            }
+        }
         // 1. Granules marked: demoted once the GPU is past their last binding in place.
         Vulkan::Semaphore& work = *scheduler.GetWorkSemaphore();
         if (!pending.empty()) {

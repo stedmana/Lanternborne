@@ -809,6 +809,11 @@ private:
     u32 copy_fifo_miss_second = 0;      ///< a walk found nothing idle in this second
     u32 copy_fifo_over_log_second = 0;  ///< "over the cap, nothing idle" last logged
     u64 copy_returned_total = 0;
+    /// Lantern Engine (S3-25, vram_evict.h): the second of the last idle sweep below the cap
+    /// (VramIdleEvictSeconds), and the copies such sweeps returned.
+    u32 copy_idle_sweep_second = 0;
+    u64 copy_idle_returned_total = 0;
+    [[nodiscard]] static u32 VramIdleEvictSeconds();
     u64 residency_size = 0, residency_used = 0;
     /// bbport (Lantern Engine, S1-F66): the next block, allocated in the background. Taken with
     /// a 50 ms cap (TakeSpareResidency): a std::future wait once froze the game; a block that

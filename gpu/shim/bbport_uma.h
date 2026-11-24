@@ -99,6 +99,11 @@ struct Counters {
     std::atomic<std::uint64_t> demote_given_up{0};     ///< ... too often: shared again
     std::atomic<std::uint64_t> repromotions{0};        ///< promoted again after a demotion
     std::atomic<std::uint64_t> refused_demoting{0};    ///< binding over a granule being demoted
+    /// BB_UMA_DYNAMIC_RETRY (Dynamic::ProcessRetries): dynamic regions given back to in-place
+    /// binding, those written again soon after (their wait doubled), regions not tracked (table full).
+    std::atomic<std::uint64_t> dynamic_retries{0};
+    std::atomic<std::uint64_t> dynamic_retry_strikes{0};
+    std::atomic<std::uint64_t> dynamic_retry_untracked{0};
     /// Refusals per class (UmaDirect, classes allowed): mapping, cross, dynamic, gpu-data, image,
     /// written, backoff/promotion, maps cap, demoting.
     static constexpr std::size_t RefusalKinds = 9;
@@ -196,6 +201,28 @@ Marked MarkRegion(std::uint64_t region);
 void MarkRange(std::uint64_t address, std::uint64_t size);
 /// The mapping changed (map or unmap): the blocks forget both marks (the runtime forgot the traps).
 void Forget(std::uint64_t address, std::uint64_t size);
+
+// ---- retry with backoff (Lantern Engine BB_DYNAMIC_RETRY, docs/memory_model_fps_sink.md) ----
+/// Without it a region stays dynamic until its mapping changes: most regions are made dynamic by
+/// loaders and streamers filling memory once (not per-frame data), and the share of the game's
+/// bound memory that takes copies only grows over a session. A region dynamic for its wait whose
+/// memory a binding still asked for in the last seconds forgets its dynamic marks: the next binding
+/// in place arms its trap again (as for fresh memory). Written again within four waits, its wait
+/// doubles (up to 32x); later than that, it starts over.
+/// BB_UMA_DYNAMIC_RETRY=<seconds> (env, read once): default 10; 0 = off (as before).
+std::uint32_t RetrySeconds();
+/// BB_UMA_DYNAMIC_RETRY_MB=<MiB a second> (default 8, at least one region).
+std::uint32_t RetryMiBPerSecond();
+/// Bumped whenever a region forgets its dynamic marks by a retry (UmaDirect's memo of a Dynamic
+/// verdict compares it).
+std::uint64_t RetryEpoch();
+/// A binding over [address, address + size) was refused because the memory is dynamic (the GPU
+/// still wants it in place). Any thread; lock-free.
+void NoteWanted(std::uint64_t address, std::uint64_t size);
+/// Once a second (a background thread): regions due for a retry forget their dynamic marks, at most
+/// RetryMiBPerSecond() of them, none past the mapping cap. `clearable(context, region)` says whether
+/// the region may be cleared now (no trap bit left behind on its pages). Returns the count.
+std::uint32_t ProcessRetries(bool (*clearable)(void* context, std::uint64_t region), void* context);
 } // namespace Dynamic
 
 // ---- the kernel's mapping count (vm.max_map_count) ----

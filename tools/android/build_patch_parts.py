@@ -162,9 +162,18 @@ def main():
     count += 1
     write(args.out / 'res-scene.bin',
           patches.resolution_writes(args.xml, SCENE_TEMPLATE, args.app_version, segments))
-    write(args.out / 'graphics-heap.bin',
-          patches.compile_patches(args.xml, ['Increased Graphics Heap Sizes'], args.app_version, segments))
-    count += 2
+    heap_writes = patches.compile_patches(args.xml, ['Increased Graphics Heap Sizes'], args.app_version, segments)
+    write(args.out / 'graphics-heap.bin', heap_writes)
+    # Lantern Engine (S5-40, start/game_heaps.h): the same two heap-table words (bits 16..31 of the
+    # graphics private heap and of heap B, 0x4736dd8 / +8), written as data with sizes between the
+    # game's (0x8ef00000 / 0x37600000) and the larger ones (0xf7000000 / 0xa0000000):
+    # graphics-heap=mid.bin, 0xc3000000 / 0x6b000000. Lantern's need, 0x42c00000 + both heaps +
+    # 0x16100000, is then 6253 MiB, held by 7168 MiB of direct memory (run-bionic.sh, BB_HEAP_SIZE).
+    mid = {0: 0xc300, 1: 0x6b00}
+    assert len(heap_writes) == 2 and all(len(data) == 2 for _, data in heap_writes), heap_writes
+    write(args.out / 'graphics-heap=mid.bin',
+          [(offset, struct.pack('<H', mid[i])) for i, (offset, _) in enumerate(sorted(heap_writes))])
+    count += 3
     print(f'{count} patch files in {args.out}')
 
 

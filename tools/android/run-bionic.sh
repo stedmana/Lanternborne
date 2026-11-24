@@ -129,6 +129,28 @@ if [ "$large_heaps" = 1 ]; then
     big_scene=1; dmem_mb=${BB_DMEM_MB_HIGH:-9152}
     echo "Graphics heaps: larger (${pack#1 }), $dmem_mb MB direct memory (BB_LARGE_HEAPS=0: the game's own sizes)"
 fi
+# Heap sizing from the phone's RAM (Lantern Engine S5-40, start/game_heaps.h): when larger heaps are wanted
+# (a scene above 1080p or a texture pack), BB_HEAP_SIZE picks how large. full: the 'above 1080p' sizes
+# (graphics-heap.bin, 9152 MB direct memory); mid: halfway (graphics-heap=mid.bin, 7168 MB: the game fills
+# about 1.6 GB less of its heaps with cached assets); auto: mid below ~14 GB of RAM (8 and 12 GB phones),
+# full above. Default full (as before): mid is not measured yet on a device (a heap too small for the scene's
+# targets or a pack fails the game's GPU allocations, #240). BB_DMEM_MB_HIGH still overrides the direct memory.
+heap_size=full
+if [ "$big_scene" = 1 ]; then
+    heap_size=${BB_HEAP_SIZE:-full}
+    if [ "$heap_size" = auto ]; then
+        heap_ram_kb=$(sed -n 's/^MemTotal:[^0-9]*\([0-9]*\).*/\1/p' /proc/meminfo 2>/dev/null | head -n 1)
+        # 12 GB phones report ~11.2 GiB, 16 GB ones ~15 GiB.
+        if [ -n "$heap_ram_kb" ] && [ "$heap_ram_kb" -lt $((14 * 1024 * 1024)) ]; then heap_size=mid; else heap_size=full; fi
+    fi
+    case $heap_size in mid) ;; *) heap_size=full ;; esac
+    if [ "$heap_size" = mid ]; then
+        dmem_mb=${BB_DMEM_MB_HIGH:-7168}
+        echo "Graphics heaps: mid sizes for this phone's RAM, $dmem_mb MB direct memory (BB_HEAP_SIZE=full: the larger ones)"
+    fi
+fi
+heap_part=graphics-heap.bin
+[ "$heap_size" = mid ] && heap_part=graphics-heap=mid.bin
 export BB_FULLSCREEN=1 BB_UPSCALER=$upscaler BB_UPSCALE_PRESET=$preset
 # FSR 3.1 frame generation (frame_generation=1): a frame between each two, with FSR 3.1 only.
 [ "$(setting frame_generation)" = 1 ] && [ "$upscaler" = fsr3 ] && export BB_FRAME_GEN=1
@@ -483,10 +505,10 @@ if [ "${1:-game}" = game ]; then
         [ -f "$parts/res-scene.bin" ] || { echo "The scene size patch is missing: $parts/res-scene.bin" >&2; exit 2; }
         # The patch holds a 1280x720 scene: libbbgpu writes the real size (BB_RENDER_RES) into it at load.
         patch_args="--patches $parts/res-scene.bin"
-        [ "$big_scene" = 1 ] && [ -f "$parts/graphics-heap.bin" ] && patch_args="$patch_args --patches $parts/graphics-heap.bin"
-    elif [ "$large_heaps" = 1 ] && [ -f "$parts/graphics-heap.bin" ]; then
+        [ "$big_scene" = 1 ] && [ -f "$parts/$heap_part" ] && patch_args="$patch_args --patches $parts/$heap_part"
+    elif [ "$large_heaps" = 1 ] && [ -f "$parts/$heap_part" ]; then
         # A texture pack at the game's own 1080p scene: the heaps without the scene patch.
-        patch_args="$patch_args --patches $parts/graphics-heap.bin"
+        patch_args="$patch_args --patches $parts/$heap_part"
     fi
     for key in effect_chromatic_aberration effect_dof effect_motion_blur effect_ssao \
                effect_game_aa effect_dynamic_shadows effect_ssr skip_intro debug_camera debug_menu model_lod; do
