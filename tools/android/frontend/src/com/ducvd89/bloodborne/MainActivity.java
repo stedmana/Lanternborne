@@ -410,7 +410,9 @@ public final class MainActivity extends Activity {
         TextView about=text("Bloodborne for Android"+version,12,0xff8e9097);
         about.setPadding(dp(24),dp(8),dp(14),0);
         drawer.addView(about,new LinearLayout.LayoutParams(-1,-2));
-        TextView credit=text("by ducvd89@gmail.com\ngithub.com/ducvd89/Bloodborne-Android",10,0xff6f7178);
+        // Lantern Engine's NOTICE asks for its credit wherever its work is used (ContentFixes, pacing, caches).
+        TextView credit=text("by ducvd89@gmail.com\ngithub.com/ducvd89/Bloodborne-Android"
+            +"\nWith work from Lantern Engine by Awaken",10,0xff6f7178);
         credit.setPadding(dp(24),dp(2),dp(14),dp(14));
         drawer.addView(credit,new LinearLayout.LayoutParams(-1,-2));
         screen.addView(drawer,frame(dp(320),-1,Gravity.LEFT));
