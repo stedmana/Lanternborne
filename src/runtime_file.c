@@ -15,7 +15,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
@@ -381,6 +384,153 @@ static int commit_file(const File *f) {
     sync_directory(f->commit);
     return 0;
 }
+/* Map-area read-ahead (BB_MAP_READAHEAD, default on; technique of Lantern Engine's file_stream.c prefetch): the
+ * first time the game opens a file in a map folder (/map/mXX_.../), a low-priority thread reads that folder's
+ * files once (each at most BB_MAP_READAHEAD_FILE_MB, default 32 MiB; at most BB_MAP_READAHEAD_MB, default 1024 MiB
+ * per folder; 1 MiB reads) so the area's later streaming finds them in the page cache: slow SD cards and FUSE/SAF
+ * storage hitch less while walking. It reads only while the game's own reads are idle (none in flight, the last
+ * one 500 ms ago), and only while MemAvailable stays above BB_MAP_READAHEAD_FREE_MB (default 1536 MiB): page cache
+ * competes with the game's memory on small devices. Real reads, not posix_fadvise(WILLNEED), which FUSE may
+ * ignore. BB_MAP_READAHEAD=0 turns it off. */
+enum { RA_QUEUE=32, RA_SEEN=1024, RA_CHUNK=1<<20, RA_PATH=1024 };
+#define RA_IDLE_NS UINT64_C(500000000)
+static pthread_mutex_t ra_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ra_wake=PTHREAD_COND_INITIALIZER;
+static char ra_queue[RA_QUEUE][RA_PATH];
+static unsigned ra_head, ra_tail, ra_seen_count;
+static uint64_t ra_seen[RA_SEEN];
+static int ra_started;
+static uint64_t ra_folder_limit, ra_file_limit, ra_free_limit;
+static uint64_t game_reads_in_flight, last_game_read_ns, ra_files, ra_bytes, ra_folders, ra_skipped_memory;
+static uint64_t ra_now_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+}
+static uint64_t ra_megabytes(const char *name,uint64_t fallback) {
+    const char *v=getenv(name);
+    return (v && *v ? strtoull(v,NULL,10) : fallback)<<20;
+}
+static int readahead_on(void) {
+    static int on=-1;
+    int v=__atomic_load_n(&on,__ATOMIC_ACQUIRE);
+    if (v<0) {
+        const char *e=getenv("BB_MAP_READAHEAD");
+        ra_folder_limit=ra_megabytes("BB_MAP_READAHEAD_MB",1024);
+        ra_file_limit=ra_megabytes("BB_MAP_READAHEAD_FILE_MB",32);
+        ra_free_limit=ra_megabytes("BB_MAP_READAHEAD_FREE_MB",1536);
+        v=!(e && e[0]=='0');
+        __atomic_store_n(&on,v,__ATOMIC_RELEASE);
+    }
+    return v;
+}
+/* Around every read of the game: the read-ahead waits for them. */
+static void game_read_begin(void) { __atomic_add_fetch(&game_reads_in_flight,1,__ATOMIC_RELAXED); }
+static void game_read_end(void) {
+    const int err=errno;
+    __atomic_store_n(&last_game_read_ns,ra_now_ns(),__ATOMIC_RELAXED);
+    __atomic_sub_fetch(&game_reads_in_flight,1,__ATOMIC_RELAXED);
+    errno=err;
+}
+static uint64_t mem_available(void) { /* bytes; UINT64_MAX when unknown */
+    int f=open("/proc/meminfo",O_RDONLY|O_CLOEXEC);
+    if (f<0) return UINT64_MAX;
+    char text[2048];
+    ssize_t n=read(f,text,sizeof(text)-1);
+    close(f);
+    if (n<=0) return UINT64_MAX;
+    text[n]=0;
+    const char *at=strstr(text,"MemAvailable:");
+    return at ? strtoull(at+13,NULL,10)<<10 : UINT64_MAX;
+}
+static void readahead_file(const char *path,unsigned char *buffer) {
+    int f=open(path,O_RDONLY|O_CLOEXEC);
+    if (f<0) return;
+    (void)posix_fadvise(f,0,0,POSIX_FADV_SEQUENTIAL);
+    for (uint64_t at=0; at<ra_file_limit;) {
+        while (__atomic_load_n(&game_reads_in_flight,__ATOMIC_RELAXED) ||
+               ra_now_ns()<__atomic_load_n(&last_game_read_ns,__ATOMIC_RELAXED)+RA_IDLE_NS) {
+            struct timespec t={0,20000000}; nanosleep(&t,NULL);
+        }
+        const ssize_t n=pread(f,buffer,RA_CHUNK,(off_t)at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) break;
+        at+=(uint64_t)n;
+        __atomic_add_fetch(&ra_bytes,(uint64_t)n,__ATOMIC_RELAXED);
+        if (n<RA_CHUNK) break;
+    }
+    close(f);
+    __atomic_add_fetch(&ra_files,1,__ATOMIC_RELAXED);
+}
+static void readahead_folder(const char *folder,unsigned char *buffer) {
+    DIR *d=opendir(folder);
+    if (!d) return;
+    uint64_t total=0;
+    for (struct dirent *e; (e=readdir(d));) {
+        if (e->d_name[0]=='.') continue;
+        char path[RA_PATH+300];
+        if ((size_t)snprintf(path,sizeof(path),"%s/%s",folder,e->d_name)>=sizeof(path)) continue;
+        struct stat st;
+        if (stat(path,&st) || !S_ISREG(st.st_mode) || !st.st_size) continue;
+        const uint64_t size=(uint64_t)st.st_size<ra_file_limit ? (uint64_t)st.st_size : ra_file_limit;
+        if (total+size>ra_folder_limit) break;
+        const uint64_t available=mem_available();
+        if (available!=UINT64_MAX && available<ra_free_limit+size) { __atomic_add_fetch(&ra_skipped_memory,1,__ATOMIC_RELAXED); break; }
+        readahead_file(path,buffer);
+        total+=size;
+    }
+    closedir(d);
+    __atomic_add_fetch(&ra_folders,1,__ATOMIC_RELAXED);
+}
+static void *readahead_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(),"bb:readahead");
+    struct sched_param param={0};
+    if (sched_setscheduler(0,SCHED_IDLE,&param)) setpriority(PRIO_PROCESS,0,19); /* this thread only (Linux) */
+    unsigned char *buffer=malloc(RA_CHUNK);
+    if (!buffer) return NULL;
+    char folder[RA_PATH];
+    for (;;) {
+        pthread_mutex_lock(&ra_lock);
+        while (ra_head==ra_tail) pthread_cond_wait(&ra_wake,&ra_lock);
+        memcpy(folder,ra_queue[ra_head%RA_QUEUE],sizeof(folder));
+        ++ra_head;
+        pthread_mutex_unlock(&ra_lock);
+        readahead_folder(folder,buffer);
+    }
+    return NULL;
+}
+/* After the game opened guest (host path `host`). */
+static void readahead_note(const char *guest,const char *host) {
+    const char *map=strstr(guest,"/map/m");
+    if (!map || !strchr(map+5,'/') || !readahead_on()) return;
+    const char *slash=strrchr(host,'/');
+    if (!slash || slash==host || (size_t)(slash-host)>=RA_PATH) return;
+    uint64_t hash=UINT64_C(0xcbf29ce484222325);
+    for (const char *p=host; p<slash; ++p) hash=(hash^(unsigned char)*p)*UINT64_C(0x100000001b3);
+    pthread_mutex_lock(&ra_lock);
+    for (unsigned i=0;i<ra_seen_count;++i) if (ra_seen[i]==hash) { pthread_mutex_unlock(&ra_lock); return; }
+    if (ra_seen_count==RA_SEEN || ra_tail-ra_head==RA_QUEUE) { pthread_mutex_unlock(&ra_lock); return; }
+    ra_seen[ra_seen_count++]=hash;
+    char *slot=ra_queue[ra_tail%RA_QUEUE];
+    memcpy(slot,host,(size_t)(slash-host));
+    slot[slash-host]=0;
+    ++ra_tail;
+    const int start=!ra_started;
+    ra_started=1;
+    pthread_cond_signal(&ra_wake);
+    pthread_mutex_unlock(&ra_lock);
+    if (start) {
+        pthread_t thread; pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thread,&attr,readahead_thread,NULL))
+            fputs("Runtime: map read-ahead thread could not start\n",stderr);
+        else printf("Runtime: map read-ahead on (BB_MAP_READAHEAD=0 turns it off): %llu MiB per folder, %llu MiB per file, "
+                    "while more than %llu MiB are available\n",(unsigned long long)(ra_folder_limit>>20),
+                    (unsigned long long)(ra_file_limit>>20),(unsigned long long)(ra_free_limit>>20));
+        pthread_attr_destroy(&attr);
+    }
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
@@ -437,6 +587,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         }
     }
     if (save_trace() && save_path(guest)) printf("Save trace: open(%s) -> fd %d\n",guest,fd);
+    if (!dir && !save_path(guest)) readahead_note(guest,path);
     return fd;
 }
 static int64_t do_close(int fd) {
@@ -549,7 +700,9 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size); /* no granule promotion freezes the pages meanwhile */
     touch_for_write(buffer,size);
+    game_read_begin();
     ssize_t n=read_retrying(h,p.regular,buffer,size,0,0);
+    game_read_end();
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,0,0,n);
     runtime_memory_io_end(guard);
     const int err=errno;
@@ -567,7 +720,9 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
+    game_read_begin();
     ssize_t n=read_retrying(h,p.regular,buffer,size,offset,1);
+    game_read_end();
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,offset,1,n);
     runtime_memory_io_end(guard);
     const int err=errno;
@@ -851,6 +1006,10 @@ int runtime_file_translate(const char *guest,char *out,size_t size) { return tra
 void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu, failed reads=%zu, short reads=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing,failed_reads,short_reads);
+    if (__atomic_load_n(&ra_folders,__ATOMIC_RELAXED) || __atomic_load_n(&ra_skipped_memory,__ATOMIC_RELAXED))
+        printf("Runtime: map read-ahead folders=%llu, files=%llu, bytes=%llu, stopped for low memory=%llu\n",
+               (unsigned long long)__atomic_load_n(&ra_folders,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&ra_files,__ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&ra_bytes,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&ra_skipped_memory,__ATOMIC_RELAXED));
 }
 #else
 uintptr_t runtime_file_resolve(const char *name) { (void)name; return 0; }
