@@ -1824,6 +1824,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bool gated = !all_motion;
         u64 palette = 0, instance_data = 0;
         Motion::Anchor anchor{};
+        // bbport (Lantern Engine): the object a draw belongs to (its skeleton's address) and
+        // whether it is a character, for the position budget (Motion::History::Prepare).
+        u64 motion_object = 0;
+        bool character = false;
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
@@ -1832,6 +1836,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Other) continue;
             const VAddr address = buffer.base_address;
+            if (role == Motion::BufferRole::Skeleton && !character) {
+                character = true;
+                motion_object = address;
+            } else if (role == Motion::BufferRole::SmallSkeleton && !motion_object) {
+                motion_object = address;
+            }
             if (!memory->IsValidGpuMapping(address, 0) ||
                 memory->ClampRangeSize(address, size) != size) {
                 gated &= role != Motion::BufferRole::Skeleton;
@@ -1899,7 +1909,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .instances = instances,
                 .first_instance = first_instance,
                 .vertices = range,
-            }, anchor);
+            }, anchor, motion_object, character);
         }
     }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted

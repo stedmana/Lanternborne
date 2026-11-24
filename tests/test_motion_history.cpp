@@ -83,6 +83,23 @@ int main() {
     gated.NextFrame();
     assert(!gated.Moving(weapon, 4));     // after a skipped frame: no comparison
     assert(!gated.Moving(weapon, 5));     // second occurrence of the same draw
+
+    // Hold (BB_OBJECT_MOTION_HOLD): a changed palette keeps history for `hold` more frames.
+    History held(1024);
+    held.SetHold(2);
+    const auto step = [&](uint64_t palette) {
+        held.NextFrame();
+        return held.Moving(weapon, palette);
+    };
+    assert(!held.Moving(weapon, 1));
+    assert(step(2));
+    assert(step(2) && held.stats.held == 1);
+    assert(step(3));
+    assert(step(3) && step(3));
+    assert(!step(3) && held.stats.held == 3);
+    held.NextFrame();
+    held.NextFrame();
+    assert(!held.Moving(weapon, 4));
     assert(ClassifyBuffer(864) == BufferRole::Other && ClassifyBuffer(416) == BufferRole::Other);
     assert(ClassifyBuffer(96) == BufferRole::SmallSkeleton &&
            ClassifyBuffer(384) == BufferRole::SmallSkeleton);
@@ -97,11 +114,21 @@ int main() {
         return IndexRangeCache::Result{{4, 3}, 99};
     };
     assert(ranges.Get(mesh, 0, scan).topology == 99 && scans == 1);
-    assert(ranges.Get(mesh, IndexRangeCache::Revalidate - 1, scan).range == (VertexRange{4, 3}));
-    assert(scans == 1);
-    ranges.Get(mesh, IndexRangeCache::Revalidate, scan);
+    // A new entry's first rescan comes at a phase of its own (IndexRangeCache::Phase), then
+    // every Revalidate frames.
+    uint64_t rescanned = 0;
+    for (uint64_t f = 1; f <= IndexRangeCache::Revalidate && !rescanned; ++f) {
+        assert(ranges.Get(mesh, f, scan).range == (VertexRange{4, 3}));
+        rescanned = scans == 2 ? f : 0;
+    }
+    assert(rescanned >= 1 && rescanned <= IndexRangeCache::Revalidate);
+    for (uint64_t f = rescanned + 1; f < rescanned + IndexRangeCache::Revalidate; ++f) {
+        ranges.Get(mesh, f, scan);
+    }
     assert(scans == 2);
-    ranges.Trim(IndexRangeCache::Revalidate + IndexRangeCache::Unused + 1);
+    ranges.Get(mesh, rescanned + IndexRangeCache::Revalidate, scan);
+    assert(scans == 3);
+    ranges.Trim(rescanned + IndexRangeCache::Revalidate + IndexRangeCache::Unused + 1);
     assert(ranges.Size() == 0);
 
     assert(JitterPhases(1920, 1920) == 8);
