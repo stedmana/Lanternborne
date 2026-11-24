@@ -160,6 +160,63 @@ void PrintIssues(const char* what, u64 issues) {
     std::printf("\n");
 }
 
+/// Lantern Engine (GitHub issue 43): with sub-pixel jitter, the game's full-screen passes leave
+/// the scene's last row and column brighter in some phases (a shimmering line at the right and
+/// bottom edges once upscaled). The row and column before them are copied over them before the
+/// upscaler reads the scene: one edge pixel, and jitter keeps its full detail. The image is in
+/// General layout; callers end the render pass first (scheduler.EndRendering), so the copies run
+/// outside one. BB_SCENE_EDGE_CLAMP=0: off.
+void ClampSceneEdges(Scheduler& scheduler, vk::Image image, u32 width, u32 height) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SCENE_EDGE_CLAMP");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || width < 2 || height < 2) {
+        return;
+    }
+    scheduler.EndRendering();
+    scheduler.Record([image, width, height](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 before{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+        const vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        const vk::ImageCopy row{
+            .srcSubresource = layers,
+            .srcOffset = {0, s32(height - 2), 0},
+            .dstSubresource = layers,
+            .dstOffset = {0, s32(height - 1), 0},
+            .extent = {width, 1, 1},
+        };
+        cmdbuf.copyImage(image, vk::ImageLayout::eGeneral, image, vk::ImageLayout::eGeneral, row);
+        const vk::MemoryBarrier2 between{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &between});
+        const vk::ImageCopy column{
+            .srcSubresource = layers,
+            .srcOffset = {s32(width - 2), 0, 0},
+            .dstSubresource = layers,
+            .dstOffset = {s32(width - 1), 0, 0},
+            .extent = {1, height, 1},
+        };
+        cmdbuf.copyImage(image, vk::ImageLayout::eGeneral, image, vk::ImageLayout::eGeneral, column);
+        const vk::MemoryBarrier2 after{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    });
+}
+
 } // namespace
 
 void DumpFinalFrameIfDue(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
@@ -632,6 +689,9 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     taa_next = 0;
     CreatePipelines();
     opaque_valid = false;
+    // Lantern Engine: a mask made earlier in this frame was in the image just replaced: the new
+    // one is unwritten (undefined layout) and must not be read as this frame's reactive mask.
+    mask_ready = false;
     reset = true;
     resources_ready = true;
     resources_fsr4 = use_fsr4;
@@ -1209,6 +1269,9 @@ void TemporalUpscaler::Run() {
         input_depth = d.image;
         input_color_view = c.view;
         input_depth_view = d.view;
+    }
+    if (jitter[0] != 0.0f || jitter[1] != 0.0f) {
+        ClampSceneEdges(scheduler, input_color, w, h);
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "TAA"};
@@ -1856,6 +1919,9 @@ void TemporalUpscaler::RunScaled() {
     const auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
                               vk::AccessFlagBits2::eColorAttachmentWrite;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+    if (jitter[0] != 0.0f || jitter[1] != 0.0f) {
+        ClampSceneEdges(scheduler, color_image, source_width, source_height);
+    }
     // The previous frame's display pass read it: all commands before.
     barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);
