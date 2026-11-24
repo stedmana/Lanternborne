@@ -1927,6 +1927,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         vram_blocks += range.end - range.start;
     }
 
+    // bbport (Lantern Engine, S1-F30): blocks put into slots other blocks left, cleared below.
+    boost::container::small_vector<u64, 16> reused;
     if (vram_blocks != 0) {
         // bbport: the slots of blocks that left VRAM first, block by block. A request of several
         // blocks only ever took new space, and the free slots piled up while new 64 MiB chunks
@@ -1935,6 +1937,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         for (const auto& range : bind_ranges) {
             u64 block = range.start;
             for (; block < range.end && free_slot_count != 0; ++block) {
+                reused.push_back(block);
                 const auto [memory, memory_offset] = AllocateResidency(block_size);
                 auto* last = binds.empty() ? nullptr : &binds.back();
                 if (last && last->end == block && last->memory == memory &&
@@ -1994,6 +1997,28 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
                 .memory = bind.memory,
                 .memoryOffset = bind.offset,
             });
+            // bbport (Lantern Engine, S1-F30): an arena replaced by a migration (GetArena) still
+            // covers these addresses and can still be bound by a draw; it gets the same memory,
+            // as eviction unbinds it from every arena. Bound only in the new one, a block evicted
+            // and back after a migration read zeros through the old arena: objects and textures
+            // went missing. (Sparse arenas only: a Backed arena owns its memory and is migrated
+            // by copy, MigrateBackedArenas.)
+            const VAddr bind_begin = bind.start << block_shift;
+            const VAddr bind_end = bind.end << block_shift;
+            for (const auto& other : arenas) {
+                if (&other == arena || other.cpu_addr >= bind_end ||
+                    other.cpu_addr + other.size_bytes <= bind_begin) {
+                    continue;
+                }
+                const VAddr begin = std::max<VAddr>(bind_begin, other.cpu_addr);
+                const VAddr end = std::min<VAddr>(bind_end, other.cpu_addr + other.size_bytes);
+                BindsForArena(&other)->binds.emplace_back(vk::SparseMemoryBind{
+                    .resourceOffset = begin - other.cpu_addr,
+                    .size = end - begin,
+                    .memory = bind.memory,
+                    .memoryOffset = bind.offset + (begin - bind_begin),
+                });
+            }
         }
         for (u64 block = 0; block < bind_size; block += block_size) {
             *(bda_addrs++) = arena->BufferDeviceAddress() + resource_offset + block;
@@ -2008,6 +2033,22 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         EnsureBdaTablePages(copy.dstOffset, copy.size);
     }
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+
+    // bbport (Lantern Engine, S1-F30): a slot another block left still holds that block's data;
+    // only the ranges bound are uploaded into it. Vertex buffers are bound without a size
+    // (dynamic vertex input), so a draw reading past its range read zeros in new VRAM (the
+    // driver clears it) and read the other block's data in a reused slot: stretched polygons,
+    // flashing lights. Cleared like new VRAM, before the uploads that follow. (Sparse arenas
+    // only: in a Backed arena a block always comes back to its own place.)
+    for (size_t i = 0; i < reused.size();) {
+        size_t j = i + 1;
+        while (j < reused.size() && reused[j] == reused[j - 1] + 1) {
+            ++j;
+        }
+        runtime.FillBuffer(arena, (reused[i] << block_shift) - arena->cpu_addr,
+                           u64(j - i) * block_size, 0u);
+        i = j;
+    }
 }
 
 std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
