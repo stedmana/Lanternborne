@@ -28,6 +28,7 @@
 #include "video_core/host_shaders/fsr4_reactive_comp.h"
 #include "video_core/host_shaders/frame_gen_capture_comp.h"
 #include "video_core/host_shaders/frame_gen_compose_comp.h"
+#include "video_core/renderer_vulkan/frame_gen_overload.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -2735,7 +2736,7 @@ bool TemporalUpscaler::EnsureFrameGeneration(u32 w, u32 h, u32 ow, u32 oh) {
         fg_capture_pipeline = compute(FRAME_GEN_CAPTURE_COMP, *fg_capture_pipeline_layout);
         layout({vk::DescriptorType::eStorageImage, vk::DescriptorType::eStorageImage,
                 vk::DescriptorType::eStorageImage},
-               sizeof(float), fg_compose_desc_layout, fg_compose_pipeline_layout);
+               2 * sizeof(u32), fg_compose_desc_layout, fg_compose_pipeline_layout);
         fg_compose_pipeline = compute(FRAME_GEN_COMPOSE_COMP, *fg_compose_pipeline_layout);
     }
     fg_width = ow;
@@ -2753,6 +2754,12 @@ bool TemporalUpscaler::EnsureFrameGeneration(u32 w, u32 h, u32 ow, u32 oh) {
 void TemporalUpscaler::CaptureFrameGenerationInputs(vk::Image depth_image, u32 w, u32 h, u32 ow,
                                                     u32 oh, float frame_ms) {
     if (fg_disabled || fg_failed.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Lantern Engine F64: paused while presenting cannot keep up (frame_gen_overload.h); no
+    // inputs, so no generated frame. It starts over with a reset afterwards.
+    if (FrameGenOverload::Paused()) {
+        fg_reset = true;
         return;
     }
     if (!EnsureFrameGeneration(w, h, ow, oh)) {
@@ -2978,15 +2985,24 @@ bool TemporalUpscaler::RecordFrameGeneration(const Display& display, Display& ge
                 {.dstBinding = 2, .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &fin},
             }};
-            static const float threshold = [] {
+            // {threshold, neighbourhood}: Lantern Engine F64's 3x3 UI test with a soft blend,
+            // BB_FRAME_GEN_UI_3X3=1 (off: the per-pixel test as before).
+            struct ComposePush {
+                float threshold;
+                u32 neighbourhood;
+            };
+            static const ComposePush push = [] {
                 const char* env = std::getenv("BB_FRAME_GEN_UI_THRESHOLD");
-                return env ? float(std::atof(env)) : 24.0f / 255.0f;
+                const char* wide = std::getenv("BB_FRAME_GEN_UI_3X3");
+                return ComposePush{env ? float(std::atof(env)) : 24.0f / 255.0f,
+                                   wide && wide[0] == '1' ? 1u : 0u};
             }();
+            static_assert(sizeof(ComposePush) == 2 * sizeof(u32));
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fg_compose_pipeline);
             cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fg_compose_pipeline_layout,
                                      0, writes);
             cmd.pushConstants(*fg_compose_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                              sizeof(threshold), &threshold);
+                              sizeof(push), &push);
             cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         }
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &everything});

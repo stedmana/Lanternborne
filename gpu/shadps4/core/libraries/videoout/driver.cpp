@@ -50,6 +50,7 @@ extern "C" void runtime_wait_report(double frames);
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/frame_gen_overload.h"
 #include "video_core/renderer_vulkan/vk_frame_latency.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -670,14 +671,20 @@ void VideoOutDriver::Flip(const Request& req) {
     // bbport: Lantern Engine's low latency (BbSettings::LowLatency): the flip is reported done to
     // the guest only after its present, so the game cannot run more than a frame ahead of it.
     RunPresenter([this, frame = req.frame, generated = req.generated, hdr = req.port->is_hdr,
-                  half, req, done_after_present = BbSettings::LowLatency()] {
+                  half, req, done_after_present = BbSettings::LowLatency(),
+                  interval = interval_ms] {
         presenter->SetHDR(hdr);
+        Clock::time_point shown{};
         if (generated) {
-            const auto shown = Clock::now();
+            shown = Clock::now();
             presenter->Present(generated);
             std::this_thread::sleep_until(shown + half);
         }
         presenter->Present(frame);
+        if (generated) { // Lantern Engine F64 overload guard (frame_gen_overload.h)
+            FrameGenOverload::NoteCycle(
+                std::chrono::duration<double, std::milli>(Clock::now() - shown).count(), interval);
+        }
         LanternPacingStats::Presented();
         if (done_after_present) {
             FlipDone(req);
