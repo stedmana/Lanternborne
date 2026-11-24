@@ -3561,7 +3561,30 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     BB_SECTION(BindTextures);
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    // bbport (Lantern Engine): a stage the draw-preparation workers did not reach reads its T#s
+    // and their description hashes here, as PrepareResources does, so it can take the memoized
+    // texture set too: in heavy scenes ~40% of draws were unprepared and their full lookups were
+    // two thirds of texture binding. BB_LOCAL_TEXTURE_SETS=0: the full lookup for them, as before.
+    static const bool local_sets = [] {
+        const char* env = std::getenv("BB_LOCAL_TEXTURE_SETS");
+        return !(env && env[0] == '0');
+    }();
+    PreparedStage local{};
+    std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
+    std::array<u64, TextureSet::MaxImages> local_hashes;
+    const PreparedStage* images = prepared;
+    if (!prepared && !on_helper && local_sets && !stage.images.empty() &&
+        stage.images.size() <= TextureSet::MaxImages) {
+        for (u32 i = 0; i < stage.images.size(); ++i) {
+            local_sharps[i] = stage.images[i].GetSharp(stage);
+            local_hashes[i] = ImageDescHash(local_sharps[i], stage.images[i]);
+        }
+        local.image_sharps = local_sharps.data();
+        local.image_hashes = local_hashes.data();
+        local.num_images = static_cast<u32>(stage.images.size());
+        images = &local;
+    }
+    if (!on_helper && BindTexturesFromSet(stage, images, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -3606,7 +3629,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+            images ? images->image_sharps[image_index] : image_desc.GetSharp(stage);
         // bbport: a hash lookup per texture per draw for a diagnostic only.
         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -3649,8 +3672,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
 
         auto& desc_entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
-                     : CachedImageDescEntry(tsharp, image_desc);
+            images ? CachedImageDescEntry(tsharp, image_desc, images->image_hashes[image_index])
+                   : CachedImageDescEntry(tsharp, image_desc);
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
         const auto debug_native = [&](const VideoCore::Image& image) {
             if (!scene_debug_frame || proxy_candidate || !image.scene_proxy) return;
