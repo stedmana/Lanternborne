@@ -112,6 +112,29 @@ public:
         slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
     }
 
+    /// bbport: whether FindImage's result `image_id` for `info` is an exact match: the
+    /// registered image whose guest description has the same address, size, extent, format,
+    /// type, resources and layout (FindImage's own memo test, with equal resources). Images
+    /// register once, their descriptions never change and later images come after them in the
+    /// page table, so a new search finds that image first again for as long as it stays
+    /// registered: a lookup remembered with it outlives other images' (un)registration
+    /// (IsRegisteredImage).
+    [[nodiscard]] bool IsExactMatch(ImageId image_id, const ImageInfo& info) const;
+
+    /// bbport: whether `image_id` is still the registered image `uid` (see IsExactMatch).
+    [[nodiscard]] bool IsRegisteredImage(ImageId image_id, u64 uid) const {
+        if (!image_id || !slot_images.is_allocated(image_id)) {
+            return false;
+        }
+        const Image& image = slot_images[image_id];
+        return image.image_uid == uid && True(image.flags & ImageFlagBits::Registered);
+    }
+
+    /// bbport: the unique id of an image (slot ids are reused, these are not).
+    [[nodiscard]] u64 ImageUid(ImageId image_id) const {
+        return slot_images[image_id].image_uid;
+    }
+
     TileManager& GetTileManager() noexcept {
         return tile_manager;
     }

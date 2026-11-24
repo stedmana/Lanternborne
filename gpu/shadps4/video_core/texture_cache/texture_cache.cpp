@@ -889,6 +889,28 @@ ImageId TextureCache::FindImageLayer(VAddr address, size_t size, u32& layer) {
     return found;
 }
 
+bool TextureCache::IsExactMatch(ImageId image_id, const ImageInfo& info) const {
+    if (!image_id || !slot_images.is_allocated(image_id)) {
+        return false;
+    }
+    const Image& image = slot_images[image_id];
+    // The guest's description: `info` may lack the levels texture quality left out.
+    const ImageInfo& guest = image.guest_info;
+    const auto layout_key = [](const ImageInfo& i) {
+        return std::array<u32, 6>{
+            i.pitch, i.num_bits, i.num_samples, u32(i.tile_mode), u32(i.array_mode),
+            u32(i.props.is_volume) | u32(i.props.is_tiled) << 1 | u32(i.props.is_pow2) << 2 |
+                u32(i.props.is_block) << 3 | u32(i.props.is_depth) << 4 |
+                u32(i.props.has_stencil) << 5 | u32(i.bank_swizzle) << 8 |
+                u32(i.alt_tile) << 16};
+    };
+    return True(image.flags & ImageFlagBits::Registered) &&
+           guest.guest_address == info.guest_address && guest.guest_size == info.guest_size &&
+           guest.size == info.size && guest.pixel_format == info.pixel_format &&
+           guest.type == info.type && guest.resources == info.resources &&
+           layout_key(guest) == layout_key(info);
+}
+
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
     ImageIds image_ids;
     ForEachImageInRegion(address, size, [&](ImageId image_id, Image& image) {
