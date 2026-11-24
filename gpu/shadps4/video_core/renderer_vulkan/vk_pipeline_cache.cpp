@@ -44,6 +44,35 @@
 
 namespace Vulkan {
 
+namespace {
+/// bbport (Lantern S1-F81): every live PipelineCache, for SaveAllForShutdown.
+struct CacheRegistry {
+    std::mutex mutex;
+    std::vector<PipelineCache*> caches;
+};
+
+CacheRegistry& Registry() {
+    // Process lifetime: presenters may be destroyed from another TU's static destructor.
+    static auto* registry = new CacheRegistry;
+    return *registry;
+}
+} // namespace
+
+std::mutex PipelineCache::progress_mutex;
+PrecacheProgress PipelineCache::precache_progress;
+
+PrecacheProgress PipelineCache::GetPrecacheProgress() {
+    std::scoped_lock lock{progress_mutex};
+    return precache_progress;
+}
+
+void PipelineCache::SaveAllForShutdown() {
+    std::scoped_lock lock{Registry().mutex};
+    for (auto* cache : Registry().caches) {
+        cache->Sync();
+    }
+}
+
 using Shader::HwStage;
 using Shader::Output;
 using Shader::SwStage;
@@ -429,10 +458,17 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+    std::scoped_lock lock{Registry().mutex};
+    Registry().caches.push_back(this);
 }
 
-
-PipelineCache::~PipelineCache() = default;
+PipelineCache::~PipelineCache() {
+    {
+        std::scoped_lock lock{Registry().mutex};
+        std::erase(Registry().caches, this);
+    }
+    Sync();
+}
 
 // bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
 std::atomic<u64> g_bb_compile_ns;

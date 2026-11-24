@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <mutex>
 #include <unordered_set>
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
@@ -338,6 +339,18 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 }
 
 void PipelineCache::WarmUp() {
+    // bbport (Lantern S1-F81): progress for a loading screen (GetPrecacheProgress).
+    {
+        std::scoped_lock lock{progress_mutex};
+        precache_progress = {};
+    }
+    struct Complete {
+        ~Complete() {
+            std::scoped_lock lock{progress_mutex};
+            precache_progress.rejected = precache_progress.total - precache_progress.loaded;
+            precache_progress.complete = true;
+        }
+    } complete;
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return;
     }
@@ -389,10 +402,24 @@ void PipelineCache::WarmUp() {
     u32 num_pipelines{};
     u32 num_total_pipelines{};
     u32 num_damaged{};
+    {
+        const auto total = Storage::DataBase::Instance().ListBlobs(Storage::BlobType::PipelineKey).size();
+        std::scoped_lock lock{progress_mutex};
+        precache_progress.total = static_cast<u32>(total);
+    }
 
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
             ++num_total_pipelines;
+            u32 loaded_before = num_pipelines;
+            struct Count {
+                const u32& now;
+                u32 before;
+                ~Count() {
+                    std::scoped_lock lock{progress_mutex};
+                    now != before ? ++precache_progress.loaded : ++precache_progress.rejected;
+                }
+            } count{num_pipelines, loaded_before};
             // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
             // driver) used to stop the game at every start until the cache was deleted by hand
             // (issues #28, #38, #39). It is counted here and the cache is rebuilt below.
@@ -453,6 +480,8 @@ void PipelineCache::WarmUp() {
         Storage::DataBase::Instance().Clear();
         Storage::DataBase::Instance().FinishPreload();
         save_profile();
+        std::scoped_lock lock{progress_mutex};
+        precache_progress.loaded = 0;
         return;
     }
 

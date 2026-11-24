@@ -6,6 +6,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
@@ -117,6 +118,18 @@ struct PrepWorker {
 
 struct PreparedDraw;
 
+/// bbport (Lantern S1-F81): how far the start's pipeline warm-up is (a loading screen's bar).
+struct PrecacheProgress {
+    u32 total{};
+    u32 loaded{};
+    u32 rejected{};
+    bool complete{};
+
+    float Fraction() const {
+        return total ? float(loaded + rejected) / total : (complete ? 1.0f : 0.0f);
+    }
+};
+
 class PipelineCompiler;
 
 class PipelineCache {
@@ -127,6 +140,12 @@ public:
 
     void WarmUp();
     void Sync();
+
+    /// bbport (Lantern S1-F81): available even while the renderer constructor runs WarmUp().
+    static PrecacheProgress GetPrecacheProgress();
+    /// bbport: saves every pipeline cache now (Sync). For exit paths that end the process
+    /// without destructors (_Exit); the caches stay usable for nothing after it.
+    static void SaveAllForShutdown();
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -199,6 +218,9 @@ private:
     [[nodiscard]] bool IsPipelineCacheDirty() const {
         return num_new_pipelines > 0;
     }
+
+    static std::mutex progress_mutex;
+    static PrecacheProgress precache_progress;
 
 private:
     const Instance& instance;
