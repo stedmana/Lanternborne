@@ -146,6 +146,10 @@ int runtime_thread_is_guest(const void *ucontext);
 /* File/IO reads the kernel performs into guest memory: no promotion may freeze those pages meanwhile. */
 void *runtime_memory_io_begin(uintptr_t address, uint64_t size);
 void runtime_memory_io_end(void *token);
+/* Fault-storm breaker and restore-access fallback (src/runtime_memory.c, for bbgpu_handle_fault): see there.
+ * BB_FAULT_RESTORE=0 turns them off. Async-signal-safe (restore takes the runtime lock for reading). */
+int runtime_memory_fault_repeats(uintptr_t pc, uintptr_t address);
+int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated);
 /* bbport (BB_WAIT_PROFILE=1, off by default: it costs CPU): a guest thread was blocked `ns` in the
  * runtime (0 cond, 1 mutex, 2 sema, 3 sleep). Callers skip their clock reads unless
  * runtime_wait_profiling() says the profiler is on. */

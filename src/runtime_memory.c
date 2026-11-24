@@ -2492,6 +2492,71 @@ int runtime_memory_set_granule_allocator(int (*alloc)(uint64_t phys, uint64_t si
     compactor_start();
     return 0;
 }
+/* ---- Fault-storm breaker and restore-access fallback (S4-14; the technique of Lantern Engine's bbgpu.cpp and
+ * runtime_memory_restore_access), called from the GPU library's fault handler (bbgpu_handle_fault) ----
+ * runtime_memory_fault_repeats: 1 when this thread's fault at host pc `pc` on `address` is the 64th in a row on the
+ * same pc and address, each within 1 ms of the last (a livelock: GPU page tracking "handles" the fault and the
+ * page is protected again before the access is retried), then the count starts over. Async-signal-safe.
+ * runtime_memory_restore_access: gives the host page holding address the guest's own protection back when the
+ * guest's protection allows the access (is_write: a write) and nothing else owns the page's protection: no trap
+ * reason on it (UMA watches, data newer in the GPU, homed textures), no speculative reader's recovery point on
+ * this thread (its recovery runs instead). 1: the access can be retried; 0: a real fault. repeated: called for a
+ * fault storm (else for a fault nothing handled). The first 8 restores, then powers of two, are logged.
+ * BB_FAULT_RESTORE=0 turns both off. */
+#define FAULT_REPEAT_LIMIT 64
+#define FAULT_REPEAT_GAP_NS UINT64_C(1000000)
+static __thread struct { uintptr_t pc, address; uint64_t last_ns; unsigned count; } fault_repeat;
+static int fault_restore_enabled(void) {
+    static int enabled=-1;
+    int v=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("BB_FAULT_RESTORE"); v=!(e && e[0]=='0'); __atomic_store_n(&enabled,v,__ATOMIC_RELAXED); }
+    return v;
+}
+int runtime_memory_fault_repeats(uintptr_t pc, uintptr_t address) {
+    if (!fault_restore_enabled()) return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    const uint64_t now=(uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+    if (pc!=fault_repeat.pc || address!=fault_repeat.address || now-fault_repeat.last_ns>FAULT_REPEAT_GAP_NS) {
+        fault_repeat.pc=pc; fault_repeat.address=address; fault_repeat.last_ns=now; fault_repeat.count=0;
+        return 0;
+    }
+    fault_repeat.last_ns=now;
+    if (++fault_repeat.count<FAULT_REPEAT_LIMIT) return 0;
+    fault_repeat.count=0;
+    return 1;
+}
+int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated) {
+    if (!fault_restore_enabled() || runtime_fault_recover) return 0;
+    const uint64_t hp=host_page();
+    const uintptr_t page=address & ~(uintptr_t)(hp-1);
+    for (uintptr_t p=page; p<page+hp; p+=4096) if (runtime_memory_trap_reasons(p)) return 0;
+    int usable=0;
+    read_lock();
+    const size_t i=vma_index(address);
+    if (i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED) {
+        const int guest=host_prot(vmas[i].prot);
+        if (guest & (is_write ? PROT_WRITE : PROT_READ)) {
+            const uintptr_t a=page>vmas[i].start ? page : vmas[i].start, b=page+hp<vmas[i].end ? page+hp : vmas[i].end;
+            usable=!mprotect((void *)a,b-a,guest);
+        }
+    }
+    read_unlock();
+    if (usable) {
+        static unsigned notes;
+        const unsigned n=__atomic_add_fetch(&notes,1,__ATOMIC_RELAXED);
+        if (n<=8 || !(n & (n-1))) {
+            char line[256];
+            int length=snprintf(line,sizeof(line),"Runtime: %s fault at %#lx: guest page left protected (%s); access restored (%u so far)\n",
+                                is_write ? "write" : "read",(unsigned long)address,
+                                repeated ? "the fault repeats after GPU page tracking handled it" : "nothing handled it",n);
+            if (length<0) length=0;
+            if (length>=(int)sizeof(line)) length=(int)sizeof(line)-1;
+            const ssize_t written=write(2,line,(size_t)length); (void)written;
+        }
+    }
+    return usable;
+}
 /* Host view of a guest range, for the GPU backend: the range must be mapped. */
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
