@@ -15,7 +15,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define MAX_FILES 1024
@@ -37,13 +40,21 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file. */
-typedef struct { int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
+/* pins: operations using the descriptor right now (pin/unpin). A close marks the file closing (new operations
+ * see EBADF) and waits for the pins to go before it closes the host descriptor and frees the slot: a close racing
+ * a read can no longer close, or let an open reuse, the host descriptor the read is using.
+ * regular: a regular file (fstat at open): read_retrying reads those to the end of the request. */
+typedef struct {
+    int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp;
+    unsigned pins; int closing, regular;
+} File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t unpinned=PTHREAD_COND_INITIALIZER; /* a closing file's last pin went (with lock) */
 
 static int save_path(const char *p) { return p && !strncmp(p,"/savedata",9); }
 static int temp_name(const char *name) {
@@ -88,11 +99,13 @@ void runtime_file_unmount(const char *guest) {
     }
     pthread_mutex_unlock(&lock);
 }
+static int brazilian(void);
 static char user_root[512]="user";
 const char *runtime_file_user_dir(void) { return user_root; }
 void runtime_file_configure(const char *app0,const char *user) {
     char path[600];
     snprintf(user_root,sizeof(user_root),"%s",user);
+    if (brazilian()) puts("Runtime: Brazilian Portuguese requested (game text and voices redirected to porbr/ptb where present)");
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
     const char *writable[]={"temp0","download0","data"};
@@ -104,6 +117,57 @@ void runtime_file_configure(const char *app0,const char *user) {
         runtime_file_mount(guest,path);
     }
 }
+/* The host path of a full guest path by the longest matching mount; 0 or ENOENT/ENAMETOOLONG. */
+static int translate_mounted(const char *full,char *out,size_t size) {
+    pthread_mutex_lock(&lock);
+    size_t best=0; const Mount *m=NULL;
+    for (size_t i=0;i<mount_count;++i) {
+        size_t n=strlen(mounts[i].guest);
+        if (!strncmp(full,mounts[i].guest,n) && (full[n]=='/' || !full[n]) && n>best) { best=n; m=&mounts[i]; }
+    }
+    int result=0;
+    if (!m) result=ENOENT;
+    else if ((size_t)snprintf(out,size,"%s%s",m->host,full+best)>=size) result=ENAMETOOLONG;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+/* Brazilian Portuguese (BB_LANGUAGE=17; technique of Lantern Engine's file.c): the game can fall back to another
+ * language despite system language 17, so its text (dvdroot_ps4/msg|menu/<language>/) and voice banks
+ * (dvdroot_ps4/sound/<name>_<voice>.fsb) are redirected to the Brazilian ones (porbr, ptb) when those exist. The
+ * guest path is rewritten, not the host path, so mounts (mods) still apply. 1 and `localized` set when the path
+ * has a Brazilian counterpart. */
+static int brazilian(void) {
+    static int value=-1;
+    int v=__atomic_load_n(&value,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("BB_LANGUAGE"); v=e && !strcmp(e,"17"); __atomic_store_n(&value,v,__ATOMIC_RELAXED); }
+    return v;
+}
+static int brazilian_path(const char *full,char *localized,size_t size) {
+    const char *relative=!strncmp(full,"/app0/",6) ? full+6 : !strncmp(full,"/hostapp/",9) ? full+9 : NULL;
+    if (!relative || strncmp(relative,"dvdroot_ps4/",12) || strlen(full)>=size) return 0;
+    const char *part=relative+12;
+    const char *folder=!strncmp(part,"msg/",4) ? part+4 : !strncmp(part,"menu/",5) ? part+5 : NULL;
+    if (folder) {
+        static const char *const languages[]={"engus","enggb","rusru","jpnjp","frafr","spaes","spaar","deude","itait","porpt"};
+        for (size_t i=0;i<sizeof(languages)/sizeof(*languages);++i) {
+            if (strncmp(folder,languages[i],5) || folder[5]!='/') continue;
+            strcpy(localized,full);
+            memcpy(localized+(folder-full),"porbr",5);
+            return 1;
+        }
+    } else if (!strncmp(part,"sound/",6)) {
+        const char *suffix=strrchr(part+6,'_');
+        static const char *const voices[]={"eng","ded","esa","ese","frf","iti","jaj"};
+        if (!suffix || strlen(suffix)!=8 || strcmp(suffix+4,".fsb")) return 0;
+        for (size_t i=0;i<sizeof(voices)/sizeof(*voices);++i) {
+            if (strncmp(suffix+1,voices[i],3)) continue;
+            strcpy(localized,full);
+            memcpy(localized+(suffix+1-full),"ptb",3);
+            return 1;
+        }
+    }
+    return 0;
+}
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
     if (!guest || !*guest) return ENOENT;
@@ -112,16 +176,15 @@ static int translate(const char *guest,char *out,size_t size) {
     else snprintf(buffer,sizeof(buffer),"%s",guest);
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
-    pthread_mutex_lock(&lock);
-    size_t best=0; const Mount *m=NULL;
-    for (size_t i=0;i<mount_count;++i) {
-        size_t n=strlen(mounts[i].guest);
-        if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
+    int result=-1;
+    if (brazilian()) {
+        char localized[1024], host[1024];
+        struct stat st;
+        if (brazilian_path(buffer,localized,sizeof(localized)) && !translate_mounted(localized,host,sizeof(host)) &&
+            !stat(host,&st) && S_ISREG(st.st_mode))
+            result=(size_t)snprintf(out,size,"%s",host)>=size ? ENAMETOOLONG : 0;
     }
-    int result=0;
-    if (!m) result=ENOENT;
-    else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
-    pthread_mutex_unlock(&lock);
+    if (result<0) result=translate_mounted(buffer,out,size);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     /* BB_FILE_TRACE=1: every guest path the game opens, stats or checks (mods, missing files). */
     static int trace=-1;
@@ -215,8 +278,25 @@ static void convert_stat(const struct stat *s,GuestStat *g) {
     g->birthtime=g->ctime;
 }
 static File *get(int fd) {
-    if (fd<3 || fd>=MAX_FILES || !files[fd].used) return NULL;
+    if (fd<3 || fd>=MAX_FILES || !files[fd].used || files[fd].closing) return NULL;
     return &files[fd];
+}
+/* A guest descriptor held for one operation: file NULL for stdio (0-2, host = fd) and for a bad descriptor
+ * (host -1). The File stays valid, and its host descriptor open, until unpin. */
+typedef struct { File *file; int host, regular; } Pinned;
+static Pinned pin(int fd) {
+    if (fd>=0 && fd<3) return (Pinned){NULL,fd,0};
+    pthread_mutex_lock(&lock);
+    File *f=get(fd);
+    if (f) ++f->pins;
+    pthread_mutex_unlock(&lock);
+    return f ? (Pinned){f,f->host,f->regular} : (Pinned){NULL,-1,0};
+}
+static void unpin(Pinned p) {
+    if (!p.file) return;
+    pthread_mutex_lock(&lock);
+    if (!--p.file->pins && p.file->closing) pthread_cond_broadcast(&unpinned);
+    pthread_mutex_unlock(&lock);
 }
 /* BB_AUDIO_TRACE=1: sound file opens and failed reads (missing game sounds). */
 static int audio_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_AUDIO_TRACE"); v=e && e[0]=='1'; } return v; }
@@ -304,6 +384,153 @@ static int commit_file(const File *f) {
     sync_directory(f->commit);
     return 0;
 }
+/* Map-area read-ahead (BB_MAP_READAHEAD, default on; technique of Lantern Engine's file_stream.c prefetch): the
+ * first time the game opens a file in a map folder (/map/mXX_.../), a low-priority thread reads that folder's
+ * files once (each at most BB_MAP_READAHEAD_FILE_MB, default 32 MiB; at most BB_MAP_READAHEAD_MB, default 1024 MiB
+ * per folder; 1 MiB reads) so the area's later streaming finds them in the page cache: slow SD cards and FUSE/SAF
+ * storage hitch less while walking. It reads only while the game's own reads are idle (none in flight, the last
+ * one 500 ms ago), and only while MemAvailable stays above BB_MAP_READAHEAD_FREE_MB (default 1536 MiB): page cache
+ * competes with the game's memory on small devices. Real reads, not posix_fadvise(WILLNEED), which FUSE may
+ * ignore. BB_MAP_READAHEAD=0 turns it off. */
+enum { RA_QUEUE=32, RA_SEEN=1024, RA_CHUNK=1<<20, RA_PATH=1024 };
+#define RA_IDLE_NS UINT64_C(500000000)
+static pthread_mutex_t ra_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ra_wake=PTHREAD_COND_INITIALIZER;
+static char ra_queue[RA_QUEUE][RA_PATH];
+static unsigned ra_head, ra_tail, ra_seen_count;
+static uint64_t ra_seen[RA_SEEN];
+static int ra_started;
+static uint64_t ra_folder_limit, ra_file_limit, ra_free_limit;
+static uint64_t game_reads_in_flight, last_game_read_ns, ra_files, ra_bytes, ra_folders, ra_skipped_memory;
+static uint64_t ra_now_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+}
+static uint64_t ra_megabytes(const char *name,uint64_t fallback) {
+    const char *v=getenv(name);
+    return (v && *v ? strtoull(v,NULL,10) : fallback)<<20;
+}
+static int readahead_on(void) {
+    static int on=-1;
+    int v=__atomic_load_n(&on,__ATOMIC_ACQUIRE);
+    if (v<0) {
+        const char *e=getenv("BB_MAP_READAHEAD");
+        ra_folder_limit=ra_megabytes("BB_MAP_READAHEAD_MB",1024);
+        ra_file_limit=ra_megabytes("BB_MAP_READAHEAD_FILE_MB",32);
+        ra_free_limit=ra_megabytes("BB_MAP_READAHEAD_FREE_MB",1536);
+        v=!(e && e[0]=='0');
+        __atomic_store_n(&on,v,__ATOMIC_RELEASE);
+    }
+    return v;
+}
+/* Around every read of the game: the read-ahead waits for them. */
+static void game_read_begin(void) { __atomic_add_fetch(&game_reads_in_flight,1,__ATOMIC_RELAXED); }
+static void game_read_end(void) {
+    const int err=errno;
+    __atomic_store_n(&last_game_read_ns,ra_now_ns(),__ATOMIC_RELAXED);
+    __atomic_sub_fetch(&game_reads_in_flight,1,__ATOMIC_RELAXED);
+    errno=err;
+}
+static uint64_t mem_available(void) { /* bytes; UINT64_MAX when unknown */
+    int f=open("/proc/meminfo",O_RDONLY|O_CLOEXEC);
+    if (f<0) return UINT64_MAX;
+    char text[2048];
+    ssize_t n=read(f,text,sizeof(text)-1);
+    close(f);
+    if (n<=0) return UINT64_MAX;
+    text[n]=0;
+    const char *at=strstr(text,"MemAvailable:");
+    return at ? strtoull(at+13,NULL,10)<<10 : UINT64_MAX;
+}
+static void readahead_file(const char *path,unsigned char *buffer) {
+    int f=open(path,O_RDONLY|O_CLOEXEC);
+    if (f<0) return;
+    (void)posix_fadvise(f,0,0,POSIX_FADV_SEQUENTIAL);
+    for (uint64_t at=0; at<ra_file_limit;) {
+        while (__atomic_load_n(&game_reads_in_flight,__ATOMIC_RELAXED) ||
+               ra_now_ns()<__atomic_load_n(&last_game_read_ns,__ATOMIC_RELAXED)+RA_IDLE_NS) {
+            struct timespec t={0,20000000}; nanosleep(&t,NULL);
+        }
+        const ssize_t n=pread(f,buffer,RA_CHUNK,(off_t)at);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) break;
+        at+=(uint64_t)n;
+        __atomic_add_fetch(&ra_bytes,(uint64_t)n,__ATOMIC_RELAXED);
+        if (n<RA_CHUNK) break;
+    }
+    close(f);
+    __atomic_add_fetch(&ra_files,1,__ATOMIC_RELAXED);
+}
+static void readahead_folder(const char *folder,unsigned char *buffer) {
+    DIR *d=opendir(folder);
+    if (!d) return;
+    uint64_t total=0;
+    for (struct dirent *e; (e=readdir(d));) {
+        if (e->d_name[0]=='.') continue;
+        char path[RA_PATH+300];
+        if ((size_t)snprintf(path,sizeof(path),"%s/%s",folder,e->d_name)>=sizeof(path)) continue;
+        struct stat st;
+        if (stat(path,&st) || !S_ISREG(st.st_mode) || !st.st_size) continue;
+        const uint64_t size=(uint64_t)st.st_size<ra_file_limit ? (uint64_t)st.st_size : ra_file_limit;
+        if (total+size>ra_folder_limit) break;
+        const uint64_t available=mem_available();
+        if (available!=UINT64_MAX && available<ra_free_limit+size) { __atomic_add_fetch(&ra_skipped_memory,1,__ATOMIC_RELAXED); break; }
+        readahead_file(path,buffer);
+        total+=size;
+    }
+    closedir(d);
+    __atomic_add_fetch(&ra_folders,1,__ATOMIC_RELAXED);
+}
+static void *readahead_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(),"bb:readahead");
+    struct sched_param param={0};
+    if (sched_setscheduler(0,SCHED_IDLE,&param)) setpriority(PRIO_PROCESS,0,19); /* this thread only (Linux) */
+    unsigned char *buffer=malloc(RA_CHUNK);
+    if (!buffer) return NULL;
+    char folder[RA_PATH];
+    for (;;) {
+        pthread_mutex_lock(&ra_lock);
+        while (ra_head==ra_tail) pthread_cond_wait(&ra_wake,&ra_lock);
+        memcpy(folder,ra_queue[ra_head%RA_QUEUE],sizeof(folder));
+        ++ra_head;
+        pthread_mutex_unlock(&ra_lock);
+        readahead_folder(folder,buffer);
+    }
+    return NULL;
+}
+/* After the game opened guest (host path `host`). */
+static void readahead_note(const char *guest,const char *host) {
+    const char *map=strstr(guest,"/map/m");
+    if (!map || !strchr(map+5,'/') || !readahead_on()) return;
+    const char *slash=strrchr(host,'/');
+    if (!slash || slash==host || (size_t)(slash-host)>=RA_PATH) return;
+    uint64_t hash=UINT64_C(0xcbf29ce484222325);
+    for (const char *p=host; p<slash; ++p) hash=(hash^(unsigned char)*p)*UINT64_C(0x100000001b3);
+    pthread_mutex_lock(&ra_lock);
+    for (unsigned i=0;i<ra_seen_count;++i) if (ra_seen[i]==hash) { pthread_mutex_unlock(&ra_lock); return; }
+    if (ra_seen_count==RA_SEEN || ra_tail-ra_head==RA_QUEUE) { pthread_mutex_unlock(&ra_lock); return; }
+    ra_seen[ra_seen_count++]=hash;
+    char *slot=ra_queue[ra_tail%RA_QUEUE];
+    memcpy(slot,host,(size_t)(slash-host));
+    slot[slash-host]=0;
+    ++ra_tail;
+    const int start=!ra_started;
+    ra_started=1;
+    pthread_cond_signal(&ra_wake);
+    pthread_mutex_unlock(&ra_lock);
+    if (start) {
+        pthread_t thread; pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&thread,&attr,readahead_thread,NULL))
+            fputs("Runtime: map read-ahead thread could not start\n",stderr);
+        else printf("Runtime: map read-ahead on (BB_MAP_READAHEAD=0 turns it off): %llu MiB per folder, %llu MiB per file, "
+                    "while more than %llu MiB are available\n",(unsigned long long)(ra_folder_limit>>20),
+                    (unsigned long long)(ra_file_limit>>20),(unsigned long long)(ra_free_limit>>20));
+        pthread_attr_destroy(&attr);
+    }
+}
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
@@ -333,7 +560,8 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    const int have_stat=!fstat(host,&s);
+    if (have_stat && S_ISDIR(s.st_mode)) dir=list_directory(path);
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
@@ -342,7 +570,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         if (temp) unlink(temp);
         free(commit); free(temp); return -EMFILE;
     }
-    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp};
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.regular=!dir && have_stat && S_ISREG(s.st_mode)};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -359,6 +587,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         }
     }
     if (save_trace() && save_path(guest)) printf("Save trace: open(%s) -> fd %d\n",guest,fd);
+    if (!dir && !save_path(guest)) readahead_note(guest,path);
     return fd;
 }
 static int64_t do_close(int fd) {
@@ -366,6 +595,8 @@ static int64_t do_close(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+    f->closing=1; /* new operations get EBADF; the slot stays taken until the last pin goes */
+    while (f->pins) pthread_cond_wait(&unpinned,&lock);
     File closed=*f;
     *f=(File){0};
     pthread_mutex_unlock(&lock);
@@ -378,18 +609,15 @@ static int64_t do_close(int fd) {
     free(closed.commit); free(closed.temp);
     return result;
 }
-static int host_fd(int fd) {
-    if (fd>=0 && fd<3) return fd;
-    File *f=get(fd);
-    return f ? f->host : -1;
-}
-static int host_fd_written(int fd) {
-    if (fd>=0 && fd<3) return fd;
-    File *f=get(fd);
-    if (!f) return -1;
-    if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
-    f->dirty=1;
-    return f->host;
+/* pin for a write: a save file's copy is committed at close only once written. */
+static Pinned pin_written(int fd) {
+    Pinned p=pin(fd);
+    File *f=p.file;
+    if (f) {
+        if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
+        f->dirty=1;
+    }
+    return p;
 }
 /* The GPU side is told of the write first (runtime_memory_note_write: its tracking unprotects the
  * range). Pages protected again meanwhile would make the kernel's copy fail with EFAULT instead
@@ -408,11 +636,9 @@ static void touch_for_write(void *buffer,uint64_t size) {
  * (unified memory arms many more traps: the game stopped with its own exception, exit 23, while an
  * area streamed in). So the rest is read too, the pages touched again, until the request is full,
  * the file ends (0) or a real error; EFAULT with nothing read is retried a few times as before. */
-static ssize_t read_retrying(int h,void *buffer,uint64_t size,int64_t offset,int positional) {
-    struct stat st;
-    /* Only a regular file is read to the end of the request: a pipe, socket or device returns what
-     * it has, and asking it for more would block. */
-    const int regular=!fstat(h,&st) && S_ISREG(st.st_mode);
+static ssize_t read_retrying(int h,int regular,void *buffer,uint64_t size,int64_t offset,int positional) {
+    /* Only a regular file (known since the open: no fstat per read) is read to the end of the request: a
+     * pipe, socket or device returns what it has, and asking it for more would block. */
     uint64_t done=0;
     int faults=0;
     while (done<size) {
@@ -468,28 +694,40 @@ static void note_read(int fd,int h,const void *buffer,uint64_t size,int64_t offs
     errno=err;
 }
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
-    int h=host_fd(fd);
+    const Pinned p=pin(fd);
+    const int h=p.host;
     if (h<0) { errno=EBADF; note_read(fd,-1,buffer,size,0,0,-1); return -EBADF; }
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size); /* no granule promotion freezes the pages meanwhile */
     touch_for_write(buffer,size);
-    ssize_t n=read_retrying(h,buffer,size,0,0);
+    game_read_begin();
+    ssize_t n=read_retrying(h,p.regular,buffer,size,0,0);
+    game_read_end();
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,0,0,n);
     runtime_memory_io_end(guard);
+    const int err=errno;
+    unpin(p);
+    errno=err;
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd(fd);
+    const Pinned p=pin(fd);
+    const int h=p.host;
     if (h<0) { errno=EBADF; note_read(fd,-1,buffer,size,offset,1,-1); return -EBADF; }
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size);
     touch_for_write(buffer,size);
-    ssize_t n=read_retrying(h,buffer,size,offset,1);
+    game_read_begin();
+    ssize_t n=read_retrying(h,p.regular,buffer,size,offset,1);
+    game_read_end();
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,offset,1,n);
     runtime_memory_io_end(guard);
+    const int err=errno;
+    unpin(p);
+    errno=err;
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -561,43 +799,52 @@ size_t runtime_panic_text(char *out,size_t size) {
     return n;
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
     touch_for_read(buffer,size);
     if (fd==1 || fd==2) panic_note_output((const char *)buffer,size);
-    ssize_t n=write(h,buffer,size);
-    if (n<0) return -errno;
-    __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
-    return n;
+    ssize_t n=write(p.host,buffer,size);
+    const int64_t result=n<0 ? -errno : n;
+    unpin(p);
+    if (n>=0) __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
+    return result;
 }
 static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
     touch_for_read(buffer,size);
-    ssize_t n=pwrite(h,buffer,size,offset);
-    return n<0 ? -errno : n;
+    ssize_t n=pwrite(p.host,buffer,size,offset);
+    const int64_t result=n<0 ? -errno : n;
+    unpin(p);
+    return result;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
-    if (save_trace()) { File *t=get(fd); if (t && save_path(t->path)) printf("Save trace: lseek(fd %d, %lld, %d)\n",fd,(long long)offset,whence); }
-    File *f=get(fd);
-    if (!f) return -EBADF;
-    if (whence<0 || whence>2) return -EINVAL;
-    if (f->dir) {
+    const Pinned p=pin(fd);
+    File *f=p.file;
+    if (!f) return -EBADF; /* stdio too, as before */
+    if (save_trace() && save_path(f->path)) printf("Save trace: lseek(fd %d, %lld, %d)\n",fd,(long long)offset,whence);
+    int64_t result;
+    if (whence<0 || whence>2) result=-EINVAL;
+    else if (f->dir) {
         /* Directory offsets are entry indices for getdirentries. */
-        if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
-        return -EINVAL;
+        if (whence==0 && offset>=0) { f->position=(size_t)offset; result=offset; }
+        else result=-EINVAL;
+    } else {
+        off_t r=lseek(f->host,offset,whence);
+        result=r<0 ? -errno : r;
     }
-    off_t r=lseek(f->host,offset,whence);
-    return r<0 ? -errno : r;
+    unpin(p);
+    return result;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
-    if (save_trace()) { File *t=get(fd); if (t && save_path(t->path)) printf("Save trace: fstat(fd %d)\n",fd); }
-    int h=host_fd(fd);
-    if (h<0) return -EBADF;
-    if (!out) return -EFAULT;
+    const Pinned p=pin(fd);
+    if (p.host<0) return -EBADF;
+    if (save_trace() && p.file && save_path(p.file->path)) printf("Save trace: fstat(fd %d)\n",fd);
     struct stat s;
-    if (fstat(h,&s)) return -errno;
-    convert_stat(&s,out); return 0;
+    int64_t result=!out ? -EFAULT : fstat(p.host,&s) ? -errno : 0;
+    unpin(p);
+    if (!result) convert_stat(&s,out);
+    return result;
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
     char path[1024]; struct stat s;
@@ -661,9 +908,11 @@ static int64_t do_rename(const char *from,const char *to) {
     return r;
 }
 static int64_t do_ftruncate(int fd,int64_t length) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
-    return ftruncate(h,length) ? -errno : 0;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
+    const int64_t result=ftruncate(p.host,length) ? -errno : 0;
+    unpin(p);
+    return result;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
@@ -674,7 +923,13 @@ static int64_t do_truncate(const char *guest,int64_t length) {
     if (save_trace() && save_path(guest)) printf("Save trace: truncate(%s, %lld)\n",guest,(long long)length);
     return truncate(path,length) ? -errno : 0;
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t do_fsync(int fd) {
+    const Pinned p=pin(fd);
+    if (p.host<0) return -EBADF;
+    const int64_t result=fsync(p.host) ? -errno : 0;
+    unpin(p);
+    return result;
+}
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
@@ -751,6 +1006,10 @@ int runtime_file_translate(const char *guest,char *out,size_t size) { return tra
 void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu, failed reads=%zu, short reads=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing,failed_reads,short_reads);
+    if (__atomic_load_n(&ra_folders,__ATOMIC_RELAXED) || __atomic_load_n(&ra_skipped_memory,__ATOMIC_RELAXED))
+        printf("Runtime: map read-ahead folders=%llu, files=%llu, bytes=%llu, stopped for low memory=%llu\n",
+               (unsigned long long)__atomic_load_n(&ra_folders,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&ra_files,__ATOMIC_RELAXED),
+               (unsigned long long)__atomic_load_n(&ra_bytes,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&ra_skipped_memory,__ATOMIC_RELAXED));
 }
 #else
 uintptr_t runtime_file_resolve(const char *name) { (void)name; return 0; }

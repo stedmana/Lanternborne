@@ -34,6 +34,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
+#include "common/signal_context.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
 #include "core/emulator_settings.h"
@@ -61,6 +62,9 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 void runtime_memory_set_note_write_hook(RuntimeGpuRange note);
 void runtime_memory_set_cpu_write_hook(RuntimeGpuRange hook);
 void runtime_memory_set_prepare_write_hook(RuntimeGpuRange hook);
+// S4-14 (runtime_memory.c). Weak: the renderer tests link the library without a runtime (absent: no breaker).
+__attribute__((weak)) int runtime_memory_fault_repeats(uintptr_t pc, uintptr_t address);
+__attribute__((weak)) int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated);
 }
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -347,10 +351,27 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     if (BbFreeCheck::OnTrapFault(ucontext, reinterpret_cast<std::uint64_t>(address))) {
         return 1;
     }
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(Common::GetRip(ucontext));
+    const uintptr_t at = reinterpret_cast<uintptr_t>(address);
     if (Core::Signals::Instance()->DispatchAccessViolation(ucontext, address)) {
+        // S4-14 fault-storm breaker (Lantern Engine): the same access faulting again and again although page
+        // tracking handled it (the page is protected again before the retry) gets the guest's protection back.
+        if (runtime_memory_fault_repeats && runtime_memory_restore_access && runtime_memory_fault_repeats(pc, at)) {
+            runtime_memory_restore_access(at, Common::IsWriteError(ucontext) ? 1 : 0, 1);
+        }
         return 1;
     }
-    return BbFreeCheck::OnStaleTrapFault(reinterpret_cast<std::uint64_t>(address)) ? 1 : 0;
+    if (BbFreeCheck::OnStaleTrapFault(reinterpret_cast<std::uint64_t>(address))) {
+        return 1;
+    }
+    // S4-14 restore-access fallback: a guest page left more protected than the guest's own protection, with no
+    // handler for it, is opened instead of crashing. Not an instruction fetch (pc on the faulting page), and not
+    // when restoring did not help (the same fault repeats: it crashes with its report).
+    if (!runtime_memory_fault_repeats || !runtime_memory_restore_access || (pc >> 12) == (at >> 12) ||
+        runtime_memory_fault_repeats(pc, at)) {
+        return 0;
+    }
+    return runtime_memory_restore_access(at, Common::IsWriteError(ucontext) ? 1 : 0, 0);
 }
 
 extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {

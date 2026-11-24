@@ -146,11 +146,23 @@ int runtime_thread_is_guest(const void *ucontext);
 /* File/IO reads the kernel performs into guest memory: no promotion may freeze those pages meanwhile. */
 void *runtime_memory_io_begin(uintptr_t address, uint64_t size);
 void runtime_memory_io_end(void *token);
+/* Fault-storm breaker and restore-access fallback (src/runtime_memory.c, for bbgpu_handle_fault): see there.
+ * BB_FAULT_RESTORE=0 turns them off. Async-signal-safe (restore takes the runtime lock for reading). */
+int runtime_memory_fault_repeats(uintptr_t pc, uintptr_t address);
+int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated);
 /* bbport (BB_WAIT_PROFILE=1, off by default: it costs CPU): a guest thread was blocked `ns` in the
  * runtime (0 cond, 1 mutex, 2 sema, 3 sleep). Callers skip their clock reads unless
  * runtime_wait_profiling() says the profiler is on. */
 int runtime_wait_profiling(void);
 void runtime_wait_note(int kind, uint64_t ns);
+/* Blocked-thread registry (src/runtime_blocked.c): a guest thread about to block with no timeout in a mutex
+ * (object: the GuestMutex, detail: its holder's tid when known), a semaphore (object: id, detail: count needed)
+ * or a condition variable (object: the cond, detail: the mutex) notes it; runtime_block_end(slot) when it wakes.
+ * runtime_blocked_report writes one line per blocked thread to fd (async-signal-safe) and returns how many. */
+enum { RUNTIME_BLOCK_MUTEX = 1, RUNTIME_BLOCK_SEMA = 2, RUNTIME_BLOCK_COND = 3 };
+int runtime_block_begin(int kind, uintptr_t object, uintptr_t detail);
+void runtime_block_end(int slot);
+size_t runtime_blocked_report(int fd);
 void runtime_wait_report(double frames);
 void runtime_guest_call_sites(uint64_t out[3]);
 /* bbport: times the game's heap asked for more memory (posix_mmap): a sign it leaks. */
@@ -237,4 +249,7 @@ void runtime_savedata_configure(const char *title);
 uintptr_t runtime_savedata_resolve(const char *name);
 void runtime_savedata_report(void);
 void runtime_thread_attach_host(const char *name);
+/* Host nice of an audio thread (src/runtime_thread.c): audio 1 raises the thread `tid` (0: the calling thread) to
+ * ANDROID_PRIORITY_AUDIO, 0 puts a raised one back. Off with BB_AUDIO_THREAD_PRIORITY=0. 0 or -1 (not allowed). */
+int runtime_audio_thread_priority(int tid, int audio);
 #endif

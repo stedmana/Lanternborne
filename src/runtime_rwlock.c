@@ -22,7 +22,13 @@ typedef struct Rwlock {
 } Rwlock;
 typedef struct { int64_t seconds, nanoseconds; } GuestTime;
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
-static Rwlock *registry;
+/* Live rwlocks, chained by `next` in buckets by a Fibonacci hash of the handle: every lock operation looks
+ * its handle up (twice), so a walk of every rwlock would cost each operation O(rwlocks). */
+enum { BUCKET_BITS = 10 };
+static Rwlock *registry[1u << BUCKET_BITS];
+static Rwlock **bucket_of(const Rwlock *handle) {
+    return &registry[(uint64_t)(uintptr_t)handle * UINT64_C(0x9E3779B97F4A7C15) >> (64 - BUCKET_BITS)];
+}
 static size_t created, reads, writes, unlocks;
 static int32_t error(int e) {
     if (!e) return 0;
@@ -41,7 +47,7 @@ static int32_t error(int e) {
 }
 /* All helpers ending in _locked require registry_lock. */
 static Rwlock *find_locked(Rwlock *handle) {
-    for (Rwlock *r=registry; r; r=r->next) if (r==handle) return r;
+    for (Rwlock *r=*bucket_of(handle); r; r=r->next) if (r==handle) return r;
     return NULL;
 }
 static int create_locked(Rwlock **out) {
@@ -49,7 +55,8 @@ static int create_locked(Rwlock **out) {
     if (!r) return ENOMEM;
     int e=pthread_rwlock_init(&r->native,NULL);
     if (e) { free(r); return e; }
-    r->next=registry; registry=r; *out=r; ++created; return 0;
+    Rwlock **head=bucket_of(r);
+    r->next=*head; *head=r; *out=r; ++created; return 0;
 }
 static ABI int32_t rw_init(Rwlock **out, void *const *attr, const char *name) {
     (void)name;
@@ -137,7 +144,7 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     if (r->inflight || r->holders) { pthread_mutex_unlock(&registry_lock); return error(EBUSY); }
     int e=pthread_rwlock_destroy(&r->native);
     if (!e) {
-        Rwlock **link=&registry;
+        Rwlock **link=bucket_of(r);
         while (*link!=r) link=&(*link)->next;
         *link=r->next; free(r); *handle=(Rwlock *)(uintptr_t)1;
     }

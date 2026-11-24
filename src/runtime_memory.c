@@ -43,7 +43,6 @@ static uint64_t pool_size_bytes(void) {
 #define PAGE UINT64_C(16384)
 #define USER_MIN UINT64_C(0x1000000000)
 #define USER_MAX UINT64_C(0xfc00000000)
-#define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
 #define ACCESS ((int32_t)UINT32_C(0x8002000d))
@@ -51,7 +50,7 @@ static uint64_t pool_size_bytes(void) {
 #define MAP_FIXED_FLAG 0x10
 #define MAP_NO_OVERWRITE 0x80
 enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE };
-typedef struct { uint64_t start, size; int type, used; } Block;
+typedef struct { uint64_t start, size; int type; } Block;
 typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; } Vma;
 typedef struct {
     uintptr_t start, end; uint64_t offset; int32_t protection, memory_type;
@@ -68,18 +67,32 @@ _Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
  * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
-/* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+/* Odd while a writer holds the lock; readers' region caches are valid for one even value. It is also the
+ * sequence of the lock-free lookups (runtime_memory_clamp/region): every change of the table happens between
+ * write_lock and write_unlock, so a lookup that saw the same even value before and after it read a consistent
+ * table. The release fence after the odd increment keeps the table's stores from being seen before it. */
 static uint64_t table_generation;
 static void write_lock(void) {
-    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+    if (!exclusive_depth++) {
+        pthread_rwlock_wrlock(&lock);
+        __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
 }
 static void write_unlock(void) {
     if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
 static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
-static Block blocks[LIMIT];
-static Vma *vmas; static size_t vma_count, vma_capacity;
+/* Allocated direct memory: blocks sorted by start, never overlapping (adjacent ones are not merged: each keeps
+ * its memory type). Read under the runtime lock, changed under it exclusively; grown on demand. */
+static Block *blocks; static size_t block_count, block_capacity;
+/* The mapping table, sorted by start. Its storage is a VmaStore published in vma_store: lock-free readers
+ * (snapshot_open) may still read a store after the table has grown into a new one, so a superseded store is
+ * never freed. Stores double, so all the superseded ones together are smaller than the current one. */
+typedef struct { size_t capacity; Vma at[]; } VmaStore;
+static VmaStore *vma_store;
+static Vma *vmas; static size_t vma_count, vma_capacity; /* vmas = vma_store->at; vma_count written atomically */
 static int pool_fd=-1;
 /* bbport: direct memory in GPU-visible system memory the GPU library allocates (dma-buf chunks,
  * BB_GUEST_GPU_MEMORY=1): the GPU reads the game's data in place instead of the CPU copying it
@@ -362,15 +375,18 @@ static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
 static int vma_insert(size_t at, Vma v) {
     if (vma_count==vma_capacity) {
         size_t capacity=vma_capacity ? vma_capacity*2 : 256;
-        Vma *next=realloc(vmas,capacity*sizeof(*vmas));
+        VmaStore *next=malloc(sizeof(*next)+capacity*sizeof(Vma));
         if (!next) return -1;
-        vmas=next; vma_capacity=capacity;
+        next->capacity=capacity;
+        if (vma_count) memcpy(next->at,vmas,vma_count*sizeof(*vmas));
+        __atomic_store_n(&vma_store,next,__ATOMIC_RELEASE); /* the old store stays allocated (see VmaStore) */
+        vmas=next->at; vma_capacity=capacity;
     }
     memmove(vmas+at+1,vmas+at,(vma_count-at)*sizeof(*vmas));
-    vmas[at]=v; ++vma_count; return 0;
+    vmas[at]=v; __atomic_store_n(&vma_count,vma_count+1,__ATOMIC_RELAXED); return 0;
 }
 static void vma_erase(size_t at, size_t n) {
-    memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); vma_count-=n;
+    memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); __atomic_store_n(&vma_count,vma_count-n,__ATOMIC_RELAXED);
 }
 static int split_at(uintptr_t a) {
     size_t i=vma_index(a);
@@ -456,20 +472,49 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     *inout=mapped;
     return 0;
 }
+static size_t block_index(uint64_t phys) { /* first block with end > phys */
+    size_t lo=0, hi=block_count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (blocks[mid].start+blocks[mid].size<=phys) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static const Block *block_at(uint64_t phys) {
+    const size_t i=block_index(phys);
+    return i<block_count && blocks[i].start<=phys ? &blocks[i] : NULL;
+}
+static int block_reserve(size_t count) { /* exclusive lock held; 0 or -1 (out of memory) */
+    if (count<=block_capacity) return 0;
+    size_t capacity=block_capacity ? block_capacity*2 : 256;
+    while (capacity<count) capacity*=2;
+    Block *next=realloc(blocks,capacity*sizeof(*next));
+    if (!next) return -1;
+    blocks=next; block_capacity=capacity; return 0;
+}
+static void block_insert(size_t at, Block b) { /* capacity reserved */
+    memmove(blocks+at+1,blocks+at,(block_count-at)*sizeof(*blocks));
+    blocks[at]=b; ++block_count;
+}
+static void block_erase(size_t at) {
+    memmove(blocks+at,blocks+at+1,(block_count-at-1)*sizeof(*blocks)); --block_count;
+}
 static int block_type(uint64_t phys) {
-    for (int i=0;i<LIMIT;++i)
-        if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) return blocks[i].type;
-    return -1;
+    const Block *b=block_at(phys);
+    return b ? b->type : -1;
 }
 static int direct_range_allocated(uint64_t phys, uint64_t size) {
     for (uint64_t at=phys; at<phys+size;) {
-        int found=0;
-        for (int i=0;i<LIMIT;++i) if (blocks[i].used && at>=blocks[i].start && at-blocks[i].start<blocks[i].size) {
-            at=blocks[i].start+blocks[i].size; found=1; break;
-        }
-        if (!found) return 0;
+        const Block *b=block_at(at);
+        if (!b) return 0;
+        at=b->start+b->size;
     }
     return 1;
+}
+/* Failed allocations are reported, a few times only: a game that retries in a loop would flood the log. */
+static void allocation_failed(int64_t low, int64_t high, uint64_t size, uint64_t alignment, int32_t error) {
+    static unsigned reported;
+    if (__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<3)
+        fprintf(stderr,"Runtime: direct allocation of %" PRIu64 " bytes (alignment %#" PRIx64 ") in [%#" PRIx64 ", %#" PRIx64
+                ") failed (error %#x, %zu blocks, %" PRIu64 " bytes live)\n", size, alignment, (uint64_t)low, (uint64_t)high,
+                (unsigned)error, block_count, live_bytes);
 }
 
 static ABI uint64_t direct_size(void) { return POOL_SIZE; }
@@ -481,26 +526,21 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     uint64_t end = (uint64_t)high < POOL_SIZE ? (uint64_t)high : POOL_SIZE;
     if ((uint64_t)low >= end || size > end - (uint64_t)low) return NO_SPACE;
     write_lock();
-    if (pool()) { write_unlock(); return NO_MEMORY; }
+    if (pool() || block_reserve(block_count+1)) { allocation_failed(low,high,size,alignment,NO_MEMORY); write_unlock(); return NO_MEMORY; }
+    /* First fit from low: skip the blocks ending at or before the candidate; the next one either leaves room
+     * before it or moves the candidate past its end. */
     uint64_t start = align_up((uint64_t)low, alignment);
-    int slot = -1;
-    for (int i=0; i<LIMIT; ++i) if (!blocks[i].used) { slot=i; break; }
+    size_t i = block_index(start);
     for (;;) {
-        if (slot<0 || start > end || size > end-start) { write_unlock(); return NO_SPACE; }
-        int overlap = 0;
-        for (int i=0; i<LIMIT; ++i) {
-            Block b = blocks[i];
-            if (b.used && start < b.start+b.size && b.start < start+size) {
-                start = align_up(b.start+b.size, alignment); overlap = 1; break;
-            }
-        }
-        if (!overlap) break;
+        if (start > end || size > end-start) { allocation_failed(low,high,size,alignment,NO_SPACE); write_unlock(); return NO_SPACE; }
+        while (i<block_count && blocks[i].start+blocks[i].size<=start) ++i;
+        if (i==block_count || blocks[i].start>=start+size) break;
+        start = align_up(blocks[i].start+blocks[i].size, alignment);
     }
-    blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
+    block_insert(i,(Block){start, size, type}); *out = (int64_t)start;
     ensure_chunks(start,size);
     ++allocations; live_bytes += size;
     write_unlock();
-    printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
 }
 static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
@@ -557,6 +597,8 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (!size) return 0;
     write_lock();
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    /* Releasing the middle of a block splits it: one more block at most. */
+    if (block_reserve(block_count+1)) { write_unlock(); return NO_MEMORY; }
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
@@ -569,16 +611,16 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         }
         ++i;
     }
-    for (int i=0; i<LIMIT; ++i) {
-        Block *b=&blocks[i];
-        if (!b->used || b->start>=start+size || start>=b->start+b->size) continue;
-        uint64_t a=b->start>start ? b->start : start, e=b->start+b->size<start+size ? b->start+b->size : start+size;
-        Block left=*b, right=*b;
-        left.size=a-b->start; right.start=e; right.size=b->start+b->size-e;
-        b->used=0;
-        if (left.size) *b=left;
-        if (right.size) for (int j=0;j<LIMIT;++j) if (!blocks[j].used) { blocks[j]=right; break; }
+    for (size_t i=block_index(start); i<block_count && blocks[i].start<start+size;) {
+        const Block b=blocks[i];
+        uint64_t a=b.start>start ? b.start : start, e=b.start+b.size<start+size ? b.start+b.size : start+size;
+        Block left=b, right=b;
+        left.size=a-b.start; right.start=e; right.size=b.start+b.size-e;
         live_bytes-=e-a;
+        if (left.size && right.size) { blocks[i]=left; block_insert(i+1,right); i+=2; }
+        else if (left.size) { blocks[i]=left; ++i; }
+        else if (right.size) { blocks[i]=right; ++i; }
+        else block_erase(i);
     }
     if (atomic_load_explicit(&home_pages,memory_order_relaxed)) home_release(start,size); /* no rebuild: the data goes */
     zero_phys(start,size); /* zero on reuse */
@@ -699,10 +741,11 @@ static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInf
 }
 static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, void **end) {
     read_lock();
-    for (int i=0;i<LIMIT;++i) if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) {
-        if (type) *type=blocks[i].type;
-        if (start) *start=(void *)(uintptr_t)blocks[i].start;
-        if (end) *end=(void *)(uintptr_t)(blocks[i].start+blocks[i].size);
+    const Block *b=block_at(phys);
+    if (b) {
+        if (type) *type=b->type;
+        if (start) *start=(void *)(uintptr_t)b->start;
+        if (end) *end=(void *)(uintptr_t)(b->start+b->size);
         read_unlock(); return 0;
     }
     read_unlock();
@@ -834,7 +877,7 @@ void *runtime_low_map(size_t size, int prot) {
 }
 /* ---- GPU library interface (gpu/shim/bbgpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
- * BB_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache, 2 fetch shader cache,
+ * BB_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache (and lock-free region lookups), 2 fetch shader cache,
  * 4 page tracking early exit, 8 pending-op poll limit, 16 threaded Vulkan recording,
  * 32 texture descriptor cache, 64 lock-free upload check, 128 image lookup cache,
  * 256 buffer uploads on the recording thread, 512 barrier tracker insert memo,
@@ -1200,12 +1243,66 @@ static void cache_region(size_t i) {
     if (i==vma_count || (generation & 1)) return;
     region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
+/* Lock-free lookups (S5-9, the technique of Lantern Engine's memory.c): the GPU threads' per-draw
+ * runtime_memory_clamp/region read the table optimistically instead of all taking the rwlock (one cache line
+ * every GPU thread writes). snapshot_open takes the table at an even generation; every index used stays below
+ * the capacity of the store it read, and stores are never freed, so a read racing a writer only reads stale or
+ * torn values, never freed or foreign memory; snapshot_valid then sees the generation moved and the lookup is
+ * redone (after SNAPSHOT_TRIES, or while a writer holds the table or this thread holds it, under the rwlock).
+ * Fields are read with relaxed atomic loads so the compiler reads each once. Bit 1 of BB_TOGGLE_FILE (region
+ * cache) switches this off as well. */
+enum { SNAPSHOT_TRIES=4 };
+typedef struct { const Vma *at; size_t count; uint64_t generation; } VmaSnapshot;
+static int snapshot_open(VmaSnapshot *s) { /* 0: no snapshot now (take the lock) */
+    if (exclusive_depth) return 0;
+    s->generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (s->generation & 1) return 0;
+    const VmaStore *store=__atomic_load_n(&vma_store,__ATOMIC_ACQUIRE);
+    const size_t count=__atomic_load_n(&vma_count,__ATOMIC_RELAXED);
+    s->at=store ? store->at : NULL;
+    s->count=!store ? 0 : count<store->capacity ? count : store->capacity;
+    return 1;
+}
+static int snapshot_valid(const VmaSnapshot *s) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&table_generation,__ATOMIC_RELAXED)==s->generation;
+}
+static Vma snapshot_vma(const VmaSnapshot *s, size_t i) { /* i < s->count */
+    const Vma *v=&s->at[i];
+    return (Vma){__atomic_load_n(&v->start,__ATOMIC_RELAXED),__atomic_load_n(&v->end,__ATOMIC_RELAXED),
+                 __atomic_load_n(&v->kind,__ATOMIC_RELAXED),__atomic_load_n(&v->prot,__ATOMIC_RELAXED),
+                 __atomic_load_n(&v->type,__ATOMIC_RELAXED),__atomic_load_n(&v->phys,__ATOMIC_RELAXED)};
+}
+static size_t snapshot_index(const VmaSnapshot *s, uintptr_t a) { /* first VMA with end > a */
+    size_t lo=0, hi=s->count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (__atomic_load_n(&s->at[mid].end,__ATOMIC_RELAXED)<=a) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static void remember_region(uint64_t generation, const Vma *v) {
+    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,v->start,v->end,v->kind};
+}
 /* The mapping table's generation (odd while it changes): callers cache regions against it. */
 const uint64_t *runtime_memory_generation(void) { return &table_generation; }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const int fast=!(runtime_disabled_optimizations & 1);
+    const CachedRegion *c=fast ? cached_region(address) : NULL;
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    VmaSnapshot s;
+    for (int tries=0; fast && tries<SNAPSHOT_TRIES && snapshot_open(&s); ++tries) {
+        size_t i=snapshot_index(&s,address);
+        Vma first={0};
+        const int found=i<s.count && (first=snapshot_vma(&s,i)).start<=address;
+        uint64_t length=0;
+        for (; i<s.count && length<size; ++i) {
+            const Vma v=snapshot_vma(&s,i);
+            if (v.start>address+length || v.kind==KIND_RESERVED) break;
+            length=v.end-address;
+        }
+        if (!snapshot_valid(&s)) continue;
+        if (found) remember_region(s.generation,&first);
+        return length<size ? length : size;
+    }
     read_lock();
     { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
     uint64_t length=0;
@@ -1218,8 +1315,24 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
 }
 /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
 int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const int fast=!(runtime_disabled_optimizations & 1);
+    const CachedRegion *c=fast ? cached_region(address) : NULL;
     if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
+    VmaSnapshot s;
+    for (int tries=0; fast && tries<SNAPSHOT_TRIES && snapshot_open(&s); ++tries) {
+        const size_t i=snapshot_index(&s,address);
+        Vma v={0}, left={0};
+        if (i<s.count) { v=snapshot_vma(&s,i); if (i) left=snapshot_vma(&s,i-1); }
+        if (!snapshot_valid(&s)) continue;
+        if (i>=s.count) return 0;
+        if (v.start<=address) {
+            remember_region(s.generation,&v);
+            *start=v.start; *end=v.end; *mapped=v.kind!=KIND_RESERVED;
+        } else {
+            *start=i ? left.end : 0; *end=v.start; *mapped=0;
+        }
+        return 1;
+    }
     read_lock();
     size_t i=vma_index(address);
     int found=i<vma_count;
@@ -2233,9 +2346,8 @@ static uint64_t copy_nonzero(unsigned char *dst, const unsigned char *src, uint6
     return kept;
 }
 static int range_any_allocated(uint64_t start, uint64_t end) { /* runtime lock held */
-    for (int i=0;i<LIMIT;++i)
-        if (blocks[i].used && blocks[i].start<end && start<blocks[i].start+blocks[i].size) return 1;
-    return 0;
+    const size_t i=block_index(start);
+    return i<block_count && blocks[i].start<end;
 }
 /* Every direct mapping of [gs,ge), executable ones too (runtime lock held); *too_many past UMA_COMPACT_ALIASES. */
 static int demote_aliases(uint64_t gs, uint64_t ge, Alias *out, int *too_many) {
@@ -2339,8 +2451,8 @@ size_t runtime_memory_granule_scan(uint8_t *out, size_t count) {
     memset(out,0,(size_t)n);
     read_lock();
     for (uint64_t g=0;g<n;++g) if (uma_fd(g)>=0) out[g]|=RUNTIME_GRANULE_SHARED;
-    for (int i=0;i<LIMIT;++i) {
-        if (!blocks[i].used || !blocks[i].size || blocks[i].start>=POOL_SIZE) continue;
+    for (size_t i=0;i<block_count;++i) {
+        if (!blocks[i].size || blocks[i].start>=POOL_SIZE) continue;
         const uint64_t last=(blocks[i].start+blocks[i].size-1)/granule_size;
         for (uint64_t g=blocks[i].start/granule_size;g<=last && g<n;++g) out[g]|=RUNTIME_GRANULE_ALLOCATED;
     }
@@ -2379,6 +2491,71 @@ int runtime_memory_set_granule_allocator(int (*alloc)(uint64_t phys, uint64_t si
     write_unlock();
     compactor_start();
     return 0;
+}
+/* ---- Fault-storm breaker and restore-access fallback (S4-14; the technique of Lantern Engine's bbgpu.cpp and
+ * runtime_memory_restore_access), called from the GPU library's fault handler (bbgpu_handle_fault) ----
+ * runtime_memory_fault_repeats: 1 when this thread's fault at host pc `pc` on `address` is the 64th in a row on the
+ * same pc and address, each within 1 ms of the last (a livelock: GPU page tracking "handles" the fault and the
+ * page is protected again before the access is retried), then the count starts over. Async-signal-safe.
+ * runtime_memory_restore_access: gives the host page holding address the guest's own protection back when the
+ * guest's protection allows the access (is_write: a write) and nothing else owns the page's protection: no trap
+ * reason on it (UMA watches, data newer in the GPU, homed textures), no speculative reader's recovery point on
+ * this thread (its recovery runs instead). 1: the access can be retried; 0: a real fault. repeated: called for a
+ * fault storm (else for a fault nothing handled). The first 8 restores, then powers of two, are logged.
+ * BB_FAULT_RESTORE=0 turns both off. */
+#define FAULT_REPEAT_LIMIT 64
+#define FAULT_REPEAT_GAP_NS UINT64_C(1000000)
+static __thread struct { uintptr_t pc, address; uint64_t last_ns; unsigned count; } fault_repeat;
+static int fault_restore_enabled(void) {
+    static int enabled=-1;
+    int v=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("BB_FAULT_RESTORE"); v=!(e && e[0]=='0'); __atomic_store_n(&enabled,v,__ATOMIC_RELAXED); }
+    return v;
+}
+int runtime_memory_fault_repeats(uintptr_t pc, uintptr_t address) {
+    if (!fault_restore_enabled()) return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    const uint64_t now=(uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
+    if (pc!=fault_repeat.pc || address!=fault_repeat.address || now-fault_repeat.last_ns>FAULT_REPEAT_GAP_NS) {
+        fault_repeat.pc=pc; fault_repeat.address=address; fault_repeat.last_ns=now; fault_repeat.count=0;
+        return 0;
+    }
+    fault_repeat.last_ns=now;
+    if (++fault_repeat.count<FAULT_REPEAT_LIMIT) return 0;
+    fault_repeat.count=0;
+    return 1;
+}
+int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated) {
+    if (!fault_restore_enabled() || runtime_fault_recover) return 0;
+    const uint64_t hp=host_page();
+    const uintptr_t page=address & ~(uintptr_t)(hp-1);
+    for (uintptr_t p=page; p<page+hp; p+=4096) if (runtime_memory_trap_reasons(p)) return 0;
+    int usable=0;
+    read_lock();
+    const size_t i=vma_index(address);
+    if (i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED) {
+        const int guest=host_prot(vmas[i].prot);
+        if (guest & (is_write ? PROT_WRITE : PROT_READ)) {
+            const uintptr_t a=page>vmas[i].start ? page : vmas[i].start, b=page+hp<vmas[i].end ? page+hp : vmas[i].end;
+            usable=!mprotect((void *)a,b-a,guest);
+        }
+    }
+    read_unlock();
+    if (usable) {
+        static unsigned notes;
+        const unsigned n=__atomic_add_fetch(&notes,1,__ATOMIC_RELAXED);
+        if (n<=8 || !(n & (n-1))) {
+            char line[256];
+            int length=snprintf(line,sizeof(line),"Runtime: %s fault at %#lx: guest page left protected (%s); access restored (%u so far)\n",
+                                is_write ? "write" : "read",(unsigned long)address,
+                                repeated ? "the fault repeats after GPU page tracking handled it" : "nothing handled it",n);
+            if (length<0) length=0;
+            if (length>=(int)sizeof(line)) length=(int)sizeof(line)-1;
+            const ssize_t written=write(2,line,(size_t)length); (void)written;
+        }
+    }
+    return usable;
 }
 /* Host view of a guest range, for the GPU backend: the range must be mapped. */
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
