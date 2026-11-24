@@ -117,7 +117,11 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     if (r == EBUSY) { /* contended: timed for the wait profile (BB_WAIT_PROFILE) */
         const int profile = runtime_wait_profiling();
         const uint64_t start = profile ? runtime_wait_clock() : 0;
-        r = pthread_mutex_lock(&(*mutex)->native);
+        GuestMutex *m = *mutex;
+        const int slot = runtime_block_begin(RUNTIME_BLOCK_MUTEX, (uintptr_t)m,
+            m->type == MUTEX_RECURSIVE ? (uintptr_t)__atomic_load_n(&m->owner, __ATOMIC_RELAXED) : 0);
+        r = pthread_mutex_lock(&m->native);
+        runtime_block_end(slot);
         if (profile) runtime_wait_note(1, runtime_wait_clock() - start);
     }
     e = orbis_error(r);
@@ -241,7 +245,9 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     COUNT_OP(waits);
     const int profile = runtime_wait_profiling();
     const uint64_t start = profile ? runtime_wait_clock() : 0;
+    const int slot = runtime_block_begin(RUNTIME_BLOCK_COND, (uintptr_t)c, (uintptr_t)*mutex);
     const int e2 = host_cond_wait(c, *mutex, NULL);
+    runtime_block_end(slot);
     if (profile) runtime_wait_note(0, runtime_wait_clock() - start);
     return orbis_error(e2);
 }

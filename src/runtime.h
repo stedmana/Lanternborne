@@ -151,6 +151,14 @@ void runtime_memory_io_end(void *token);
  * runtime_wait_profiling() says the profiler is on. */
 int runtime_wait_profiling(void);
 void runtime_wait_note(int kind, uint64_t ns);
+/* Blocked-thread registry (src/runtime_blocked.c): a guest thread about to block with no timeout in a mutex
+ * (object: the GuestMutex, detail: its holder's tid when known), a semaphore (object: id, detail: count needed)
+ * or a condition variable (object: the cond, detail: the mutex) notes it; runtime_block_end(slot) when it wakes.
+ * runtime_blocked_report writes one line per blocked thread to fd (async-signal-safe) and returns how many. */
+enum { RUNTIME_BLOCK_MUTEX = 1, RUNTIME_BLOCK_SEMA = 2, RUNTIME_BLOCK_COND = 3 };
+int runtime_block_begin(int kind, uintptr_t object, uintptr_t detail);
+void runtime_block_end(int slot);
+size_t runtime_blocked_report(int fd);
 void runtime_wait_report(double frames);
 void runtime_guest_call_sites(uint64_t out[3]);
 /* bbport: times the game's heap asked for more memory (posix_mmap): a sign it leaks. */

@@ -556,6 +556,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     (void)info;
     const char head[]="STOP: watchdog timeout; thread stacks:\n";
     { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
+    runtime_blocked_report(2); /* who waits on which mutex, semaphore or condition variable */
     dump_frames(context);
     int dir=open("/proc/self/task",O_RDONLY|O_DIRECTORY);
     char buffer[4096];
