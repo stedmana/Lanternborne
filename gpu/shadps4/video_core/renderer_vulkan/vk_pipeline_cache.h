@@ -293,6 +293,9 @@ private:
     /// BB_SKIP_UNCOMPILED_MS (SkipUncompiled); every other draw binds it on a recording thread
     /// (Pipeline::BindWhenCompiled).
     bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
+    /// bbport (Lantern S2-F8/F10): the native shader fields of the profile from the switches
+    /// (BB_NATIVE_SHADERS, BB_UBO_*, BB_EARLY_Z) and the device's limits.
+    void SetupNativeShaderProfile();
     bool SkipUncompiled(const GraphicsPipeline* pipeline, bool indirect);
 
     struct DriverCacheSaves {

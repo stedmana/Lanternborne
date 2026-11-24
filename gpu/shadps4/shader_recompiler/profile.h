@@ -83,6 +83,25 @@ struct Profile {
     /// the pipeline cache's profile check sees the switch (a change rebuilds the cache); false,
     /// the default, keeps the byte (padding before this field, normally zero) of older caches.
     bool fragment_exact_fp = FragmentExactFpDefault();
+    // bbport (Lantern S2-F8, native shaders): the fields below fill the padding after the bytes
+    // above (sizeof(Profile) unchanged; zero, their defaults, keeps older caches' profile). They
+    // are part of the profile the shader cache is checked against: a change rebuilds it.
+    /// Guest constant buffers the shader only reads with scalar constant loads (s_buffer_load)
+    /// are uniform buffers instead of storage buffers (BB_NATIVE_SHADERS=1). Adreno's ir3 reads
+    /// them through its constant path (ldc, or the const file when the offsets are constant).
+    bool uniform_constant_buffers{};
+    /// Those uniform buffers are arrays of dwords (std430, uniformBufferStandardLayout) instead
+    /// of uvec4s: a constant is one load at its own address (BB_UBO_DWORDS=0 keeps uvec4s).
+    bool uniform_dword_layout{};
+    /// And they are bound at the V#'s exact address (the rasterizer copies those it cannot bind
+    /// there), so a constant index stays constant. Off unless BB_UBO_EXACT=1, and never on a
+    /// tiler (Adreno): the GPU copies of GPU-written constants end render passes.
+    bool uniform_exact_base{};
+    /// Logical stages (a bit per SwStage) whose constant buffers stay storage buffers
+    /// (BB_UBO_STAGES lists the stages that take uniform buffers; unset: all).
+    u8 uniform_stage_skip{};
+    /// The flattened user data stays a storage buffer (BB_UBO_FLATBUF=0).
+    bool flatbuf_storage{};
 
     bool operator==(const Profile&) const = default;
 };

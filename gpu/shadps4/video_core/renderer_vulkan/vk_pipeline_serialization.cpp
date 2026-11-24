@@ -33,8 +33,9 @@ namespace Serialization {
 // ported with it). Any version change rebuilds the whole cache once (WarmUp).
 static constexpr u32 ShaderBinaryVersion = 12u;
 // bbport: 7 ImageResource::needs_native; 8 serdes writer no longer pads records (Lantern port);
-// 9 the table plan (BB_NATIVE_TABLES) is stored after the SRT info (Lantern port).
-static constexpr u32 ShaderMetaVersion = 9u;
+// 9 the table plan (BB_NATIVE_TABLES) is stored after the SRT info (Lantern port);
+// 10 BufferResource::only_const_reads/is_uniform (native shaders, Lantern S2-F8).
+static constexpr u32 ShaderMetaVersion = 10u;
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 // bbport (Lantern S1-F45): the binary version of a motion vertex shader's record. Those read the
 // object-motion addresses from set 1 (MotionVectors::Addresses) instead of SPIR-V constants, so

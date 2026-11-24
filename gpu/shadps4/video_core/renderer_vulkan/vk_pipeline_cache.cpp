@@ -438,7 +438,7 @@ using Shader::SwStage;
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
 constexpr static std::array DescriptorHeapSizes = {
-    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
+    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 8192}, // Lantern S2-F8
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
@@ -677,6 +677,91 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     return info;
 }
 
+// bbport (Lantern S2-F8, S1-F10): constant-only guest buffers as uniform buffers ("native
+// shaders"). Off by default on Android until measured on a device: BB_NATIVE_SHADERS=1 turns it
+// on (one switch; the rest have defaults). Every field is part of the profile the shader cache is
+// checked against, so a change rebuilds the cache.
+void PipelineCache::SetupNativeShaderProfile() {
+    const auto env_is = [](const char* name, char value) {
+        const char* env = std::getenv(name);
+        return env && env[0] == value;
+    };
+    const auto& limits = instance.GetPhysicalDevice().getProperties().limits;
+    const vk::DriverId driver = instance.GetDriverID();
+    const bool tiler = driver == vk::DriverId::eQualcommProprietary ||
+                       driver == vk::DriverId::eMesaTurnip;
+    if (env_is("BB_NATIVE_SHADERS", '1')) {
+        // Uniform buffers need the per-buffer offset in the push data (a uniform-aligned
+        // binding leaves a remainder of at most 255 bytes), the 64 KiB range the shaders declare,
+        // and room for every guest buffer of a stage as a uniform buffer.
+        const char* missing =
+            instance.StorageMinAlignment() <= 4 ? "minStorageBufferOffsetAlignment <= 4"
+            : instance.UniformMinAlignment() > 256 ? "minUniformBufferOffsetAlignment > 256"
+            : limits.maxUniformBufferRange < 65536 ? "maxUniformBufferRange < 65536"
+            : limits.maxPerStageDescriptorUniformBuffers < Shader::NUM_BUFFERS
+                ? "maxPerStageDescriptorUniformBuffers too small"
+            : limits.maxDescriptorSetUniformBuffers < Shader::NUM_BUFFERS
+                ? "maxDescriptorSetUniformBuffers too small"
+                : nullptr;
+        if (missing) {
+            std::printf("Native shaders: off, the device does not allow them (%s; "
+                        "maxUniformBufferRange %u, minUniformBufferOffsetAlignment %llu)\n",
+                        missing, limits.maxUniformBufferRange,
+                        (unsigned long long)instance.UniformMinAlignment());
+        } else {
+            profile.uniform_constant_buffers = true;
+        }
+    }
+    if (profile.uniform_constant_buffers) {
+        const auto vk12 = instance.GetPhysicalDevice()
+                              .getFeatures2<vk::PhysicalDeviceFeatures2,
+                                            vk::PhysicalDeviceVulkan12Features>()
+                              .get<vk::PhysicalDeviceVulkan12Features>();
+        profile.uniform_dword_layout =
+            vk12.uniformBufferStandardLayout && !env_is("BB_UBO_DWORDS", '0');
+        // Lantern's BB_UBO_EXACT (bind at the V#'s exact address) stays off: the constant
+        // buffers the GPU wrote then need a GPU copy each, which ends the render pass (tile
+        // store and load on Adreno). Rasterizer::BindBuffers has no copy path for it here.
+        profile.uniform_exact_base = false;
+        if (env_is("BB_UBO_EXACT", '1')) {
+            std::printf("Native shaders: BB_UBO_EXACT=1 ignored (%s)\n",
+                        tiler ? "a tiler: its copies would end render passes"
+                              : "not supported on Android");
+        }
+        // Which stages take uniform buffers, to find where they cost GPU time. BB_UBO_STAGES
+        // lists them (fs, vs, gs, tcs, tes, cs; "none" for none); unset, all of them.
+        if (const char* ubo_stages = std::getenv("BB_UBO_STAGES")) {
+            static constexpr std::pair<const char*, Shader::SwStage> names[] = {
+                {"fs", Shader::SwStage::Fragment},
+                {"vs", Shader::SwStage::Vertex},
+                {"gs", Shader::SwStage::Geometry},
+                {"tcs", Shader::SwStage::TessellationControl},
+                {"tes", Shader::SwStage::TessellationEval},
+                {"cs", Shader::SwStage::Compute},
+            };
+            const std::string list = std::string(",") + ubo_stages + ",";
+            u8 skip = 0;
+            for (const auto& [name, stage] : names) {
+                if (list.find(std::string(",") + name + ",") == std::string::npos) {
+                    skip |= u8(1u << static_cast<u32>(stage));
+                }
+            }
+            profile.uniform_stage_skip = skip;
+        }
+        profile.flatbuf_storage = env_is("BB_UBO_FLATBUF", '0');
+        const char* stages = std::getenv("BB_UBO_STAGES");
+        std::printf("Native shaders: constant buffers as uniform buffers (BB_NATIVE_SHADERS=1), "
+                    "%s, %s, stages: %s (BB_UBO_STAGES), user data in %s (BB_UBO_FLATBUF); "
+                    "maxUniformBufferRange %u, minUniformBufferOffsetAlignment %llu\n",
+                    profile.uniform_dword_layout ? "dwords (BB_UBO_DWORDS=0: uvec4s)" : "uvec4s",
+                    "offset in push data",
+                    stages ? stages : "all",
+                    profile.flatbuf_storage ? "a storage buffer" : "a uniform buffer",
+                    limits.maxUniformBufferRange,
+                    (unsigned long long)instance.UniformMinAlignment());
+    }
+}
+
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              AmdGpu::Liverpool* liverpool_, u32 sparse_page_shift)
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -751,6 +836,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // bbport: another aspect ratio than 16:9 (part of the profile the shader cache is checked against).
         .ui_edge_stretch = BbDisplay::NonNative(),
     };
+    SetupNativeShaderProfile();
     // bbport (Lantern S1-F01): the driver cache exists before the warm-up, whose pipelines go
     // into it (Android created an empty one after the warm-up and never saved it).
     CreateNativeCache();

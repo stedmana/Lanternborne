@@ -3399,6 +3399,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                              Shader::PushData& push_data, u32& write_index) {
     BB_SECTION(BindBuffers);
     const u64 alignment = instance.StorageMinAlignment();
+    // bbport (Lantern S2-F8): uniform buffers (Info: is_uniform, BB_NATIVE_SHADERS=1) bind at
+    // the uniform alignment (the shader adds the remainder from the push data) and at most the
+    // device's uniform range (the shaders declare 64 KiB, which the profile requires).
+    const u64 uniform_alignment = std::max<u64>(instance.UniformMinAlignment(), alignment);
+    static const u64 max_uniform_range =
+        instance.GetPhysicalDevice().getProperties().limits.maxUniformBufferRange;
     // bbport BB_UMA: a read-only binding of this stage over memory a written binding of the same
     // stage also covers is never read in place: the write goes to copy mode's copy (written
     // bindings are not shared), and a read of the game's memory beside it would miss what the
@@ -3438,7 +3444,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 push_data.AddOffset(binding.buffer, 0);
             }
-            buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring->size);
+            buffer_infos.emplace_back(constant_ring->Handle(), ring->offset,
+                                      desc.is_uniform ? std::min<u64>(ring->size, max_uniform_range)
+                                                      : u64(ring->size));
         } else if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -3452,8 +3460,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     FrameCapture::Buffer(stage.pgm_hash, binding.buffer, 0,
                                          stage.FlatUserData().data(), ubo_size);
                 }
-                const u64 offset =
-                    vk_buffer.Copy(stage.FlatUserData().data(), ubo_size, alignment);
+                const u64 offset = vk_buffer.Copy(stage.FlatUserData().data(), ubo_size,
+                                                  desc.is_uniform ? uniform_alignment : alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
@@ -3521,7 +3529,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
-            } else if (Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), vsharp)) {
+            } else if (!desc.is_uniform &&
+                       Shader::IsPagedBuffer(VideoCore::BufferCache::LayerPagedActive(), vsharp)) {
                 // bbport BB_LAYER_MEMORY: nearly all memory as one buffer: the shader reaches it
                 // through the page table; the descriptor holds its record. It may touch any
                 // buffer of the game's memory: barriers before it, and after it if it writes.
@@ -3561,8 +3570,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 needs_barrier = true;
             } else {
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-                if (size != vsharp.GetSize()) {
+                // bbport (Lantern S2-F8): a uniform buffer is bound as a window of at most the
+                // uniform range from its V#'s first byte (also one whose V# is a paged one: its
+                // shader reads it as a uniform buffer).
+                const u64 size =
+                    desc.is_uniform
+                        ? std::min<u64>(memory->ClampRangeSize(vsharp.base_address,
+                                                               vsharp.GetSize()),
+                                        max_uniform_range)
+                        : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                if (!desc.is_uniform && size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
@@ -3577,7 +3594,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
                 TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
-                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                const u64 offset_aligned =
+                    Common::AlignDown(offset, desc.is_uniform ? uniform_alignment : alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
                     LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
@@ -3588,7 +3606,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // guest chunk's buffer.
                 buffer_infos.emplace_back(
                     buffer->Handle(), offset_aligned,
-                    std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
+                    std::min<u64>(desc.is_uniform ? std::min<u64>(size + adjust, max_uniform_range)
+                                                  : size + adjust,
+                                  buffer->SizeBytes() - offset_aligned));
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
@@ -3603,7 +3623,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         set_write.dstBinding = binding.unified++;
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        set_write.descriptorType = desc.is_uniform ? vk::DescriptorType::eUniformBuffer
+                                                   : vk::DescriptorType::eStorageBuffer;
         set_write.pBufferInfo = &buffer_infos.back();
         ++binding.buffer;
     }
