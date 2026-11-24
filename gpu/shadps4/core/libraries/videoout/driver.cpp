@@ -26,6 +26,7 @@
 #include "bb_lsfg_state.h"
 #include "bbport_settings.h"
 #include "lantern_frame_clock.h"
+#include "lantern_meter.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
 #include "lantern_pacing_stats.h"
@@ -880,6 +881,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_image_bytes = image_bytes;
         last_buffer_bytes = buffer_bytes;
         ++frames;
+        Lantern::Meter::OnFlip(); // bbport: bottleneck meter (lantern_meter.h)
         const double window = std::chrono::duration<double>(now - window_start).count();
         if (window >= 5.0) {
             const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
@@ -914,6 +916,7 @@ void VideoOutDriver::Flip(const Request& req) {
             const u32 epoch = BbStats::hot_epoch.load(), d_epochs = epoch - win_epoch; // u32 wraps
             win_epoch = epoch;
             const long long hot_pages = BbStats::hot_pages.load();
+            Lantern::Meter::Report(window, frames); // the Limit: line, before the counters reset
             std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                         "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                         "%.0f write faults/s, %lld hot pages (%.1f MiB; +%llu/-%llu windows, %llu "
@@ -1295,10 +1298,12 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // else 0 (no rounding to refreshes). No limit: no grid.
     if (precise_pacing) {
         LanternFrameClock::SetWaiter([](std::int64_t deadline) {
+            Lantern::Meter::NoteCapWait(u64(std::max<std::int64_t>(0, deadline - std::chrono::duration_cast<std::chrono::nanoseconds>(LanternPacing::Clock::now().time_since_epoch()).count())));
             LanternPacing::WaitUntil(LanternPacing::Clock::time_point(std::chrono::nanoseconds(deadline)), true);
         });
     }
     const auto publish_grid = [&] {
+        Lantern::Meter::SetFlipCap(frame_limit); // the effective limit (meter, ADPF)
         if (!frame_limit || !LanternFrameClock::Enabled()) {
             LanternFrameClock::Clear();
             return;
@@ -1438,6 +1443,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 }
             }
             if (const auto opens = slot_opens(); std::chrono::steady_clock::now() < opens) {
+                Lantern::Meter::NoteCapWait(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(opens - std::chrono::steady_clock::now()).count()));
                 if (opens >= tick_deadline) {
                     break;
                 }

@@ -19,6 +19,7 @@
 #include "bbport_cpu.h"
 #include "bbport_wait.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_gpu_busy.h"
 #include "bbport_toggles.h"
 #include "bbport_wait_trace.h"
 #include "common/assert.h"
@@ -1704,7 +1705,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     WaitHostCopies();
     resume_rendering = false;
     // bbport: the segments' command buffers in stream order (the recording threads are idle).
-    std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+    std::array<vk::CommandBuffer, MaxSegments + 2> cmdbufs; // +2: GpuBusy::Wrap
     u32 num_cmdbufs = 0;
     if (workers.empty()) {
         cmdbufs[num_cmdbufs++] = current_cmdbuf;
@@ -1720,6 +1721,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     for (u32 i = 0; i < num_cmdbufs; ++i) {
         Check(cmdbufs[i].end());
     }
+    num_cmdbufs = GpuBusy::Wrap(this, cmdbufs.data(), num_cmdbufs, signal_value); // bottleneck meter
 
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
@@ -1812,7 +1814,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
     // with the other submissions and after the copies and signals queued before it).
     RecordOrdered([this, submitted = batch, info = std::move(info), signal_value]() mutable {
         BbCopy::WaitAsync();
-        std::array<vk::CommandBuffer, MaxSegments> cmdbufs;
+        std::array<vk::CommandBuffer, MaxSegments + 2> cmdbufs; // +2: GpuBusy::Wrap
         u32 num_cmdbufs = 0;
         for (u32 i = 0; i < MaxSegments; ++i) {
             if (submitted->segments[i]) {
@@ -1821,6 +1823,7 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         }
         recorded_segments.fetch_add(num_cmdbufs, std::memory_order_relaxed);
         recorded_submissions.fetch_add(1, std::memory_order_relaxed);
+        num_cmdbufs = GpuBusy::Wrap(this, cmdbufs.data(), num_cmdbufs, signal_value);
         // bbport: AllCommands for every wait, as in SubmitExecution.
         static constexpr std::array<vk::PipelineStageFlags, 4> wait_stage_masks = {
             vk::PipelineStageFlagBits::eAllCommands,

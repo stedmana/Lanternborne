@@ -34,6 +34,8 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_gpu_busy.h"
+#include "lantern_meter.h"
 #include "bbport_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -84,9 +86,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     GpuProfiler::Init(instance, scheduler);
+    GpuBusy::Init(instance, scheduler); // bottleneck meter (BB_FRAME_STATS)
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+        Lantern::Meter::WatchPipe(&draw_pipe->busy_cycles); // bottleneck meter: stage B
         // bbport: stage B does not go idle with signals held back by a hoist window
         // (Scheduler::ReleaseHeldSignals): the guest may be waiting for them.
         draw_pipe->SetIdleHook([](void* scheduler) {

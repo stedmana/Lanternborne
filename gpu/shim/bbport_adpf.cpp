@@ -10,6 +10,7 @@
 // in the session, which is what the hint's boost applies to).
 #include "bbport_adpf.h"
 #include "core/emulator_settings.h"
+#include "lantern_meter.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -320,6 +321,7 @@ void StartThermal() {
 } // namespace
 
 void RegisterMainThread() {
+    Lantern::Meter::SetMainTid(int(gettid())); // the bottleneck meter's "main" input
     Init();
     State& s = S();
     if (!s.enabled) {
