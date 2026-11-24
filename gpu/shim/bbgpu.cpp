@@ -1,4 +1,5 @@
 #include "bbport_write_log.h"
+#include "bbport_freeze.h"
 #include "bbport_game_menu.h"
 #include "bbport_display.h"
 #include "bbport_frame_rate.h"
@@ -287,6 +288,7 @@ static void StartProfileWriter() {
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    BbFreeze::Start(); // freeze watchdog: the first-frame watch (bbport_freeze.h)
     // What the translator knows about this game (games/), before anything asks for it.
     Game::Select(config->serial);
 #ifdef BB_PGO_GENERATE

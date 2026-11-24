@@ -10,6 +10,8 @@
 // in the session, which is what the hint's boost applies to).
 #include "bbport_adpf.h"
 #include "core/emulator_settings.h"
+#include "lantern_ab_flip.h"
+#include "lantern_meter.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -85,6 +87,7 @@ struct State {
     int attempts = 0;
     u64 next_attempt_ns = 0;
     bool measure_logged = false;
+    bool power_efficient = false; ///< what the session was last told
     std::once_flag once;
 };
 State& S() {
@@ -98,6 +101,8 @@ u64 NowNs() {
     return u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
 }
 
+void RegisterAbSwitches();
+
 /// libandroid's symbols, once. Without APerformanceHint (API < 33) the hints stay off; the thermal
 /// readout needs only AThermal (API 30).
 void LoadApi() {
@@ -106,6 +111,7 @@ void LoadApi() {
     if (!s.enabled) {
         return;
     }
+    RegisterAbSwitches();
     void* lib = dlopen("libandroid.so", RTLD_NOW);
     if (!lib) {
         s.enabled = false;
@@ -143,9 +149,39 @@ bool HintsAvailable(const Api& a) {
            a.close_session;
 }
 
+std::atomic<float> loading_pace_s{0.0f};
+
+/// Lantern Engine port (wave 2): the limit in force, published by the present thread (cap to the
+/// display's refresh, frame generation cap; Lantern::Meter::FlipCap), else the setting; a paced
+/// load (fast loading) holds the target at the loading pace.
 i64 TargetNs() {
-    const unsigned limit = EmulatorSettings.GetFrameLimit();
-    return 1000000000ll / (limit ? limit : 60);
+    unsigned limit = Lantern::Meter::FlipCap();
+    if (!limit) {
+        limit = EmulatorSettings.GetFrameLimit();
+    }
+    i64 target = 1000000000ll / (limit ? limit : 60);
+    if (const float pace = loading_pace_s.load(std::memory_order_relaxed); pace > 0.0f) {
+        target = std::max(target, i64(double(pace) * 1e9));
+    }
+    return target;
+}
+
+/// Switches read live (the A/B flip, lantern_ab_flip.h, may change them).
+std::atomic<int> power_efficient_allowed{1}; ///< BB_ADPF_POWER_EFFICIENT
+std::atomic<int> hints_reported{1};          ///< work durations reported (the hints' effect)
+
+void RegisterAbSwitches() {
+    power_efficient_allowed.store(EnvOff("BB_ADPF_POWER_EFFICIENT") ? 0 : 1);
+    (void)Lantern::AbFlip::Register("adpf_hints", &hints_reported, 0);
+    (void)Lantern::AbFlip::Register("adpf_power_efficient", &power_efficient_allowed,
+                                    power_efficient_allowed.load() ? 0 : 1);
+}
+
+/// The session prefers power efficiency while the frame limit holds the rate back (the bottleneck
+/// meter's verdict; Unknown without BB_FRAME_STATS: never).
+bool WantPowerEfficiency() {
+    return power_efficient_allowed.load(std::memory_order_relaxed) &&
+           Lantern::Meter::Verdict() == Lantern::Meter::Stage::Capped;
 }
 
 void OpenProbe(Probe& p, int tid) {
@@ -251,7 +287,7 @@ void EnsureSession() {
         s.api.close_session(s.session);
         s.session = fresh;
         if (s.api.set_prefer_power_efficiency) {
-            s.api.set_prefer_power_efficiency(s.session, false);
+            s.api.set_prefer_power_efficiency(s.session, s.power_efficient);
         }
     }
     s.session_threads = s.tids.size();
@@ -320,6 +356,7 @@ void StartThermal() {
 } // namespace
 
 void RegisterMainThread() {
+    Lantern::Meter::SetMainTid(int(gettid())); // the bottleneck meter's "main" input
     Init();
     State& s = S();
     if (!s.enabled) {
@@ -412,14 +449,33 @@ void FrameSubmitted() {
         s.target_ns = target;
         s.api.update_target(s.session, target);
     }
+    if (s.api.set_prefer_power_efficiency) {
+        if (const bool efficient = WantPowerEfficiency(); efficient != s.power_efficient) {
+            s.power_efficient = efficient;
+            s.api.set_prefer_power_efficiency(s.session, efficient);
+            std::printf("ADPF: %s (bottleneck meter: %s)\n",
+                        efficient ? "prefers power efficiency" : "prefers performance",
+                        Lantern::Meter::Name(Lantern::Meter::Verdict()));
+        }
+    }
     // Not a frame of play: the first, a pause or a load (over a second), a doubled flip.
     if (!measured || interval < 500000ull || interval > 1000000000ull || work == 0) {
         return;
     }
     work = std::min(work, interval);
-    s.api.report_actual(s.session, i64(work));
+    if (hints_reported.load(std::memory_order_relaxed)) {
+        s.api.report_actual(s.session, i64(work));
+    }
+}
+
+void SetLoadingPace(float seconds) {
+    loading_pace_s.store(seconds > 0.0f ? seconds : 0.0f, std::memory_order_relaxed);
 }
 } // namespace BbAdpf
+
+extern "C" void bbgpu_adpf_loading_pace(float seconds) {
+    BbAdpf::SetLoadingPace(seconds);
+}
 
 extern "C" void bbgpu_adpf_register_main(void) {
     BbAdpf::RegisterMainThread();

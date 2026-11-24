@@ -7,8 +7,11 @@
 // processor (shadPS4:GpuComm), bb:DrawRec, bb:VkRecorder (the first two workers) and the game's
 // GXRenderThread. Threads join by their names (Common::SetCurrentThreadName, the runtime's guest
 // thread names) as they start. Each submitted frame reports its CPU work duration; the target is
-// 1 / the frame limit (BB_FPS_LIMIT; no limit: 1/60 s). BB_ADPF=0 turns all of it off (the thermal
-// log too; BB_THERMAL_LOG=0 only the log).
+// 1 / the frame limit in force (the present thread's: cap to the display's refresh, frame
+// generation cap; else BB_FPS_LIMIT; no limit: 1/60 s), and during a fast-paced load the loading
+// pace. While the bottleneck meter (lantern_meter.h, BB_FRAME_STATS) finds the frame limit holding
+// the rate back, the session prefers power efficiency (API 35; BB_ADPF_POWER_EFFICIENT=0: never).
+// BB_ADPF=0 turns all of it off (the thermal log too; BB_THERMAL_LOG=0 only the log).
 
 #pragma once
 
@@ -19,4 +22,6 @@ void RegisterMainThread();
 void NoteThreadName(const char* name);
 /// A frame was submitted (flip): reports the CPU work duration since the last one.
 void FrameSubmitted();
+/// Fast loading (bbport_frame_rate.cpp): the loading pace in seconds while a load is paced, else 0.
+void SetLoadingPace(float seconds);
 } // namespace BbAdpf
