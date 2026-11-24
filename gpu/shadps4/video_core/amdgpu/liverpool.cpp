@@ -2573,12 +2573,22 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (set_data->reg_offset >= 0x200 &&
                 set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
                 ASSERT(set_size <= sizeof(ComputeProgram));
-                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
-                             (set_data->reg_offset - 0x200);
-                std::memcpy(addr, header + 2, set_size);
+                // bbport (Lantern Engine, S1-F34 / S3-29): the game's 0x26b4230 can write 4
+                // dwords from COMPUTE_USER_DATA_15 (0x24f), past cs_state into mapped_queues:
+                // only the registers inside cs_state are kept, the rest is dropped.
+                constexpr u32 window_dwords = sizeof(ComputeProgram) / sizeof(u32);
+                const u32 first = set_data->reg_offset - 0x200;
+                const u32 room = first < window_dwords ? window_dwords - first : 0;
+                const u32 dwords = std::min<u32>(u32(set_size / sizeof(u32)), room);
+                auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) + first;
+                std::memcpy(addr, header + 2, dwords * sizeof(u32));
             } else {
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
+                // bbport (S1-F34): graphics-range SH writes from the compute queue are seen by
+                // the draw-preparation scanner too (its register deltas).
+                pipe_dirty.Mark(Regs::ShRegWordOffset + set_data->reg_offset,
+                                u32(set_size / sizeof(u32)));
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
                 gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
