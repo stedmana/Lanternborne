@@ -4,6 +4,7 @@
 
 #include <sys/stat.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +45,18 @@ std::string BesideStateFile(const char* name) {
 }
 
 } // namespace
+
+namespace {
+std::atomic<u32> running{0};
+} // namespace
+
+void SetRunning(u32 multiplier) {
+    running.store(multiplier >= 2 ? multiplier : 0, std::memory_order_relaxed);
+}
+
+u32 Running() {
+    return running.load(std::memory_order_relaxed);
+}
 
 const char* ModelName(Model model) {
     return model == Model::Mako ? "mako" : "lsfg";

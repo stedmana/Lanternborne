@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 
 namespace BbSettings {
 
@@ -99,6 +100,17 @@ struct Values {
 };
 
 Values& Get();
+
+/// Low latency (Lantern Engine; BB_LOW_LATENCY=1, bbport.ini low_latency=1; off by default): at most
+/// one flip queued, the flip reported done after its present, and no submissions ahead of the
+/// previous frame (BB_SUBMIT_AHEAD 0 unless set). Read once, at start.
+inline bool LowLatency() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_LOW_LATENCY");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
 /// Localized overlay text; the Language selector itself stays in English.
 const char* MenuText(const char* english, const char* russian);
 

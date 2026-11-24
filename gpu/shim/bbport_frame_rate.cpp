@@ -29,12 +29,15 @@
 #include "bbport_hook_sites.h"
 #include "bbport_patch_notes.h"
 #include "bbport_toggles.h"
+#include "lantern_frame_clock.h"
+#include "lantern_pacing_stats.h"
 #include "../../src/guest_cpu.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -44,6 +47,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+/// The runtime (src/runtime_memory.c): whether a guest range is mapped (the loading screen's heap reads).
+extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 
 namespace BbFrameRate {
 namespace {
@@ -86,11 +92,209 @@ struct alignas(64) Live {
 Live* live = nullptr;
 bool cloth_hooked = false; ///< ClothStiffnessFactor replaces Havok's factor (the slot at 0x1167a80)
 
+// ---- Frame-start pacing (Lantern Engine, lantern_frame_clock.h; engine/frame_rate.cpp PaceFrameStart) ----
+/// Set by PatchImage when the hooks run the frame rate (off in the hook tests, which call FrameStep alone).
+bool frame_start = false;
+std::int64_t last_start = 0;  ///< the last paced frame start (steady ns), 0: none
+std::int64_t step_carry = 0;  ///< what the steps owe the real time, within one refresh
+
+/// The present thread's flip grid (VideoOutDriver::PresentThread): waits for this frame's slot on it
+/// and returns the frame's step, a whole number of display refreshes when the limit is a whole share
+/// of the refresh (the rest carried), the time between the starts otherwise. -1: not paced (no grid,
+/// no frame limit, or BB_FRAME_START_PACING=0); the game's measured frame time stands then.
+/// Lantern writes the game timer's stamp so that the game measures this step; here the step is
+/// what FrameStep gives the game (and what it writes back to the measured frame time).
+float PaceFrameStart(bool loading_paced) {
+    LanternFrameClock::Grid grid;
+    // Not while the loading screen's own pace holds the game (Lantern: PacesTarget, the pacer's target
+    // is not the frame limit's).
+    if (!frame_start || loading_paced || !LanternFrameClock::Live().load(std::memory_order_relaxed) ||
+        !LanternFrameClock::Current(grid)) {
+        last_start = 0;
+        return -1.0f;
+    }
+    const std::int64_t now = LanternFrameClock::SteadyNs();
+    const std::int64_t start = LanternFrameClock::NextStart(now, last_start, grid);
+    if (start > now) {
+        LanternFrameClock::WaitUntil(start);
+    }
+    LanternPacingStats::Paced(start > now ? start - now : 0);
+    const std::int64_t step = LanternFrameClock::Step(start, last_start, grid, step_carry);
+    last_start = start;
+    return float(double(step) / 1e9);
+}
+
+// ---- Loading screens (Lantern Engine, engine/loading.cpp): detection by data reads only, and fast loading ----
+// Fast loading: during a load (not a cutscene) the pacer's frame time target is 1/30 s (the value the
+// pacer's mode slot writes to [pacer + 0x18], PacerModeSlot / the stub: live->shortest), so loading
+// screens run at 30 FPS instead of the limit: less GPU work and heat, more CPU for the streaming.
+// Lantern rewrote the pacer's four target immediates; here no code is written.
+namespace Loading {
+constexpr u64 LoadAsked = 0x556286b;        ///< byte: a load was asked for
+constexpr u64 NowLoadingHelper = 0x553e8b8; ///< pointer: NowLoading helper, +0x50/+0x51 the world is shown
+constexpr u64 WorldShownA = 0x50, WorldShownB = 0x51;
+constexpr u64 Remo = 0x5540058, RemoManager = 8, RemoPlaying = 0x168; ///< the cutscene ("remo") manager's state
+/// A load longer than this stops being paced (a safety net should the flags ever stay set in play).
+constexpr auto LongestPaced = std::chrono::seconds(120);
+using Clock = std::chrono::steady_clock;
+
+bool on = false;       ///< detection installed (PatchImage)
+bool fast = false;     ///< fast loading allowed (BB_FAST_LOADING, on)
+float target = Frame30;
+float game_shortest = ShortestFrame; ///< the pacer's target outside loads
+bool up = false, paced = false, world_seen = false, timed_out = false;
+Clock::time_point started, began;
+std::uint64_t frames = 0;
+
+/// A guest heap read, only when the address is mapped.
+template <typename T>
+bool Peek(u64 at, T& out) {
+    if (!at || !runtime_memory_is_mapped(static_cast<uintptr_t>(at), sizeof(T))) return false;
+    std::memcpy(&out, reinterpret_cast<const void*>(at), sizeof(T));
+    return true;
+}
+u64 ImageWord(u64 offset) {
+    u64 v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(image_base + offset), sizeof(v));
+    return v;
+}
+bool CutscenePlaying() {
+    u64 manager = 0;
+    std::uint32_t state = 0;
+    return Peek(ImageWord(Remo) + RemoManager, manager) && manager && Peek(manager + RemoPlaying, state) && (state & 1);
+}
+
+void Install(std::uint64_t image_size) {
+    game_shortest = live->shortest; // FrameStep's shortest step, whatever the loading pace does to the pacer's
+    on = image_size >= Remo + 8 && image_size >= LoadAsked + 1 && image_size >= NowLoadingHelper + 8;
+    if (!on) return;
+    started = Clock::now();
+    if (const char* ms = std::getenv("BB_LOADING_PACE_MS"); ms && std::atof(ms) > 0) {
+        target = std::clamp(float(std::atof(ms) / 1000.0), ShortestFrame, 0.1f);
+    }
+    const char* env = std::getenv("BB_FAST_LOADING");
+    fast = !(env && env[0] == '0') && target > game_shortest;
+    std::printf("Loading: detection on; fast loading %s\n",
+                fast ? (target == Frame30 ? "on (loading screens at 30 FPS; BB_FAST_LOADING=0 turns it off)"
+                                          : "on (loading screens paced by BB_LOADING_PACE_MS)")
+                     : "off");
+}
+
+/// Once a frame (FrameStep). True while the loading pace holds the game.
+bool Tick() {
+    if (!on) return false;
+    const auto* image = reinterpret_cast<const u8*>(image_base);
+    const bool asked = image[LoadAsked] != 0;
+    const u64 helper = ImageWord(NowLoadingHelper);
+    u8 shown_a = 0, shown_b = 0;
+    const bool world = helper && ((Peek(helper + WorldShownA, shown_a) && shown_a) || (Peek(helper + WorldShownB, shown_b) && shown_b));
+    const bool loading = asked && !world;
+    const auto now = Clock::now();
+    ++frames;
+    if (loading && !up) {
+        began = now;
+        frames = 0;
+        timed_out = false;
+        std::printf("Loading: begins\n");
+    } else if (!loading && up) {
+        const double seconds = std::chrono::duration<double>(now - began).count();
+        std::printf("Loading: %.2f s, %llu frames (%.1f ms each)%s\n", seconds, static_cast<unsigned long long>(frames),
+                    frames ? seconds * 1000.0 / double(frames) : 0.0, CutscenePlaying() ? ", a cutscene follows" : "");
+    }
+    up = loading;
+    if (loading && !timed_out && now - began > LongestPaced) {
+        timed_out = true;
+        if (fast) std::printf("Loading: over %lld s: no longer paced at the loading pace\n", (long long)LongestPaced.count());
+    }
+    const bool pace = fast && loading && !timed_out && !CutscenePlaying();
+    if (pace != paced) {
+        paced = pace;
+        live->shortest = pace ? target : game_shortest;
+    }
+    if (world && !world_seen) {
+        world_seen = true;
+        std::printf("Loading: the first in-game frame, %.1f s after the game started\n",
+                    std::chrono::duration<double>(now - started).count());
+    }
+    return paced;
+}
+} // namespace Loading
+
+// ---- The steep-ground slide (Lantern Engine, engine/frame_rate.cpp kSlopeSites): two data constants ----
+// The slide (0x1a46bc0) adds 1.0 a frame (0x5128370) while the ground is steeper than 35 degrees and
+// decays it by 0.65 a frame (0x5128374): above 30 FPS the slide was too fast and the legs stuck on
+// step edges. The decay follows the rate the game holds (0.65^(30/r)); the gain is given at the
+// console's own 1/30 s ticks (1.0 on a frame where a tick has passed, 0 between: Lantern's
+// LANTERN_FRAMERATE_SLOPE_TICK, which kept the legs out of the elevator step), or 30/r a frame with
+// BB_FRAME_SLOPE_TICK=0. Data writes from FrameStep only (the data segment is writable). The rate held
+// (an EMA of 0.05 a frame), not the frame's own: Lantern's note that live per-frame values shook the
+// player on elevators. BB_FRAME_SLOPE=0: the game's per-frame values.
+namespace Slope {
+constexpr u64 Gain = 0x5128370, Decay = 0x5128374;
+bool on = false;
+bool ticked = true;
+float held = 0.0f;  ///< the rate the game holds (FPS), 0 before the first frame
+float clock = 0.0f; ///< time since the last 1/30 s tick
+
+float GainNow(float frame) {
+    constexpr float slack = 1e-5f;
+    if (frame >= Frame30 - slack) {
+        clock = 0.0f;
+        return 1.0f;
+    }
+    clock += frame;
+    if (clock < Frame30 - slack) return 0.0f;
+    clock = std::min(clock - Frame30, Frame30);
+    return 1.0f;
+}
+
+void Store(u64 offset, float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    __atomic_store_n(reinterpret_cast<std::uint32_t*>(image_base + offset), bits, __ATOMIC_RELAXED);
+}
+
+void Install(std::uint64_t image_size) {
+    if (const char* env = std::getenv("BB_FRAME_SLOPE"); env && env[0] == '0') {
+        std::printf("Frame rate: the steep-ground slide keeps the game's per-frame values (BB_FRAME_SLOPE=0)\n");
+        return;
+    }
+    if (image_size < Decay + 4) return;
+    float gain = 0.0f, decay = 0.0f;
+    std::memcpy(&gain, reinterpret_cast<const void*>(image_base + Gain), 4);
+    std::memcpy(&decay, reinterpret_cast<const void*>(image_base + Decay), 4);
+    if (!(gain > 0.0f && gain <= 1.0001f) || !(decay > 0.0f && decay < 1.0f)) {
+        std::printf("Frame rate: the steep-ground slide's values are not the game's (%g, %g): left alone\n", double(gain),
+                    double(decay));
+        return;
+    }
+    const char* tick = std::getenv("BB_FRAME_SLOPE_TICK");
+    ticked = !(tick && tick[0] == '0');
+    on = true;
+    std::printf("Frame rate: the steep-ground slide follows the frame rate held%s\n",
+                ticked ? "; its gain at the console's 1/30 s ticks" : "");
+}
+
+/// Once a frame (FrameStep), with the frame's step.
+void Tick(float dt) {
+    if (!on || !(dt > 0.0f)) return;
+    const float rate = std::clamp(1.0f / dt, 30.0f, 1.0f / Loading::game_shortest);
+    held = held > 0.0f ? held + (rate - held) * 0.05f : rate;
+    Store(Decay, std::pow(0.65f, 30.0f / held));
+    Store(Gain, ticked ? GainNow(dt) : 30.0f / held);
+}
+} // namespace Slope
+
 /// The pacer at the main loop's step (rdi: it): this frame's values. `frames` below is the frame's
 /// length in the game's 30 FPS frames: up to 30 * longest_frame (1.5 with a 20 FPS bound).
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
-    const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
-    float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, longest_frame);
+    const bool loading_paced = Loading::Tick();
+    float measured = *reinterpret_cast<const float*>(pacer + 0x264);
+    if (const float paced = PaceFrameStart(loading_paced); paced > 0.0f) {
+        measured = paced;
+        std::memcpy(reinterpret_cast<void*>(pacer + 0x264), &measured, sizeof(measured));
+    }
+    float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, Loading::game_shortest, longest_frame);
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
     // that fraction a frame, so frame-to-frame jitter of the measurement does not reach the
     // simulation (time stays right on average).
@@ -102,10 +306,18 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     if (smooth > 0.0f) {
         static float smoothed = 0.0f;
         smoothed = smoothed > 0.0f ? smoothed + smooth * (dt - smoothed) : dt;
-        dt = std::clamp(smoothed, live->shortest, longest_frame);
+        dt = std::clamp(smoothed, Loading::game_shortest, longest_frame);
     }
     const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
     live->dt = dt;
+    Slope::Tick(dt);
+    if (LanternPacingStats::Enabled()) {
+        // Lantern Engine's pacing statistics: the step against its own average (an EMA here) and
+        // against the display's refreshes.
+        static float average = 0.0f;
+        average = average > 0.0f ? average + (dt - average) * 0.05f : dt;
+        LanternPacingStats::Step(dt, average, LanternFrameClock::LockedVblank());
+    }
     const float decay95 = std::pow(0.95f, frames);
     for (float& d : live->decay95) d = decay95;
     live->approach30 = 1.0f - std::pow(1.0f - Frame30, frames);
@@ -689,6 +901,16 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     }
     if (stub_page) mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
     unlocked = true;
+    // Lantern Engine's frame-start pacing: on whenever the present thread holds a frame limit (it
+    // publishes the grid then). BB_FRAME_START_PACING=0: off.
+    frame_start = true;
+    std::printf("Frame rate: frame-start pacing %s\n",
+                LanternFrameClock::Enabled() ? "on (with a frame limit; BB_FRAME_START_PACING=0 turns it off)"
+                                             : "off (BB_FRAME_START_PACING=0)");
+    // Lantern Engine's loading screen detection and fast loading (data reads, the pacer's target).
+    Loading::Install(image_size);
+    // Lantern Engine's steep-ground slide constants (data, written each frame by FrameStep).
+    Slope::Install(image_size);
     // The cloth's stiffness factor (a slot, slot mode only): per second instead of per frame.
     const char* cloth_why = "per frame (no native hook slots)";
     if (slot_mode && !(slot_test & 32)) cloth_hooked = HookClothStiffness(cloth_why);

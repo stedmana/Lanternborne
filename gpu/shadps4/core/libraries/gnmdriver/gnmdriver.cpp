@@ -25,6 +25,7 @@
 #include "bbport_timeline.h"
 #include "bbport_heap_sites.h"
 #include "bbport_gnm_hooks.h"
+#include "bbport_settings.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_frame_latency.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -145,9 +146,11 @@ extern "C" std::uint64_t runtime_heap_growths(void);
 static u32 submits_this_frame = 0;
 static bool overlap_off = false;
 static u32 SubmitsAhead() {
+    // bbport: Lantern Engine's low latency (BbSettings::LowLatency, BB_LOW_LATENCY=1): 0 by default
+    // then, no submissions ahead of the previous frame.
     static const u32 ahead = [] {
         const char* env = std::getenv("BB_SUBMIT_AHEAD");
-        return env ? u32(std::max(0, std::atoi(env))) : 2u;
+        return env ? u32(std::max(0, std::atoi(env))) : BbSettings::LowLatency() ? 0u : 2u;
     }();
     return overlap_off ? 0u : ahead;
 }

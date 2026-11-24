@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <ctime>
 #include <string>
 #include <thread>
@@ -11,6 +12,7 @@
 #include "common/error.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "lantern_pacing.h"
 #include "ntapi.h"
 
 // bbport: the frame-critical threads join the Android performance hint session (bbport_adpf.cpp).
@@ -235,7 +237,15 @@ AccurateTimer::AccurateTimer(std::chrono::nanoseconds target_interval)
 void AccurateTimer::Start() {
     const auto begin_sleep = std::chrono::high_resolution_clock::now();
     if (total_wait.count() > 0) {
-        AccurateSleep(total_wait, nullptr, false);
+        if (LanternPacing::Enabled()) {
+            // Lantern Engine pacing: this timer paces vblank, so it lands on time (bbport: a spin of
+            // at most 200 us and an eighth of the interval after the sleep, lantern_pacing.h).
+            LanternPacing::WaitUntil(std::chrono::steady_clock::now() + total_wait, true,
+                                     std::min<std::chrono::nanoseconds>(LanternPacing::MaxSpin,
+                                                                        target_interval / 8));
+        } else {
+            AccurateSleep(total_wait, nullptr, false);
+        }
     }
     start_time = std::chrono::high_resolution_clock::now();
     total_wait -= std::chrono::duration_cast<std::chrono::nanoseconds>(start_time - begin_sleep);

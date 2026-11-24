@@ -23,6 +23,13 @@
 #include "bbport_fault.h"
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
+#include "bb_lsfg_state.h"
+#include "bbport_settings.h"
+#include "lantern_frame_clock.h"
+#include "lantern_pacing.h"
+#include "lantern_pacing_limit.h"
+#include "lantern_pacing_stats.h"
+#include "lantern_vblank_watch.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -658,8 +665,10 @@ void VideoOutDriver::Flip(const Request& req) {
     last_flip = flip_time;
     const auto half = std::chrono::microseconds(s64(std::clamp(interval_ms, 8.0, 100.0) * 500.0));
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
+    // bbport: Lantern Engine's low latency (BbSettings::LowLatency): the flip is reported done to
+    // the guest only after its present, so the game cannot run more than a frame ahead of it.
     RunPresenter([this, frame = req.frame, generated = req.generated, hdr = req.port->is_hdr,
-                  half] {
+                  half, req, done_after_present = BbSettings::LowLatency()] {
         presenter->SetHDR(hdr);
         if (generated) {
             const auto shown = Clock::now();
@@ -667,6 +676,10 @@ void VideoOutDriver::Flip(const Request& req) {
             std::this_thread::sleep_until(shown + half);
         }
         presenter->Present(frame);
+        LanternPacingStats::Presented();
+        if (done_after_present) {
+            FlipDone(req);
+        }
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
@@ -1049,6 +1062,13 @@ void VideoOutDriver::Flip(const Request& req) {
                             median, std::sqrt(std::max(0.0, sq / intervals.size() - mean * mean)),
                             sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)], spikes);
             }
+            // bbport: Lantern Engine's pacing statistics (lantern_pacing_stats.h; BB_PACING_STATS=0
+            // leaves this line out).
+            if (LanternPacingStats::Enabled()) {
+                static char line[1536];
+                LanternPacingStats::Line(line, sizeof(line));
+                std::printf("%s\n", line);
+            }
             intervals.clear();
             window_start = now;
             frames = 0;
@@ -1056,6 +1076,13 @@ void VideoOutDriver::Flip(const Request& req) {
         }
     }
 
+    // bbport: with low latency the flip is done after its present (on the swap thread, above).
+    if (!BbSettings::LowLatency()) {
+        FlipDone(req);
+    }
+}
+
+void VideoOutDriver::FlipDone(const Request& req) {
     // bbport BB_HONEST_FLIPS=1 (experiment): the flip completes once the GPU has finished the
     // frame, as on the PS4, where the display flips at a vblank after the end of the frame's
     // commands, instead of when the frame is queued. It did not change how often the game drew
@@ -1174,7 +1201,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     Vulkan::Frame* const generated = presenter->TakeGeneratedFrame();
 
     {
-        std::scoped_lock lock{mutex};
+        std::unique_lock lock{mutex};
+        // bbport: Lantern Engine's low latency: at most one flip queued (a wait of up to 100 ms
+        // for the present thread to take the last one).
+        if (BbSettings::LowLatency()) {
+            request_taken.wait_for(lock, std::chrono::milliseconds(100), [this] { return requests.empty(); });
+        }
         requests.push({
             .frame = frame,
             .generated = generated,
@@ -1204,36 +1236,140 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const char* env = std::getenv("BB_PACE_CATCHUP");
         return env && env[0] == '1';
     }();
-    const u32 frame_limit = EmulatorSettings.GetFrameLimit();
-    const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
-                                          : std::chrono::nanoseconds(0);
+    // bbport: Lantern Engine's cap to the display's refresh (lantern_pacing_limit.h, BB_DISPLAY_HZ
+    // from the app; BB_CAP_TO_REFRESH=0 keeps the limit).
+    const u32 base_limit = LanternPacingLimit::LimitFromSettings(
+        EmulatorSettings.GetFrameLimit(), EmulatorSettings.IsUncappedVblank());
+    // The limit in force: the base limit, or with frame generation running the refresh's share for
+    // its multiplier (Lantern Engine's frame generation cap, lantern_pacing_limit.h; it follows the
+    // app's live frame generation menu).
+    u32 frame_limit = base_limit;
+    const auto period_of = [](u32 limit) {
+        return limit ? std::chrono::nanoseconds(1000000000 / limit) : std::chrono::nanoseconds(0);
+    };
+    auto frame_period = period_of(frame_limit);
+    int fg_delivered = 0;
+    float game_fps = 0.0f; ///< flips a second, the last whole second (the frame generation notes)
+    u32 fps_flips = 0;
+    auto fps_since = std::chrono::steady_clock::now();
+    const auto count_flip = [&](std::chrono::steady_clock::time_point now) {
+        ++fps_flips;
+        if (const auto window = now - fps_since; window >= std::chrono::seconds(1)) {
+            game_fps = float(fps_flips / std::chrono::duration<double>(window).count());
+            fps_flips = 0;
+            fps_since = now;
+        }
+    };
+    const auto wanted_limit = [&] {
+        int frames = 0;
+#ifdef __ANDROID__
+        frames = int(BbLsfgState::Running());
+#endif
+        if (frames < 2 && LanternPacingLimit::Fsr3FrameGen()) {
+            frames = 2;
+        }
+        return LanternPacingLimit::WithFrameGeneration(base_limit, frames, game_fps,
+                                                       EmulatorSettings.GetFrameLimit(), fg_delivered);
+    };
     auto next_flip = std::chrono::steady_clock::now();
     const auto next_slot = [&](std::chrono::steady_clock::time_point slot,
                                std::chrono::steady_clock::time_point at) {
         return catch_up ? std::max(slot + frame_period, at - frame_period)
                         : std::max(slot, at) + frame_period;
     };
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+    // bbport: Lantern Engine's precise pacing (lantern_pacing.h; BB_PRECISE_PACING=0 turns it
+    // off): with a frame limit the slots are a Cadence (a flip on time moves the slot by exactly
+    // one period, one more than a quarter period late starts the slots again from it: no drift and
+    // no saw), a flip may be taken a sixteenth of a period early, and the wait for a slot sleeps
+    // and then spins at most 200 us (the spin margin is learned from the sleeps' overshoot).
+    const bool precise_pacing = LanternPacing::Enabled();
+    bool precise = frame_limit != 0 && precise_pacing;
+    LanternPacing::Cadence flips{frame_period};
+    const auto slot_ready = [&](std::chrono::steady_clock::time_point now) {
+        return precise ? flips.Ready(now) : now >= next_flip;
+    };
+    // bbport: Lantern Engine's frame-start pacing (lantern_frame_clock.h; BB_FRAME_START_PACING=0
+    // turns it off): the flip grid {next slot, period, display refresh} for the game thread, which
+    // waits for its slot at the start of a frame (BbFrameRate::FrameStep) and steps by whole
+    // refreshes. The refresh is the app's (BB_DISPLAY_HZ) when the limit is a whole share of it,
+    // else 0 (no rounding to refreshes). No limit: no grid.
+    if (precise_pacing) {
+        LanternFrameClock::SetWaiter([](std::int64_t deadline) {
+            LanternPacing::WaitUntil(LanternPacing::Clock::time_point(std::chrono::nanoseconds(deadline)), true);
+        });
+    }
+    const auto publish_grid = [&] {
+        if (!frame_limit || !LanternFrameClock::Enabled()) {
+            LanternFrameClock::Clear();
+            return;
+        }
+        const double hz = LanternPacingLimit::DisplayHz();
+        const unsigned refreshes = LanternVblankWatch::LockRefreshes(hz, hz, frame_limit);
+        const auto anchor = precise ? flips.Slot() : next_flip;
+        LanternFrameClock::Publish(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(anchor.time_since_epoch()).count(),
+            frame_period.count(), refreshes ? std::int64_t(1e9 / hz) : 0);
+    };
+    const auto slot_taken = [&](std::chrono::steady_clock::time_point now) {
+        if (precise) {
+            flips.Taken(now);
+        } else {
+            next_flip = next_slot(next_flip, now);
+        }
+        publish_grid();
+    };
+    /// When a flip may be taken (precise: a sixteenth of a period before the slot).
+    const auto slot_opens = [&] {
+        return precise ? flips.Slot() - flips.Period() / 16 : next_flip;
+    };
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS, precise pacing %s\n",
+                EmulatorSettings.GetVblankFrequency(), frame_limit, precise_pacing ? "on" : "off");
+    if (BbSettings::LowLatency()) {
+        std::printf("VideoOut: low latency on (BB_LOW_LATENCY): one flip queued at most, the flip is reported "
+                    "done after its present, no submissions ahead of the previous frame\n");
+    }
+    const auto follow_limit = [&] {
+        const u32 wanted = wanted_limit();
+        if (wanted == frame_limit) {
+            return;
+        }
+        std::printf("VideoOut: frame limit %u FPS%s\n", wanted,
+                    wanted != base_limit ? " (frame generation: the display's refresh / the multiplier)" : "");
+        std::fflush(stdout);
+        frame_limit = wanted;
+        frame_period = period_of(frame_limit);
+        precise = frame_limit != 0 && precise_pacing;
+        flips.SetPeriod(frame_period);
+        publish_grid();
+    };
+    publish_grid();
 
     const auto receive_request = [this] -> Request {
-        std::scoped_lock lk{mutex};
-        if (!requests.empty()) {
-            const auto request = requests.front();
+        Request request{};
+        std::size_t queued = 0;
+        {
+            std::scoped_lock lk{mutex};
+            if (requests.empty()) {
+                return {};
+            }
+            queued = requests.size();
+            request = requests.front();
             requests.pop();
-            return request;
         }
-        return {};
+        request_taken.notify_all(); // bbport: low latency (SubmitFlipInternal)
+        LanternPacingStats::PresentTaken(queued);
+        return request;
     };
 
     // bbport: with a frame limit or the uncapped presets a queued flip is presented as soon as
     // it arrives and its slot allows (no limit: at once), between vblanks, instead of on the
     // next vblank tick.
-    const bool immediate_flips = frame_limit != 0 || EmulatorSettings.IsUncappedVblank();
+    const bool immediate_flips = base_limit != 0 || EmulatorSettings.IsUncappedVblank();
 
     while (!token.stop_requested()) {
         timer.Start();
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
+        follow_limit();
 
         if (DebugState.IsGuestThreadsPaused()) {
             DrawLastFrame();
@@ -1244,11 +1380,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         const auto now = std::chrono::steady_clock::now();
-        const bool flip_slot = !frame_limit || now >= next_flip;
+        const bool flip_slot = !frame_limit || slot_ready(now);
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
             if (request && frame_limit) {
-                next_flip = next_slot(next_flip, now);
+                slot_taken(now);
             }
             if (!request) {
                 if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
@@ -1259,6 +1395,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     }
                 }
             } else {
+                count_flip(now);
                 Flip(request);
                 FRAME_END;
             }
@@ -1300,22 +1437,28 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     break; // next vblank
                 }
             }
-            if (std::chrono::steady_clock::now() < next_flip) {
-                if (next_flip >= tick_deadline) {
+            if (const auto opens = slot_opens(); std::chrono::steady_clock::now() < opens) {
+                if (opens >= tick_deadline) {
                     break;
                 }
-                std::this_thread::sleep_until(next_flip);
+                if (precise) {
+                    LanternPacing::WaitUntil(opens, true);
+                } else {
+                    std::this_thread::sleep_until(opens);
+                }
             }
             const auto now = std::chrono::steady_clock::now();
             const auto request = receive_request();
             if (request) {
-                next_flip = next_slot(next_flip, now);
+                slot_taken(now);
+                count_flip(now);
                 Flip(request);
                 FRAME_END;
             }
         }
         std::this_thread::sleep_until(tick_deadline);
     }
+    LanternFrameClock::Clear();
 }
 
 } // namespace Libraries::VideoOut

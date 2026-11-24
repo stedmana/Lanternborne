@@ -115,6 +115,8 @@ private:
     };
 
     void Flip(const Request& req);
+    /// The flip's status and events for the guest (after its present with low latency).
+    void FlipDone(const Request& req);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
@@ -135,6 +137,7 @@ private:
 
     std::mutex mutex;
     std::condition_variable request_cv; ///< bbport: a flip was queued (immediate flips)
+    std::condition_variable request_taken; ///< bbport: a flip left the queue (low latency)
     VideoOutPort main_port{};
     std::jthread present_thread;
     std::queue<Request> requests;

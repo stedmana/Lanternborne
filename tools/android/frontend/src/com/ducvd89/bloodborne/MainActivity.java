@@ -1918,6 +1918,26 @@ public final class MainActivity extends Activity {
             if (attrs.preferredDisplayModeId!=id) { attrs.preferredDisplayModeId=id; getWindow().setAttributes(attrs); }
         });
     }
+    /** The display's refresh for the game's frame limit (BB_DISPLAY_HZ, Lantern Engine's cap to the refresh): the fastest
+     *  mode at the display's current size, the most it can ever show (pickRefreshRate may choose a slower one, or the system
+     *  does; libbbgpu works out the frame generation mode the same way). Added to `extra`; nothing when the display cannot
+     *  be read. */
+    private void addDisplayRefresh(java.util.List<String> extra) {
+        try {
+            android.view.Display display=Build.VERSION.SDK_INT>=30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+            if (display==null) return;
+            android.view.Display.Mode current=display.getMode();
+            float best=0;
+            StringBuilder modes=new StringBuilder(); // every refresh at that size: the frame generation mode (BB_DISPLAY_MODES_HZ)
+            for (android.view.Display.Mode mode:display.getSupportedModes()) {
+                if (mode.getPhysicalWidth()!=current.getPhysicalWidth() || mode.getPhysicalHeight()!=current.getPhysicalHeight()) continue;
+                best=Math.max(best,mode.getRefreshRate());
+                modes.append(modes.length()>0 ? "," : "").append(String.format(java.util.Locale.ROOT,"%.2f",mode.getRefreshRate()));
+            }
+            if (best>0) extra.add("BB_DISPLAY_HZ="+String.format(java.util.Locale.ROOT,"%.2f",best));
+            if (modes.length()>0) extra.add("BB_DISPLAY_MODES_HZ="+modes);
+        } catch (RuntimeException e) { android.util.Log.w("Bloodborne","display refresh: "+e); }
+    }
     private void startGame() {
         if (destroyed) return;
         hadError=false;
@@ -1991,6 +2011,7 @@ public final class MainActivity extends Activity {
             int[] display=SettingsDialog.displaySize(this);
             new SettingsDialog(this,new File(BASE,"bbport.ini"),this::restartGame).set("display_size",display[0]+"x"+display[1]);
             extra.add("BB_SCREEN_W="+(w>0 ? w : 1280)); extra.add("BB_SCREEN_H="+(h>0 ? h : 720));
+            addDisplayRefresh(extra);
             // The last run's log stays as android-game.prev.log (one generation): a crash log survives the restart.
             File gameLog=new File(BASE,"logs/android-game.log"), previous=new File(BASE,"logs/android-game.prev.log");
             gameLog.getParentFile().mkdirs();
