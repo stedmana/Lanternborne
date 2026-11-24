@@ -3,18 +3,23 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
+#include "common/polyfill_thread.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -192,6 +197,28 @@ public:
     std::function<void(VAddr, u64)> program_memory_sync;
 
 private:
+    /// bbport (Lantern S1-F01): the driver's VkPipelineCache, kept in <serial>-drv<id>.vkcache (a BPBC
+    /// envelope: vendor, device, driver version and id, cache UUID, checksum) and saved during
+    /// play (Android ends the game with SIGKILL: no save at exit is ever reached there).
+    void CreateNativeCache();
+    void SaveNativeCache();
+    enum class DriverCacheRead : u8 { Read, Off, Failed };
+    struct DriverCacheSnapshot {
+        DriverCacheRead status = DriverCacheRead::Off;
+        vk::Result result = vk::Result::eSuccess;
+        std::vector<u8> payload;
+    };
+    [[nodiscard]] DriverCacheSnapshot SnapshotDriverCache();
+    static std::mutex& DriverCacheSaveMutex();
+    void NoteDriverCachePipeline() noexcept;
+    void StartDriverCacheSaver();
+    void StopDriverCacheSaver();
+    void RunDriverCacheSaver(std::stop_token stop);
+    DriverCacheSave::Step TrySaveDriverCache();
+    void ReportDriverCacheSaves() const;
+    // Only pipeline creation and shutdown snapshots take this lock, never cache hits.
+    std::mutex native_cache_mutex;
+
     /// bbport: whether `code` is a whole program (its header where its first instruction says);
     /// `may_sync` (GPU command thread): what the GPU wrote there is read back once first.
     bool LooksLikeProgram(const u32* code, Shader::HwStage stage, bool may_sync);
@@ -256,7 +283,29 @@ private:
     const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> pending_graphics;
     u64 async_started = 0, async_skipped = 0, async_waited = 0; ///< statistics
-    std::unique_ptr<PipelineCompiler> compiler; ///< last: its threads are joined first
+    std::unique_ptr<PipelineCompiler> compiler; ///< its threads are joined before the saver's
+
+    struct DriverCacheSaves {
+        u64 last_save_ns = 0;
+        u64 saved_through = 0;
+        u64 saved = 0;
+        u64 failed = 0;
+        u64 too_few = 0;
+        u64 too_soon = 0;
+        u64 compiling = 0;
+        u64 dropped = 0;
+        bool closed = false;
+    };
+    DriverCacheSaves driver_cache_saves;
+    std::atomic<u64> driver_cache_created{0};
+    std::atomic<u64> driver_cache_last_new_ns{0};
+    bool driver_cache_loaded = false;
+    bool driver_cache_save_in_play = false;
+    std::atomic<bool> driver_cache_device_lost{false};
+    std::atomic<bool> driver_cache_shutdown{false};
+    std::mutex driver_cache_wake_mutex;
+    std::condition_variable_any driver_cache_wake;
+    std::jthread driver_cache_saver; ///< last: stopped first (it reads the members above)
 };
 
 } // namespace Vulkan

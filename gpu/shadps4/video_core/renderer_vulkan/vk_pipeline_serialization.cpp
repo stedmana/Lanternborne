@@ -495,7 +495,18 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
-    Storage::DataBase::Instance().Close();
+    // bbport (Lantern S1-F01): the driver cache is saved with the records (once: the saver
+    // during play stops for good here).
+    driver_cache_shutdown.store(true, std::memory_order_release);
+    StopDriverCacheSaver();
+    std::scoped_lock save_lock{DriverCacheSaveMutex()};
+    std::scoped_lock lock{native_cache_mutex};
+    try {
+        SaveNativeCache();
+        Storage::DataBase::Instance().Close();
+    } catch (const std::exception& error) {
+        LOG_WARNING(Render, "Pipeline cache shutdown save failed: {}", error.what());
+    }
 }
 
 } // namespace Vulkan

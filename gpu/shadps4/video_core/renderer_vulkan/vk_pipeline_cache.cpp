@@ -2,21 +2,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <ranges>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <signal.h>
+#include <unistd.h>
 
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -26,7 +33,10 @@
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/cache_file.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/driver_cache_save.h"
+#include "video_core/renderer_vulkan/pipeline_cache_blob.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
@@ -49,12 +59,92 @@ namespace {
 struct CacheRegistry {
     std::mutex mutex;
     std::vector<PipelineCache*> caches;
+    std::mutex driver_cache_save_mutex;
 };
 
 CacheRegistry& Registry() {
     // Process lifetime: presenters may be destroyed from another TU's static destructor.
     static auto* registry = new CacheRegistry;
     return *registry;
+}
+
+DriverCache::Identity DriverIdentity(const Instance& instance) {
+    DriverCache::Identity id{instance.GetVendorID(), instance.GetDeviceID(),
+                             instance.GetDriverVersion(), u32(instance.GetDriverID()), {}};
+    const auto uuid = instance.GetPipelineCacheUUID();
+    std::copy(uuid.begin(), uuid.end(), id.uuid.begin());
+    return id;
+}
+
+/// bbport: one file per driver kind (the stock Qualcomm driver and the bundled Turnip builds
+/// report other driver ids), so switching between them keeps each one's cache; an update of the
+/// same driver replaces its file (the identity no longer matches: DriverCache::Decode).
+std::filesystem::path DriverCachePath(const Instance& instance) {
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+           fmt::format("{}-drv{}.vkcache", Common::ElfInfo::Instance().GameSerial(),
+                       u32(instance.GetDriverID()));
+}
+
+u64 SteadyNowNs() {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
+
+u64 OwnProcessId() {
+    return u64(getpid());
+}
+
+bool ProcessAlive(u64 pid) {
+    // Signal 0 only checks that the process exists (EPERM: it exists, another user's).
+    return pid != 0 && pid <= DriverCacheSave::MaxProcessId &&
+           (kill(pid_t(pid), 0) == 0 || errno == EPERM);
+}
+
+std::string NameBytes(const std::filesystem::path& path) {
+    const auto name = path.filename().u8string();
+    return std::string(name.begin(), name.end());
+}
+
+void RemoveStaleDriverCacheTemporaries(const std::filesystem::path& target) {
+    const auto target_name = NameBytes(target);
+    const u64 own = OwnProcessId();
+    u32 removed = 0, kept = 0, failed = 0;
+    std::error_code error;
+    std::filesystem::directory_iterator it{target.parent_path(), error};
+    for (; !error && it != std::filesystem::directory_iterator{}; it.increment(error)) {
+        const auto owner = DriverCacheSave::TemporaryOwner(NameBytes(it->path()), target_name);
+        if (!owner) {
+            continue;
+        }
+        if (!DriverCacheSave::RemoveTemporary(*owner, own, *owner != own && ProcessAlive(*owner))) {
+            ++kept;
+            continue;
+        }
+        std::error_code remove_error;
+        if (std::filesystem::remove(it->path(), remove_error)) {
+            ++removed;
+        } else {
+            ++failed;
+        }
+    }
+    if (removed || failed) {
+        std::printf("GPU cache: removed %u unfinished driver cache files of ended runs (%u could not be "
+                    "removed, %u of running ones kept)\n",
+                    removed, failed, kept);
+        std::fflush(stdout);
+    }
+}
+
+/// bbport: BB_DRIVER_CACHE_SAVE=0: the driver cache is not saved during play, only by
+/// SaveAllForShutdown and the destructor, which Android never reaches (the app ends the game
+/// with SIGKILL). On by default.
+bool DriverCacheSaveInPlay() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_DRIVER_CACHE_SAVE");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
 }
 } // namespace
 
@@ -71,6 +161,273 @@ void PipelineCache::SaveAllForShutdown() {
     for (auto* cache : Registry().caches) {
         cache->Sync();
     }
+}
+
+void PipelineCache::CreateNativeCache() {
+    std::vector<u8> file_data;
+    std::span<const u8> initial_data;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        const auto path = DriverCachePath(instance);
+        RemoveStaleDriverCacheTemporaries(path);
+        const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
+        const auto size = file.IsOpen() ? file.GetSize() : 0;
+        if (size >= DriverCache::HeaderBytes && size <= DriverCache::MaxBytes + DriverCache::HeaderBytes) {
+            file_data.resize(size);
+            if (file.Read(file_data) == file_data.size()) {
+                initial_data = DriverCache::Decode(file_data, DriverIdentity(instance));
+            }
+        }
+        if (size && initial_data.empty()) {
+            LOG_INFO(Render_Vulkan, "Ignoring incompatible or incomplete Vulkan driver cache");
+        }
+        std::printf("GPU cache: driver pipeline cache %s (%s, %.1f MB)\n",
+                    !initial_data.empty() ? "loaded"
+                    : size                ? "from another driver or damaged: starts empty"
+                                          : "starts empty",
+                    path.filename().string().c_str(), double(initial_data.size()) / 1e6);
+        std::fflush(stdout);
+    }
+    const vk::PipelineCacheCreateInfo info{
+        .initialDataSize = initial_data.size(),
+        .pInitialData = initial_data.empty() ? nullptr : initial_data.data(),
+    };
+    auto [result, cache] = instance.GetDevice().createPipelineCacheUnique(info);
+    bool loaded = !initial_data.empty();
+    if (result != vk::Result::eSuccess && !initial_data.empty()) {
+        LOG_WARNING(Render_Vulkan, "Driver rejected its pipeline cache: {}", vk::to_string(result));
+        auto [retry_result, retry_cache] = instance.GetDevice().createPipelineCacheUnique({});
+        result = retry_result;
+        cache = std::move(retry_cache);
+        loaded = false;
+    }
+    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+               vk::to_string(result));
+    pipeline_cache = std::move(cache);
+    driver_cache_loaded = loaded;
+}
+
+std::mutex& PipelineCache::DriverCacheSaveMutex() {
+    return Registry().driver_cache_save_mutex;
+}
+
+PipelineCache::DriverCacheSnapshot PipelineCache::SnapshotDriverCache() {
+    DriverCacheSnapshot snapshot;
+    if (!pipeline_cache || !EmulatorSettings.IsPipelineCacheEnabled()) {
+        return snapshot;
+    }
+    snapshot.status = DriverCacheRead::Failed;
+    size_t size{};
+    const auto device = instance.GetDevice();
+    snapshot.result = device.getPipelineCacheData(*pipeline_cache, &size, nullptr);
+    if (snapshot.result != vk::Result::eSuccess) {
+        if (snapshot.result == vk::Result::eErrorDeviceLost) {
+            driver_cache_device_lost.store(true, std::memory_order_relaxed);
+        }
+        return snapshot;
+    }
+    size = std::min(size, DriverCache::MaxBytes);
+    snapshot.payload.resize(size);
+    snapshot.result = device.getPipelineCacheData(*pipeline_cache, &size, snapshot.payload.data());
+    // Vulkan explicitly guarantees that even VK_INCOMPLETE data is a usable cache blob.
+    // Bounding the snapshot avoids unbounded disk/allocation growth on long sessions.
+    if (snapshot.result != vk::Result::eSuccess && snapshot.result != vk::Result::eIncomplete) {
+        if (snapshot.result == vk::Result::eErrorDeviceLost) {
+            driver_cache_device_lost.store(true, std::memory_order_relaxed);
+        }
+        snapshot.payload.clear();
+        return snapshot;
+    }
+    snapshot.payload.resize(size);
+    snapshot.status = DriverCacheRead::Read;
+    return snapshot;
+}
+
+void PipelineCache::SaveNativeCache() {
+    if (!driver_cache_saves.closed) {
+        driver_cache_saves.closed = true;
+        ReportDriverCacheSaves();
+    }
+    if (!DriverCacheSave::ExitSaveNeeded(driver_cache_save_in_play && driver_cache_saves.failed == 0 &&
+                                             driver_cache_saves.saved != 0,
+                                         driver_cache_created.load(std::memory_order_acquire) -
+                                             driver_cache_saves.saved_through,
+                                         PipelineJobsUnfinished())) {
+        std::printf("GPU cache: nothing new since the last driver cache save during play; the save at "
+                    "the end is skipped\n");
+        std::fflush(stdout);
+        return;
+    }
+    const auto snapshot = SnapshotDriverCache();
+    if (snapshot.status == DriverCacheRead::Off) {
+        return;
+    }
+    if (snapshot.status == DriverCacheRead::Failed) {
+        LOG_WARNING(Render_Vulkan, "Cannot read Vulkan driver cache: {}", vk::to_string(snapshot.result));
+        return;
+    }
+    const auto file_data = DriverCache::Encode(snapshot.payload, DriverIdentity(instance));
+    if (!file_data.empty() && !Storage::ReplaceCacheFile(DriverCachePath(instance), file_data)) {
+        LOG_WARNING(Render_Vulkan, "Cannot save Vulkan driver cache; keeping the previous file");
+    }
+}
+
+void PipelineCache::NoteDriverCachePipeline() noexcept {
+    driver_cache_created.fetch_add(1, std::memory_order_release);
+    driver_cache_last_new_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+}
+
+void PipelineCache::StartDriverCacheSaver() {
+    if (!DriverCacheSaveInPlay() || !pipeline_cache || !EmulatorSettings.IsPipelineCacheEnabled()) {
+        return;
+    }
+    const u64 now = SteadyNowNs();
+    {
+        std::scoped_lock lock{DriverCacheSaveMutex()};
+        driver_cache_saves.last_save_ns = now;
+    }
+    if (!driver_cache_loaded) {
+        // The warm-up's pipelines are new to an empty driver cache: they count for a save too.
+        driver_cache_created.fetch_add(GetPrecacheProgress().loaded, std::memory_order_relaxed);
+        driver_cache_last_new_ns.store(now, std::memory_order_relaxed);
+    }
+    driver_cache_save_in_play = true;
+    driver_cache_saver = std::jthread{[this](std::stop_token stop) { RunDriverCacheSaver(stop); }};
+    std::printf("GPU cache: the driver cache is saved during play (BB_DRIVER_CACHE_SAVE=0: off): "
+                "at most every %llu s, after %llu new pipelines and %llu s without one\n",
+                static_cast<unsigned long long>(DriverCacheSave::MinIntervalNs / DriverCacheSave::NsPerSecond),
+                static_cast<unsigned long long>(DriverCacheSave::MinNewPipelines),
+                static_cast<unsigned long long>(DriverCacheSave::CompileQuietNs / DriverCacheSave::NsPerSecond));
+    std::fflush(stdout);
+}
+
+void PipelineCache::StopDriverCacheSaver() {
+    if (driver_cache_saver.joinable()) {
+        driver_cache_saver.request_stop();
+        {
+            std::scoped_lock lock{driver_cache_wake_mutex};
+        }
+        driver_cache_wake.notify_all();
+        driver_cache_saver.join();
+    }
+}
+
+void PipelineCache::RunDriverCacheSaver(std::stop_token stop) {
+    Common::SetCurrentThreadName("bb:DriverCache");
+    const auto poll = std::chrono::nanoseconds(DriverCacheSave::PollIntervalNs);
+    while (!stop.stop_requested()) {
+        {
+            // Not the stop_token overload of wait_for: libc++ may lack it (polyfill_thread.h).
+            std::unique_lock lock{driver_cache_wake_mutex};
+            driver_cache_wake.wait_for(lock, poll, [&] { return stop.stop_requested(); });
+        }
+        if (stop.stop_requested()) {
+            return;
+        }
+        if (TrySaveDriverCache() == DriverCacheSave::Step::Stop) {
+            std::printf("GPU cache: the GPU device was lost; no more driver cache saves during play\n");
+            std::fflush(stdout);
+            return;
+        }
+    }
+}
+
+DriverCacheSave::Step PipelineCache::TrySaveDriverCache() {
+    struct Host {
+        PipelineCache& cache;
+        u64 through = 0;
+        struct Data {
+            DriverCacheSnapshot snapshot;
+            std::vector<u8> file_data;
+        };
+        std::mutex& SaveMutex() { return DriverCacheSaveMutex(); }
+        bool DeviceLost() { return cache.driver_cache_device_lost.load(std::memory_order_relaxed); }
+        bool Closed() { return cache.driver_cache_saves.closed; }
+        bool ShuttingDown() { return cache.driver_cache_shutdown.load(std::memory_order_acquire); }
+        DriverCacheSave::Inputs Read() {
+            const auto& saves = cache.driver_cache_saves;
+            through = cache.driver_cache_created.load(std::memory_order_acquire);
+            return {
+                .now_ns = SteadyNowNs(),
+                .last_save_ns = saves.last_save_ns,
+                .last_new_pipeline_ns = cache.driver_cache_last_new_ns.load(std::memory_order_relaxed),
+                .new_pipelines = through - saves.saved_through,
+                .compiles_unfinished = PipelineJobsUnfinished(),
+                .closed = saves.closed || saves.failed != 0 || ShuttingDown(),
+            };
+        }
+        void Skipped(DriverCacheSave::Verdict verdict) {
+            auto& saves = cache.driver_cache_saves;
+            switch (verdict) {
+            case DriverCacheSave::Verdict::TooFew:
+                ++saves.too_few;
+                break;
+            case DriverCacheSave::Verdict::TooSoon:
+                ++saves.too_soon;
+                break;
+            case DriverCacheSave::Verdict::Compiling:
+                ++saves.compiling;
+                break;
+            default:
+                break;
+            }
+        }
+        Data Snapshot() {
+            Data data{.snapshot = cache.SnapshotDriverCache()};
+            if (data.snapshot.status == DriverCacheRead::Read) {
+                data.file_data = DriverCache::Encode(data.snapshot.payload, DriverIdentity(cache.instance));
+            }
+            return data;
+        }
+        void Dropped() { ++cache.driver_cache_saves.dropped; }
+        bool Write(const Data& data) {
+            return !data.file_data.empty() &&
+                   Storage::ReplaceCacheFile(DriverCachePath(cache.instance), data.file_data);
+        }
+        void Record(DriverCacheSave::Step step, const DriverCacheSave::Inputs& inputs) {
+            auto& saves = cache.driver_cache_saves;
+            if (step == DriverCacheSave::Step::Failed) {
+                ++saves.failed;
+                return;
+            }
+            saves.saved_through = through;
+            saves.last_save_ns = inputs.now_ns;
+            ++saves.saved;
+        }
+        void Report(DriverCacheSave::Step step, const DriverCacheSave::Inputs& inputs, const Data& data) {
+            if (step == DriverCacheSave::Step::Failed) {
+                const std::string reason = data.snapshot.status != DriverCacheRead::Read
+                                               ? vk::to_string(data.snapshot.result)
+                                               : data.file_data.empty() ? "the driver's data has another header"
+                                                                        : "the file could not be replaced";
+                std::printf("GPU cache: the driver cache could not be saved during play (%s); no more saves "
+                            "during play\n",
+                            reason.c_str());
+            } else {
+                std::printf("GPU cache: driver cache saved during play (%llu new pipelines, %.1f MB, %.0f ms)\n",
+                            static_cast<unsigned long long>(inputs.new_pipelines),
+                            double(data.file_data.size()) / 1e6, double(SteadyNowNs() - inputs.now_ns) / 1e6);
+            }
+            std::fflush(stdout);
+        }
+    } host{*this};
+    return DriverCacheSave::PlaySave(host);
+}
+
+void PipelineCache::ReportDriverCacheSaves() const {
+    if (!driver_cache_save_in_play) {
+        return;
+    }
+    const auto& saves = driver_cache_saves;
+    std::printf("GPU cache: driver cache saves during play: %llu saved, %llu failed, %llu dropped at the "
+                "end; skipped %llu times with too few new pipelines, %llu within the interval, %llu "
+                "while pipelines compiled\n",
+                static_cast<unsigned long long>(saves.saved),
+                static_cast<unsigned long long>(saves.failed),
+                static_cast<unsigned long long>(saves.dropped),
+                static_cast<unsigned long long>(saves.too_few),
+                static_cast<unsigned long long>(saves.too_soon),
+                static_cast<unsigned long long>(saves.compiling));
+    std::fflush(stdout);
 }
 
 using Shader::HwStage;
@@ -319,6 +676,14 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     return info;
 }
 
+namespace {
+std::atomic<u64> compile_jobs_unfinished{0};
+} // namespace
+
+std::uint64_t PipelineJobsUnfinished() {
+    return compile_jobs_unfinished.load(std::memory_order_acquire);
+}
+
 /// bbport BB_ASYNC_PIPELINES: worker threads creating graphics pipelines (the driver's compile,
 /// vkCreateGraphicsPipelines, with its own VkPipelineCache synchronization). Jobs run in order.
 class PipelineCompiler {
@@ -339,6 +704,7 @@ public:
         }
     }
     void Submit(std::function<void()> job) {
+        compile_jobs_unfinished.fetch_add(1, std::memory_order_acq_rel);
         {
             std::scoped_lock lk{mutex};
             jobs.push_back(std::move(job));
@@ -360,6 +726,7 @@ private:
                 jobs.pop_front();
             }
             job();
+            compile_jobs_unfinished.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
     std::mutex mutex;
@@ -452,17 +819,17 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // bbport: another aspect ratio than 16:9 (part of the profile the shader cache is checked against).
         .ui_edge_stretch = BbDisplay::NonNative(),
     };
+    // bbport (Lantern S1-F01): the driver cache exists before the warm-up, whose pipelines go
+    // into it (Android created an empty one after the warm-up and never saved it).
+    CreateNativeCache();
     WarmUp();
-
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+    StartDriverCacheSaver();
     std::scoped_lock lock{Registry().mutex};
     Registry().caches.push_back(this);
 }
 
 PipelineCache::~PipelineCache() {
+    StopDriverCacheSaver();
     {
         std::scoped_lock lock{Registry().mutex};
         std::erase(Registry().caches, this);
@@ -721,12 +1088,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         CompileTimer timer;
 
         GraphicsPipeline::SerializationSupport sdata{};
+        std::scoped_lock cache_lock{native_cache_mutex};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
             sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        NoteDriverCachePipeline();
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -746,6 +1115,7 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
     RegisterPipelineData(key, pipeline_hash, job.sdata);
     ++num_new_pipelines;
+    NoteDriverCachePipeline();
     if (EmulatorSettings.IsShaderCollect()) {
         for (const vk::ShaderModule module : job.modules) {
             if (module) {
@@ -821,11 +1191,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         CompileTimer timer;
 
         ComputePipeline::SerializationSupport sdata{};
+        std::scoped_lock cache_lock{native_cache_mutex};
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
                                                        sel.modules[0], sdata, false);
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        NoteDriverCachePipeline();
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = sel.modules[0];

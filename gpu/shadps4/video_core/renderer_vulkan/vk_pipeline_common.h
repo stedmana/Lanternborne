@@ -25,6 +25,10 @@ class Instance;
 class Scheduler;
 class DescriptorHeap;
 
+/// bbport: pipelines handed to compile threads and not created yet (the driver cache is not
+/// saved during play while any are: S1-F01).
+std::uint64_t PipelineJobsUnfinished();
+
 class Pipeline {
 public:
     Pipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,

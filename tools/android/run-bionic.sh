@@ -351,6 +351,13 @@ export BB_PRESENT_SOCKET="$files/bbpresent.sock"
 export BB_SCREEN_W="${BB_SCREEN_W:-1280}" BB_SCREEN_H="${BB_SCREEN_H:-720}"
 # libbbgpu: SPIR-V of pipelines the driver rejects is written here (vk_shader_util.cpp).
 export BB_FAILED_SHADER_DIR="$base/logs/failed-shaders"
+# Mesa's (Turnip's) own shader disk cache, in the app's private files beside the game's GPU caches (user/cache:
+# <serial>-arm64/ shader records, <serial>-drv<id>.vkcache the driver's pipeline cache, saved during play;
+# BB_DRIVER_CACHE_SAVE=0 turns that off). Without a folder named here Mesa may keep no disk cache in an app.
+# The stock Qualcomm driver ignores both MESA_ variables.
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$base/user/cache/mesa}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-1G}"
+mkdir -p "$MESA_SHADER_CACHE_DIR"
 # ---- Debug options (Debug options in the app menu; bbport.ini debug_* keys, a missing key is its default) ----
 # Write-fault tracking: how the game's writes to GPU memory are tracked. Only the non-default values are
 # exported; bionic-local.sh (below) and the environment can still override them.
