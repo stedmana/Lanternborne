@@ -50,9 +50,11 @@ public:
     /// `linear_fill` (bbport BB_TEX_HOME): the linear copy of the image is filled with this 32-bit
     /// value first, so bytes no texel covers (pitch and height padding, small mips) hold it, the same
     /// on every re-tile.
+    /// `extent_only` (Lantern Engine): only texels inside the image's extent are written; the
+    /// padding keeps what `out_buffer` held (StoreTiledImage fills it with the guest bytes first).
     void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
                    const VideoCore::Buffer* out_buffer, u64 out_offset,
-                   std::optional<u32> linear_fill = std::nullopt);
+                   std::optional<u32> linear_fill = std::nullopt, bool extent_only = false);
 
     /// From `first_level` on only (texture quality's reduced images): the staging buffer then
     /// starts at that level (its linear offset is info.mips_layout[first].offset), and the GPU

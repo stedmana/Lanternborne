@@ -163,6 +163,10 @@ public:
     /// bbport: gc tick of the last LRU touch; skips the LRU list (a cache miss) when current.
     mutable u64 lru_touched_tick = ~0ULL;
     u64 tick_accessed_last{};
+    /// Lantern Engine (StoreTiledImage): the collector does not try storing this image again
+    /// before this gc tick; each failure doubles the wait (store_failures).
+    u64 store_retry_tick = 0;
+    u8 store_failures = 0;
     /// bbport: scheduler tick of the last binding that lets the GPU write it (render or depth target,
     /// storage image); 0 never.
     u64 gpu_write_tick{};

@@ -162,6 +162,28 @@ static std::pair<VAddr, u64> WatchedPart(Image& image, VAddr address, u64 size,
     return {begin, end - begin};
 }
 
+/// Lantern Engine (BB_IMAGE_WRITEBACK_GC): GPU-written tiled images are stored into guest memory
+/// (StoreTiledImage) and freed under memory pressure instead of staying resident for good.
+/// Android: off by default (BB_IMAGE_WRITEBACK_GC=1 enables) until verified on devices with
+/// BB_TEX_HOME and BB_UMA; each store waits for the GPU.
+static bool StoreTiledImages() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_IMAGE_WRITEBACK_GC");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+/// Lantern Engine: at most this many stores per collector pass (each is a scheduler.Finish(), a
+/// full GPU wait). BB_IMAGE_WRITEBACK_PER_PASS, default 2 on Android (Lantern 4), at most 4.
+static size_t MaxStoresPerPass() {
+    static const size_t stores = [] {
+        const char* env = std::getenv("BB_IMAGE_WRITEBACK_PER_PASS");
+        return std::clamp<size_t>(env && env[0] ? std::strtoull(env, nullptr, 10) : 2, 1, 4);
+    }();
+    return stores;
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
@@ -331,6 +353,138 @@ u64 ImageFreeDelayFrames() {
     return frames;
 }
 } // namespace
+
+// Lantern Engine: freeing a GPU-written tiled image under memory pressure. Its contents exist
+// only in VRAM, in linear form; guest memory holds the surface tiled. The image is copied out
+// linearly and tiled by the tiling shader into a host buffer that already holds the guest bytes,
+// writing only texels inside the image's extent (TileImage's extent_only): padding rows and
+// columns, and whatever lies beyond a render target's hinted size, keep the game's bytes. The
+// buffer then replaces the guest surface (only the pages the image still watches, WatchedPart).
+bool TextureCache::StoreTiledImage(ImageId image_id, bool partial) {
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::GpuModified)) {
+        return true; // guest memory already has it
+    }
+    const ImageInfo& info = image.info;
+    const VAddr address = info.guest_address;
+    const u64 size = info.guest_size;
+    // Texture quality's reduced images (skip_levels) do not describe the whole guest surface.
+    if (!info.props.is_tiled || address == 0 || size == 0 || !image.backing ||
+        info.skip_levels != 0) {
+        return false;
+    }
+    const auto watched = WatchedPart(image, address, size, nullptr);
+    if (watched.second == 0 || (watched.second != size && !partial)) {
+        return false;
+    }
+
+    // What the tiling shader can express: one colour plane, single-sampled, thin tiling, no
+    // compression metadata, whole texels of a size it has a pipeline for; not a scene proxy's
+    // source (its newest contents may be in the reduced-resolution copy).
+    const bool plain_colour =
+        image.aspect_mask == vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor} &&
+        !info.props.is_depth && !info.props.has_stencil && info.stencil_addr == 0 &&
+        !info.props.is_block && !info.props.is_volume && info.num_samples == 1 &&
+        AmdGpu::GetMicroTileThickness(info.array_mode) == 1 && !image.scene_proxy &&
+        info.meta_info.cmask_addr == 0 && info.meta_info.fmask_addr == 0 &&
+        info.meta_info.htile_addr == 0;
+    const u32 bits = info.num_bits;
+    const bool texel_size =
+        bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 96 || bits == 128;
+    if (!plain_colour || !texel_size) {
+        return false;
+    }
+    const u32 texel_bytes = bits / 8;
+    // The shader runs in groups of 64 texels over the whole surface, and finds a texel's mip by
+    // walking the mip sizes: the surface must be whole groups, its mips back to back, each
+    // pitch x height x layers texels.
+    const u32 levels = info.resources.levels;
+    const u32 layers = info.resources.layers;
+    if (size % (u64{texel_bytes} * 64) != 0 || levels == 0 || layers == 0 ||
+        levels > info.mips_layout.size()) {
+        return false;
+    }
+    u64 next_offset = 0;
+    for (u32 level = 0; level < levels; ++level) {
+        const auto& mip = info.mips_layout[level];
+        const u64 expected = u64{mip.pitch} * mip.height * texel_bytes * layers;
+        if (mip.pitch == 0 || mip.height == 0 || (mip.pitch | mip.height) % 8 != 0 ||
+            mip.offset != next_offset || mip.size != expected) {
+            return false;
+        }
+        next_offset += mip.size;
+    }
+    if (next_offset != size) {
+        return false;
+    }
+
+    // Guest memory must take all of it, and nothing else may have GPU data there that storing
+    // this image would overwrite (the buffer cache's, or another image's).
+    auto* const memory = Core::Memory::Instance();
+    if (memory->ClampRangeSize(address, size) != size ||
+        buffer_cache.IsRegionGpuModified(address, size)) {
+        return false;
+    }
+    ImageIds others;
+    bool others_hold_gpu_data = false;
+    ForEachImageInRegion(address, size, [&](ImageId other_id, Image& other) {
+        if (other_id != image_id) {
+            others.push_back(other_id);
+            others_hold_gpu_data |= True(other.flags & ImageFlagBits::GpuModified);
+        }
+    });
+    if (others_hold_gpu_data) {
+        return false;
+    }
+
+    // The guest bytes first (the shader leaves the padding as it finds it), then the image.
+    // CopySparseMemory rebuilds homed pages (BB_TEX_HOME) before reading them.
+    const auto host = runtime.GetStagingPool().Request(
+        size, MemoryType::HostCached, std::max<u64>(instance.StorageMinAlignment(), 16));
+    if (!host.mapped) {
+        return false;
+    }
+    buffer_cache.InvalidateMemory(address, size, true);
+    memory->CopySparseMemory(address, host.mapped, size);
+    host.Flush();
+
+    boost::container::small_vector<vk::BufferImageCopy, 14> copies;
+    for (u32 level = 0; level < levels; ++level) {
+        const auto& mip = info.mips_layout[level];
+        copies.push_back(vk::BufferImageCopy{
+            .bufferOffset = mip.offset,
+            .bufferRowLength = mip.pitch,
+            .bufferImageHeight = mip.height,
+            .imageSubresource{vk::ImageAspectFlagBits::eColor, level, 0, layers},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {std::min(mip.pitch, std::max(info.size.width >> level, 1u)),
+                            std::min(mip.height, std::max(info.size.height >> level, 1u)), 1},
+        });
+    }
+    scheduler.EndRendering();
+    tile_manager.TileImage(image, copies, host.buffer, host.offset, std::nullopt,
+                           /*extent_only=*/true);
+    runtime.FlushBarriers();
+    // Waited for here: the image still watches its pages until the store has landed (a store
+    // after FreeImage would land over whatever the game put there meanwhile).
+    scheduler.Finish();
+    host.Invalidate();
+    BbFreeCheck::Check(address, size, host.mapped, BbFreeCheck::ImageDownload);
+    const bool stored = memory->TryWriteBacking(std::bit_cast<u8*>(watched.first),
+                                                host.mapped + (watched.first - address),
+                                                watched.second);
+    image.mip_hashes_current = false;
+    // Guest memory changed under the buffer cache's copies of it (nothing there is GPU-modified:
+    // checked above, so no readback).
+    buffer_cache.InvalidateMemory(address, size, true);
+    // The other images over the range read guest memory again at their next use.
+    for (const ImageId other_id : others) {
+        Image& other = slot_images[other_id];
+        other.flags |= ImageFlagBits::CpuDirty;
+        UntrackImage(other_id);
+    }
+    return stored;
+}
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.hash == 0) {
@@ -1606,6 +1760,12 @@ void TextureCache::GarbageCollectImages() {
     u64 below_tick = 0;
     size_t num_deletions = 0;
     u32 visited = 0;
+    // Lantern Engine: GPU-written tiled images are stored into guest memory (StoreTiledImage)
+    // and freed under pressure (StoreTiledImages()). An image that could not be stored waits 60
+    // ticks before the next try, twice as long after each further failure (up to 1920): one that
+    // failed by chance comes back soon, one that never fits stops costing GPU waits.
+    const bool store_tiled = StoreTiledImages();
+    size_t stores = 0;
     // Lantern Engine (GPU hang guard): the submission tick GcRecentFrames() passes ago; images
     // accessed at or after it are in use. 0: the guard is off. Until that many passes have
     // happened, every image counts as recent.
@@ -1661,16 +1821,50 @@ void TextureCache::GarbageCollectImages() {
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         // bbport: images that cannot go now (GPU-written: their contents exist only here, and
-        // tiled ones cannot be written back at all) neither use up the deletions nor stay first
-        // in line. The oldest ten being such render targets stopped the collector for good, and
-        // VRAM grew with every area visited up to the pressure mark (~10 GB on 16 GB).
-        if ((tiled && download) || (download && !pressured)) {
+        // tiled ones only through a store that succeeded) neither use up the deletions nor stay
+        // first in line. The oldest ten being such render targets stopped the collector for good,
+        // and VRAM grew with every area visited up to the pressure mark (~10 GB on 16 GB).
+        const auto keep = [&] {
             lru_cache.Touch(image.lru_id, gc_tick);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
+        };
+        if (download && !pressured) {
+            return keep();
+        }
+        bool written_back = false;
+        if (tiled && download) {
+            // Lantern Engine: freed only once its contents are in guest memory, tiled.
+            if (!store_tiled || gc_tick < image.store_retry_tick) {
+                return keep();
+            }
+            const u64 guest_size = image.info.guest_size;
+            const u64 watched_size =
+                WatchedPart(image, image.info.guest_address, guest_size, nullptr).second;
+            const bool partial = watched_size != 0 && watched_size != guest_size;
+            const bool critical = total_used_memory >= critical_gc_memory;
+            if (partial && !critical) {
+                return keep();
+            }
+            if (stores >= MaxStoresPerPass()) {
+                return false; // each waits for the GPU: the next pass, still first in line
+            }
+            ++stores;
+            if (!StoreTiledImage(image_id, partial && critical)) {
+                image.store_retry_tick = gc_tick + (u64{60} << std::min<u8>(image.store_failures, 5));
+                image.store_failures = static_cast<u8>(std::min(image.store_failures + 1, 255));
+                return keep();
+            }
+            if (partial) {
+                WatchedPart(image, image.info.guest_address, guest_size,
+                            "stored back without them at critical memory pressure");
+            }
+            image.store_failures = 0;
+            written_back = true;
+            ++gc_tiled_written;
         }
         --num_deletions;
-        if (download) {
+        if (download && !written_back) {
             // bbport: synchronously, while the image still protects its pages. A deferred
             // write-back landed after FreeImage had unprotected them, over whatever the game
             // had meanwhile stored there (e.g. its heap after unloading an area).
@@ -1709,19 +1903,19 @@ void TextureCache::GarbageCollectImages() {
         lru_cache.ForEachItemBelow(below_tick, clean_up);
     }
     // bbport: evictions under memory pressure, at most every 5 s (BB_FRAME_STATS or not).
-    if (pressured || gc_downloads != 0) {
+    if (pressured || gc_downloads != 0 || gc_tiled_written != 0) {
         const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
-                        "%llu images evicted, %llu written back, %llu kept as in use since the "
-                        "last report\n",
+                        "%llu images evicted, %llu written back, %llu tiled stored, %llu kept as "
+                        "in use since the last report\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
                         (unsigned long long)gc_evictions, (unsigned long long)gc_downloads,
-                        (unsigned long long)gc_recent_kept);
+                        (unsigned long long)gc_tiled_written, (unsigned long long)gc_recent_kept);
             gc_report_time = now;
-            gc_evictions = gc_downloads = gc_recent_kept = 0;
+            gc_evictions = gc_downloads = gc_tiled_written = gc_recent_kept = 0;
         }
     }
 }

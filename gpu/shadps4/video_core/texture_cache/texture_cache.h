@@ -388,6 +388,12 @@ private:
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
+    /// Lantern Engine: stores a GPU-written tiled image into guest memory, tiled (the collector,
+    /// BB_IMAGE_WRITEBACK_GC). `partial`: the pages it no longer watches are left out. False when
+    /// the image cannot be stored (the tiling shader cannot express it, or other GPU data lies in
+    /// its range); it is then kept.
+    bool StoreTiledImage(ImageId image_id, bool partial);
+
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
 
@@ -540,6 +546,7 @@ private:
     std::deque<GraveImage> image_graveyard;
     std::mutex graveyard_mutex;
     u64 gc_recent_kept = 0; ///< images kept because in use (pressure report)
+    u64 gc_tiled_written = 0; ///< tiled images stored by StoreTiledImage (pressure report)
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
