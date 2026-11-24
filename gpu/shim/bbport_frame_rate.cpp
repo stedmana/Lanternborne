@@ -218,6 +218,71 @@ bool Tick() {
 }
 } // namespace Loading
 
+// ---- The steep-ground slide (Lantern Engine, engine/frame_rate.cpp kSlopeSites): two data constants ----
+// The slide (0x1a46bc0) adds 1.0 a frame (0x5128370) while the ground is steeper than 35 degrees and
+// decays it by 0.65 a frame (0x5128374): above 30 FPS the slide was too fast and the legs stuck on
+// step edges. The decay follows the rate the game holds (0.65^(30/r)); the gain is given at the
+// console's own 1/30 s ticks (1.0 on a frame where a tick has passed, 0 between: Lantern's
+// LANTERN_FRAMERATE_SLOPE_TICK, which kept the legs out of the elevator step), or 30/r a frame with
+// BB_FRAME_SLOPE_TICK=0. Data writes from FrameStep only (the data segment is writable). The rate held
+// (an EMA of 0.05 a frame), not the frame's own: Lantern's note that live per-frame values shook the
+// player on elevators. BB_FRAME_SLOPE=0: the game's per-frame values.
+namespace Slope {
+constexpr u64 Gain = 0x5128370, Decay = 0x5128374;
+bool on = false;
+bool ticked = true;
+float held = 0.0f;  ///< the rate the game holds (FPS), 0 before the first frame
+float clock = 0.0f; ///< time since the last 1/30 s tick
+
+float GainNow(float frame) {
+    constexpr float slack = 1e-5f;
+    if (frame >= Frame30 - slack) {
+        clock = 0.0f;
+        return 1.0f;
+    }
+    clock += frame;
+    if (clock < Frame30 - slack) return 0.0f;
+    clock = std::min(clock - Frame30, Frame30);
+    return 1.0f;
+}
+
+void Store(u64 offset, float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    __atomic_store_n(reinterpret_cast<std::uint32_t*>(image_base + offset), bits, __ATOMIC_RELAXED);
+}
+
+void Install(std::uint64_t image_size) {
+    if (const char* env = std::getenv("BB_FRAME_SLOPE"); env && env[0] == '0') {
+        std::printf("Frame rate: the steep-ground slide keeps the game's per-frame values (BB_FRAME_SLOPE=0)\n");
+        return;
+    }
+    if (image_size < Decay + 4) return;
+    float gain = 0.0f, decay = 0.0f;
+    std::memcpy(&gain, reinterpret_cast<const void*>(image_base + Gain), 4);
+    std::memcpy(&decay, reinterpret_cast<const void*>(image_base + Decay), 4);
+    if (!(gain > 0.0f && gain <= 1.0001f) || !(decay > 0.0f && decay < 1.0f)) {
+        std::printf("Frame rate: the steep-ground slide's values are not the game's (%g, %g): left alone\n", double(gain),
+                    double(decay));
+        return;
+    }
+    const char* tick = std::getenv("BB_FRAME_SLOPE_TICK");
+    ticked = !(tick && tick[0] == '0');
+    on = true;
+    std::printf("Frame rate: the steep-ground slide follows the frame rate held%s\n",
+                ticked ? "; its gain at the console's 1/30 s ticks" : "");
+}
+
+/// Once a frame (FrameStep), with the frame's step.
+void Tick(float dt) {
+    if (!on || !(dt > 0.0f)) return;
+    const float rate = std::clamp(1.0f / dt, 30.0f, 1.0f / Loading::game_shortest);
+    held = held > 0.0f ? held + (rate - held) * 0.05f : rate;
+    Store(Decay, std::pow(0.65f, 30.0f / held));
+    Store(Gain, ticked ? GainNow(dt) : 30.0f / held);
+}
+} // namespace Slope
+
 /// The pacer at the main loop's step (rdi: it): this frame's values. `frames` below is the frame's
 /// length in the game's 30 FPS frames: up to 30 * longest_frame (1.5 with a 20 FPS bound).
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
@@ -243,6 +308,7 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     }
     const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
     live->dt = dt;
+    Slope::Tick(dt);
     const float decay95 = std::pow(0.95f, frames);
     for (float& d : live->decay95) d = decay95;
     live->approach30 = 1.0f - std::pow(1.0f - Frame30, frames);
@@ -834,6 +900,8 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
                                              : "off (BB_FRAME_START_PACING=0)");
     // Lantern Engine's loading screen detection and fast loading (data reads, the pacer's target).
     Loading::Install(image_size);
+    // Lantern Engine's steep-ground slide constants (data, written each frame by FrameStep).
+    Slope::Install(image_size);
     // The cloth's stiffness factor (a slot, slot mode only): per second instead of per frame.
     const char* cloth_why = "per frame (no native hook slots)";
     if (slot_mode && !(slot_test & 32)) cloth_hooked = HookClothStiffness(cloth_why);
