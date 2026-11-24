@@ -139,6 +139,20 @@ add_host_shader(hdr_native.comp hdr_native_snapshot_comp STATS=1 SNAPSHOT=1)
 add_host_shader(hdr_native.comp hdr_native_exposure_comp EXPOSURE=1)
 add_host_shader(hdr_native.comp hdr_native_gain_comp GAIN=1)
 add_host_shader(post_process.frag post_process_native_frag HDR_NATIVE=1)
+# bbport (Lantern Engine S1-F87): contact shadows / PCSS, about half Lantern's taps and steps (Adreno).
+add_host_shader(contact_shadow.comp contact_shadow_comp BLOCKER_TAPS=16 FILTER_NEAR=8 FILTER_MID=12
+                FILTER_FAR=16 CONTACT_STEPS=12)
+# bbport (Lantern Engine S1-F89): screen-space indirect light, gathered at half resolution.
+add_host_shader(ssgi.comp ssgi_prep_comp PREP=1)
+add_host_shader(ssgi.comp ssgi_gather_comp GATHER=1)
+add_host_shader(ssgi.comp ssgi_denoise_comp DENOISE=1)
+add_host_shader(ssgi.comp ssgi_composite_comp COMPOSITE=1)
+# bbport (Lantern Engine S1-F88): volumetric sunlight (sun shafts); the lamp fog passes are not ported.
+add_host_shader(volumetric_light.comp volumetric_light_integrate_comp INTEGRATE=1)
+add_host_shader(volumetric_light.comp volumetric_light_repair_comp REPAIR=1)
+add_host_shader(volumetric_light.comp volumetric_light_tint_comp TINT=1)
+add_host_shader(volumetric_light.comp volumetric_light_composite_comp COMPOSITE=1)
+add_host_shader(volumetric_light.comp volumetric_light_filter_comp FILTER=1)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)

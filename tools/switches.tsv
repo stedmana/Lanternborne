@@ -155,10 +155,16 @@ BB_FSR_DEBUG	bool	native
 BB_FSR_SHARPNESS	string	native
 BB_FS_CONTRACT	bool	native
 BB_FULLSCREEN	bool	native,shell
+BB_FX_CONTACT_SHADOWS	bool	native
 BB_FX_GTAO	float	native
 BB_FX_GTAO_STRENGTH	float	native
 BB_FX_INIT_CLEAR	bool	native
 BB_FX_MOTION_BLUR_HQ	string	native
+BB_FX_PCSS	bool	native
+BB_FX_SSGI	bool	native
+BB_FX_SSGI_STRENGTH	float	native
+BB_FX_SUN_SHAFTS	bool	native
+BB_FX_SUN_SHAFTS_INTENSITY	float	native
 BB_GAMEPAD	string	native
 BB_GAME_ASSERT_STOP	bool	native
 BB_GAME_DIR	string	shell

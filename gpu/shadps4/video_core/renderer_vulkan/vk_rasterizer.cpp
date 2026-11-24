@@ -7,6 +7,9 @@
 #include <unordered_set>
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
+#include "video_core/renderer_vulkan/vk_contact_shadow.h"
+#include "video_core/renderer_vulkan/vk_ssgi.h"
+#include "video_core/renderer_vulkan/vk_volumetric_light.h"
 #include "bbport_timeline.h"
 #include "bbport_sections.h"
 #include "game_profile.h"
@@ -83,6 +86,18 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    if (VisualEffects::SunShadowPass()) { // bbport (Lantern S1-F87)
+        contact_shadow = std::make_unique<ContactShadow>(instance, scheduler, texture_cache,
+                                                         runtime, *scene_targets, *camera_motion);
+    }
+    if (VisualEffects::Get().ssgi) { // bbport (Lantern S1-F89)
+        ssgi = std::make_unique<ScreenSpaceGI>(instance, scheduler, texture_cache, runtime,
+                                               *scene_targets, *camera_motion);
+    }
+    if (VisualEffects::Get().sun_shafts) { // bbport (Lantern S1-F88, sun part)
+        volumetric_light = std::make_unique<VolumetricLight>(instance, scheduler, texture_cache,
+                                                             runtime, *scene_targets);
+    }
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
     }
@@ -776,6 +791,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
+    if (effects_wanted) [[unlikely]] {
+        EffectsBeforeTargets(pipeline); // bbport (Lantern S1-F87): passes queued by earlier draws
+    }
     if (regs.color_control.degamma_enable) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
     }
@@ -825,6 +843,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
     }
+    if (effects_wanted) [[unlikely]] {
+        EffectsAfterTargets(pipeline); // bbport (Lantern S1-F89): G-buffer and AO targets
+    }
     if (upscaler->Enabled() && cb_descs[0].first) {
         upscaler->OnColorTarget(cb_descs[0].first);
     }
@@ -843,6 +864,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass &&
                 !regs.depth_control.depth_write_enable &&
                 (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
+                if (effects_wanted) [[unlikely]] {
+                    EffectsBlendedScene(); // bbport (Lantern S1-F89)
+                }
                 upscaler->OnBlendedSceneDraw();
             } else if (regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1) {
                 // A full-screen pass over the scene (the fog composite): the transparents are in.
@@ -1991,6 +2015,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
         NoteFrameStart();
+        if (effects_wanted) [[unlikely]] {
+            EffectsOnFrameStart(); // bbport (Lantern S1-F87/F89)
+        }
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
