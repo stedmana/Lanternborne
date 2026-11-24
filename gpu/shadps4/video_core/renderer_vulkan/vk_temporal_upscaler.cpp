@@ -1372,7 +1372,7 @@ void TemporalUpscaler::Run() {
             RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
         }
     } else if (UseGsr2()) {
-        dispatched = RecordGsr2(cmdbuf, input_color_view, input_depth_view, w, h, ow, oh);
+        dispatched = RecordGsr2(cmdbuf, input_color_view, input_depth_view, w, h, ow, oh, frame_ms);
     } else if (UseDlss()) {
         dispatched = RecordDlss(
             cmdbuf,
@@ -2020,7 +2020,7 @@ void TemporalUpscaler::RunScaled() {
             // The game's tonemapped frame as it is, like FSR 3.1 gets it (GSR 2 is made for
             // display-referred color too); the blit below writes it to the UI image.
             fsr4_linear_frame = false;
-            ok4 = RecordGsr2(cmdbuf, color_view, depth_view, w, h, ow, oh);
+            ok4 = RecordGsr2(cmdbuf, color_view, depth_view, w, h, ow, oh, frame_ms);
         } else if (UseDlss()) {
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
@@ -2500,8 +2500,35 @@ bool TemporalUpscaler::UseGsr2() const {
     return BbSettings::IsGsr2(BbSettings::Get().upscaler) && !gsr2_failed;
 }
 
+// Lantern Engine F61 (Fsr4TooSlow), for GSR 2 on Android: a provider under 20 FPS for 5 s (90% of
+// the frames at 50 ms or more) is given up, once per run. The whole frame time is measured,
+// not the upscaler's own, so a CPU-bound phone would trip it too: off by default
+// (BB_UPSCALER_SLOW_GUARD=1 turns it on).
+bool TemporalUpscaler::Gsr2TooSlow(float frame_ms) {
+    static const bool guard = [] {
+        const char* env = std::getenv("BB_UPSCALER_SLOW_GUARD");
+        return env && env[0] == '1';
+    }();
+    if (!guard || reset || slow_guard_used) {
+        slow_window_ms = 0.0f;
+        slow_window_frames = slow_frames = 0;
+        return false;
+    }
+    slow_window_ms += frame_ms;
+    ++slow_window_frames;
+    slow_frames += frame_ms >= 50.0f ? 1 : 0;
+    if (slow_window_ms < 5000.0f) {
+        return false;
+    }
+    const bool slow = slow_frames * 10 >= slow_window_frames * 9;
+    slow_window_ms = 0.0f;
+    slow_window_frames = slow_frames = 0;
+    slow_guard_used |= slow;
+    return slow;
+}
+
 bool TemporalUpscaler::RecordGsr2(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth,
-                                  u32 w, u32 h, u32 ow, u32 oh) {
+                                  u32 w, u32 h, u32 ow, u32 oh, float frame_ms) {
     if (!gsr2) {
         gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler);
     }
@@ -2526,6 +2553,12 @@ bool TemporalUpscaler::RecordGsr2(vk::CommandBuffer cmdbuf, vk::ImageView color,
         std::printf("Upscaler: GSR 2 failed; falling back to FSR 3.1\n");
         BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
         gsr2_failed = true; // EnsureResources creates the FSR 3 context next frame
+        reset = true;
+    } else if (Gsr2TooSlow(frame_ms)) {
+        std::printf("Upscaler: GSR 2 too slow (under 20 FPS for 5 s); falling back to FSR 3.1 "
+                    "(once per run: selecting GSR 2 again keeps it)\n");
+        BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
+        gsr2_failed = true; // as a failure: EnsureResources creates the FSR 3 context next frame
         reset = true;
     }
     return ok;
