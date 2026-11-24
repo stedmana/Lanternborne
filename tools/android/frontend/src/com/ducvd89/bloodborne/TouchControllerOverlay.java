@@ -51,6 +51,8 @@ final class TouchControllerOverlay extends View {
     private final SparseArray<PointF> positions=new SparseArray<>();
     private int cameraPointer=-1;
     private final PointF cameraAnchor=new PointF();
+    /** The camera touch turns the camera directly by the drag (CameraInput, "Direct camera" on) instead of tilting a stick. */
+    private boolean cameraDirect;
     private final Set<String> pressed=new LinkedHashSet<>();
     private boolean editing;
     // Editor: the finger dragging `dragged`, a second finger pinching it, and the control −/+ resize.
@@ -252,6 +254,7 @@ final class TouchControllerOverlay extends View {
                 lx=axis(Math.max(-1f,Math.min(1f,(p.x-c.x)/range)));
                 ly=axis(Math.max(-1f,Math.min(1f,(p.y-c.y)/range)));
             } else if (control.equals("camera")) {
+                if (cameraDirect) continue; // turned by the drag itself (onTouchEvent), not as a stick
                 right=true;
                 rx=axis(Math.max(-1f,Math.min(1f,(p.x-cameraAnchor.x)/CAMERA_RANGE)));
                 ry=axis(Math.max(-1f,Math.min(1f,(p.y-cameraAnchor.y)/CAMERA_RANGE)));
@@ -369,7 +372,10 @@ final class TouchControllerOverlay extends View {
             String name=hit(x,y);
             // Outside every control: the camera, for one finger at a time (more fingers there do nothing).
             if (name==null) {
-                if (cameraPointer<0) { name="camera"; cameraPointer=id; cameraAnchor.set(x,y); }
+                if (cameraPointer<0) {
+                    name="camera"; cameraPointer=id; cameraAnchor.set(x,y);
+                    cameraDirect=CameraInput.touchDirect(preferences); // kept for the whole drag
+                }
                 else name="none";
             }
             controls.put(id,name);
@@ -381,7 +387,14 @@ final class TouchControllerOverlay extends View {
         if (action==MotionEvent.ACTION_MOVE) {
             for (int i=0;i<e.getPointerCount();i++) {
                 PointF p=positions.get(e.getPointerId(i));
-                if (p!=null) p.set(layoutX(e,i),layoutY(e,i));
+                if (p==null) continue;
+                float x=layoutX(e,i),y=layoutY(e,i);
+                // Direct camera: the drag since the last move turns the camera (layout pixels to degrees).
+                if (cameraDirect && e.getPointerId(i)==cameraPointer) {
+                    float[] turn=CameraInput.touchDegrees(preferences,x-p.x,y-p.y);
+                    pad.camera(turn[0],turn[1]);
+                }
+                p.set(x,y);
             }
         }
         publish(); return true;
@@ -447,6 +460,11 @@ final class TouchControllerOverlay extends View {
     private void drawCamera(Canvas c) {
         PointF p=cameraPointer<0 ? null : positions.get(cameraPointer);
         if (p==null) return;
+        if (cameraDirect) { // no stick: a faint knob under the finger
+            paint.setStyle(Paint.Style.FILL); paint.setColor(0x55a0aec0);
+            c.drawCircle(p.x,p.y,28,paint);
+            return;
+        }
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3); paint.setColor(0x66a0aec0);
         c.drawCircle(cameraAnchor.x,cameraAnchor.y,CAMERA_RANGE,paint);
         float dx=p.x-cameraAnchor.x,dy=p.y-cameraAnchor.y,length=(float)Math.hypot(dx,dy);

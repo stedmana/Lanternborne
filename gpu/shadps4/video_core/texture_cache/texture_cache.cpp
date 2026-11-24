@@ -13,6 +13,7 @@
 #include "bbport_toggles.h"
 #include "bbport_free_check.h"
 #include "bbport_gc_budget.h"
+#include "bbport_pad_icons.h"
 #include "bbport_guest_memory.h"
 #include "gx/gx_objects.h"
 #include "common/assert.h"
@@ -1601,8 +1602,24 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
-    const auto [in_buffer, in_offset] =
-        buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+    // bbport (Lantern Engine key_prompts): the game's button icons as Xbox buttons (BB_PAD_ICONS=xbox,
+    // bbport_pad_icons.h): their bytes, redrawn, are uploaded from the stream buffer instead.
+    std::vector<u8> pad_icons;
+    const auto [in_buffer, in_offset] = [&]() -> std::pair<const Buffer*, u64> {
+        const ImageInfo& g = image.guest_info;
+        if (g.resources.levels == 1 && g.resources.layers == 1 &&
+            (g.pixel_format == vk::Format::eBc7UnormBlock ||
+             g.pixel_format == vk::Format::eBc7SrgbBlock) &&
+            (g.guest_size == 0x400 || g.guest_size == 0x80000)) {
+            BbTexHome::BeforeAccess(g.guest_address, g.guest_size);
+            if (BbPadIcons::Replace(std::bit_cast<const u8*>(g.guest_address), g.guest_size,
+                                    g.size.width, g.size.height, pad_icons)) {
+                auto& stream = buffer_cache.GetStreamBuffer();
+                return {&stream, stream.Copy(pad_icons.data(), pad_icons.size(), 256)};
+            }
+        }
+        return buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+    }();
     // The guest's whole description (texture quality: `info` may leave its largest levels out):
     // those levels are not detiled, nor read over the bus (BB_DETILE_SKIPPED=1: they are). The
     // staging copy then starts at the first level detiled.

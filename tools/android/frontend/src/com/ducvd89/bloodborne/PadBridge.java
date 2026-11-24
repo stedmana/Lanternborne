@@ -24,6 +24,11 @@ final class PadBridge {
     private int virtualLx=128, virtualLy=128, virtualRx=128, virtualRy=128, virtualL2, virtualR2;
     private boolean virtualLeftActive, virtualRightActive;
     private boolean queued;
+    /** Direct camera (CameraInput): running totals of the degrees turned right and down, written as cam_right= cam_down=
+     *  once anything turned (runtime_pad.c passes the change since its last read to the game's camera hook). Totals, so a
+     *  skipped or repeated read loses or doubles nothing; never reset (reset() keeps them). */
+    private double cameraRight, cameraDown;
+    private boolean cameraUsed;
     /** The 16 button names, in the order the remap menu lists them. */
     static final String[] BUTTONS={"cross","circle","square","triangle","l1","r1","l2","r2","l3","r3","options","touchpad","up","down","left","right"};
     private static final int TRIGGER_PRESS=64;
@@ -114,6 +119,13 @@ final class PadBridge {
         return true;
     }
 
+    /** Direct camera: degrees to turn right and down (main thread). Published within 8 ms, as stick motion is. */
+    void camera(float right, float down) {
+        if ((right==0 && down==0) || !Float.isFinite(right) || !Float.isFinite(down)) return;
+        cameraRight+=right; cameraDown+=down; cameraUsed=true;
+        if (!queued) { queued=true; handler.postDelayed(() -> { queued=false; write(); },8); }
+    }
+
     private static int stick(float v) { return Math.abs(v)<0.06f ? 128 : Math.max(0,Math.min(255,Math.round((v+1)*127.5f))); }
     private static int trigger(float v) { return Math.max(0,Math.min(255,Math.round(v*255))); }
 
@@ -126,7 +138,56 @@ final class PadBridge {
         write();
     }
 
+    /** Keyboard and mouse (KeyboardMouse; DeX, ChromeOS, Bluetooth keyboards): off by default. The keys and mouse buttons
+     *  held, as the pad inputs of docs/KEYBOARD_MOUSE.md's default profile (the desktop build's): WASD the left stick,
+     *  IJKL the right stick, the rest buttons. The arrow keys are the d-pad already (name() above), with or without this. */
+    private boolean keyboardOn;
+    private final Set<String> keyboardHeld=new LinkedHashSet<>();
+    private int mouseHeld;
+    void keyboardMouse(boolean on) {
+        if (on==keyboardOn) return;
+        keyboardOn=on; keyboardHeld.clear(); mouseHeld=0; write();
+    }
+    private static String keyboardName(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_W: return "move_up"; case KeyEvent.KEYCODE_S: return "move_down";
+            case KeyEvent.KEYCODE_A: return "move_left"; case KeyEvent.KEYCODE_D: return "move_right";
+            case KeyEvent.KEYCODE_I: return "look_up"; case KeyEvent.KEYCODE_K: return "look_down";
+            case KeyEvent.KEYCODE_J: return "look_left"; case KeyEvent.KEYCODE_L: return "look_right";
+            case KeyEvent.KEYCODE_3: return "r1"; case KeyEvent.KEYCODE_4: return "r2";
+            case KeyEvent.KEYCODE_CTRL_LEFT: return "l2"; case KeyEvent.KEYCODE_F: return "l1";
+            case KeyEvent.KEYCODE_C: return "r3"; case KeyEvent.KEYCODE_V: return "l3";
+            case KeyEvent.KEYCODE_SHIFT_LEFT: return "circle";
+            case KeyEvent.KEYCODE_E: case KeyEvent.KEYCODE_SPACE: return "cross";
+            case KeyEvent.KEYCODE_R: return "square"; case KeyEvent.KEYCODE_Q: return "triangle";
+            case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_NUMPAD_ENTER: return "options";
+            case KeyEvent.KEYCODE_1: return "up"; case KeyEvent.KEYCODE_2: return "down";
+            case KeyEvent.KEYCODE_Z: return "left"; case KeyEvent.KEYCODE_X: return "right";
+            case KeyEvent.KEYCODE_TAB: return "touchpad"; case KeyEvent.KEYCODE_DEL: return "touchpad_right";
+            default: return null;
+        }
+    }
+    /** A key of a keyboard (not a gamepad's) while keyboard and mouse is on: true when it is one of the profile's. */
+    boolean keyboard(KeyEvent e) {
+        if (!keyboardOn || e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
+        String name=keyboardName(e.getKeyCode());
+        if (name==null) return false;
+        boolean changed;
+        if (e.getAction()==KeyEvent.ACTION_DOWN) changed=keyboardHeld.add(name);
+        else if (e.getAction()==KeyEvent.ACTION_UP) changed=keyboardHeld.remove(name);
+        else return true;
+        if (changed) write(); // key repeats change nothing
+        return true;
+    }
+    /** The captured mouse's buttons (MotionEvent.getButtonState()). */
+    void mouseButtons(int state) {
+        if (!keyboardOn || state==mouseHeld) return;
+        mouseHeld=state; write();
+    }
+    private static int keyAxis(boolean negative,boolean positive) { return negative==positive ? 128 : negative ? 0 : 255; }
+
     void reset() {
+        keyboardHeld.clear(); mouseHeld=0;
         keys.clear(); lx=ly=rx=ry=128; l2=r2=hatX=hatY=0;
         virtualKeys.clear(); virtualLx=virtualLy=virtualRx=virtualRy=128;
         virtualL2=virtualR2=0; virtualLeftActive=virtualRightActive=false;
@@ -158,17 +219,34 @@ final class PadBridge {
         if (hatX<0) button(all,trigger,"left"); if (hatX>0) button(all,trigger,"right");
         if (hatY<0) button(all,trigger,"up"); if (hatY>0) button(all,trigger,"down");
         analog(all,trigger,"l2",l2); analog(all,trigger,"r2",r2);
+        // Keyboard and mouse: buttons as held; WASD / IJKL tilt the sticks fully (over the physical pad, under the touch one).
+        int keyLx=128, keyLy=128, keyRx=128, keyRy=128;
+        if (keyboardOn) {
+            for (String k:keyboardHeld) if (!k.startsWith("move_") && !k.startsWith("look_")) all.add(k);
+            if ((mouseHeld & MotionEvent.BUTTON_PRIMARY)!=0) all.add("r1");
+            if ((mouseHeld & MotionEvent.BUTTON_SECONDARY)!=0) all.add("r2");
+            if ((mouseHeld & MotionEvent.BUTTON_TERTIARY)!=0) all.add("r3");
+            if ((mouseHeld & MotionEvent.BUTTON_BACK)!=0) all.add("l2");
+            if ((mouseHeld & MotionEvent.BUTTON_FORWARD)!=0) all.add("circle");
+            keyLx=keyAxis(keyboardHeld.contains("move_left"),keyboardHeld.contains("move_right"));
+            keyLy=keyAxis(keyboardHeld.contains("move_up"),keyboardHeld.contains("move_down"));
+            keyRx=keyAxis(keyboardHeld.contains("look_left"),keyboardHeld.contains("look_right"));
+            keyRy=keyAxis(keyboardHeld.contains("look_up"),keyboardHeld.contains("look_down"));
+        }
+        boolean keyLeft=keyLx!=128 || keyLy!=128, keyRight=keyRx!=128 || keyRy!=128;
         all.addAll(virtualKeys);
         int leftTrigger=Math.max(trigger[0],virtualL2), rightTrigger=Math.max(trigger[1],virtualR2);
         for (String key:all) {
             if ((key.equals("l2") && leftTrigger>0) || (key.equals("r2") && rightTrigger>0)) continue;
             text.append(key).append(' ');
         }
-        text.append("lx=").append(virtualLeftActive ? virtualLx : lx)
-            .append(" ly=").append(virtualLeftActive ? virtualLy : ly)
-            .append(" rx=").append(virtualRightActive ? virtualRx : rx)
-            .append(" ry=").append(virtualRightActive ? virtualRy : ry)
-            .append(" l2=").append(leftTrigger).append(" r2=").append(rightTrigger).append('\n');
+        text.append("lx=").append(virtualLeftActive ? virtualLx : keyLeft ? keyLx : lx)
+            .append(" ly=").append(virtualLeftActive ? virtualLy : keyLeft ? keyLy : ly)
+            .append(" rx=").append(virtualRightActive ? virtualRx : keyRight ? keyRx : rx)
+            .append(" ry=").append(virtualRightActive ? virtualRy : keyRight ? keyRy : ry)
+            .append(" l2=").append(leftTrigger).append(" r2=").append(rightTrigger);
+        if (cameraUsed) text.append(String.format(java.util.Locale.ROOT," cam_right=%.4f cam_down=%.4f",cameraRight,cameraDown));
+        text.append('\n');
         File temp=new File(state.getPath()+".tmp");
         try {
             state.getParentFile().mkdirs();
