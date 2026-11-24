@@ -67,10 +67,17 @@ _Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
  * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
 static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned exclusive_depth;
-/* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+/* Odd while a writer holds the lock; readers' region caches are valid for one even value. It is also the
+ * sequence of the lock-free lookups (runtime_memory_clamp/region): every change of the table happens between
+ * write_lock and write_unlock, so a lookup that saw the same even value before and after it read a consistent
+ * table. The release fence after the odd increment keeps the table's stores from being seen before it. */
 static uint64_t table_generation;
 static void write_lock(void) {
-    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+    if (!exclusive_depth++) {
+        pthread_rwlock_wrlock(&lock);
+        __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
 }
 static void write_unlock(void) {
     if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
@@ -80,7 +87,12 @@ static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&loc
 /* Allocated direct memory: blocks sorted by start, never overlapping (adjacent ones are not merged: each keeps
  * its memory type). Read under the runtime lock, changed under it exclusively; grown on demand. */
 static Block *blocks; static size_t block_count, block_capacity;
-static Vma *vmas; static size_t vma_count, vma_capacity;
+/* The mapping table, sorted by start. Its storage is a VmaStore published in vma_store: lock-free readers
+ * (snapshot_open) may still read a store after the table has grown into a new one, so a superseded store is
+ * never freed. Stores double, so all the superseded ones together are smaller than the current one. */
+typedef struct { size_t capacity; Vma at[]; } VmaStore;
+static VmaStore *vma_store;
+static Vma *vmas; static size_t vma_count, vma_capacity; /* vmas = vma_store->at; vma_count written atomically */
 static int pool_fd=-1;
 /* bbport: direct memory in GPU-visible system memory the GPU library allocates (dma-buf chunks,
  * BB_GUEST_GPU_MEMORY=1): the GPU reads the game's data in place instead of the CPU copying it
@@ -363,15 +375,18 @@ static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
 static int vma_insert(size_t at, Vma v) {
     if (vma_count==vma_capacity) {
         size_t capacity=vma_capacity ? vma_capacity*2 : 256;
-        Vma *next=realloc(vmas,capacity*sizeof(*vmas));
+        VmaStore *next=malloc(sizeof(*next)+capacity*sizeof(Vma));
         if (!next) return -1;
-        vmas=next; vma_capacity=capacity;
+        next->capacity=capacity;
+        if (vma_count) memcpy(next->at,vmas,vma_count*sizeof(*vmas));
+        __atomic_store_n(&vma_store,next,__ATOMIC_RELEASE); /* the old store stays allocated (see VmaStore) */
+        vmas=next->at; vma_capacity=capacity;
     }
     memmove(vmas+at+1,vmas+at,(vma_count-at)*sizeof(*vmas));
-    vmas[at]=v; ++vma_count; return 0;
+    vmas[at]=v; __atomic_store_n(&vma_count,vma_count+1,__ATOMIC_RELAXED); return 0;
 }
 static void vma_erase(size_t at, size_t n) {
-    memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); vma_count-=n;
+    memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); __atomic_store_n(&vma_count,vma_count-n,__ATOMIC_RELAXED);
 }
 static int split_at(uintptr_t a) {
     size_t i=vma_index(a);
@@ -862,7 +877,7 @@ void *runtime_low_map(size_t size, int prot) {
 }
 /* ---- GPU library interface (gpu/shim/bbgpu.cpp) ---- */
 /* Optimizations switched off at run time (diagnostics): the number in the file named by
- * BB_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache, 2 fetch shader cache,
+ * BB_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache (and lock-free region lookups), 2 fetch shader cache,
  * 4 page tracking early exit, 8 pending-op poll limit, 16 threaded Vulkan recording,
  * 32 texture descriptor cache, 64 lock-free upload check, 128 image lookup cache,
  * 256 buffer uploads on the recording thread, 512 barrier tracker insert memo,
@@ -1228,12 +1243,66 @@ static void cache_region(size_t i) {
     if (i==vma_count || (generation & 1)) return;
     region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
+/* Lock-free lookups (S5-9, the technique of Lantern Engine's memory.c): the GPU threads' per-draw
+ * runtime_memory_clamp/region read the table optimistically instead of all taking the rwlock (one cache line
+ * every GPU thread writes). snapshot_open takes the table at an even generation; every index used stays below
+ * the capacity of the store it read, and stores are never freed, so a read racing a writer only reads stale or
+ * torn values, never freed or foreign memory; snapshot_valid then sees the generation moved and the lookup is
+ * redone (after SNAPSHOT_TRIES, or while a writer holds the table or this thread holds it, under the rwlock).
+ * Fields are read with relaxed atomic loads so the compiler reads each once. Bit 1 of BB_TOGGLE_FILE (region
+ * cache) switches this off as well. */
+enum { SNAPSHOT_TRIES=4 };
+typedef struct { const Vma *at; size_t count; uint64_t generation; } VmaSnapshot;
+static int snapshot_open(VmaSnapshot *s) { /* 0: no snapshot now (take the lock) */
+    if (exclusive_depth) return 0;
+    s->generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (s->generation & 1) return 0;
+    const VmaStore *store=__atomic_load_n(&vma_store,__ATOMIC_ACQUIRE);
+    const size_t count=__atomic_load_n(&vma_count,__ATOMIC_RELAXED);
+    s->at=store ? store->at : NULL;
+    s->count=!store ? 0 : count<store->capacity ? count : store->capacity;
+    return 1;
+}
+static int snapshot_valid(const VmaSnapshot *s) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&table_generation,__ATOMIC_RELAXED)==s->generation;
+}
+static Vma snapshot_vma(const VmaSnapshot *s, size_t i) { /* i < s->count */
+    const Vma *v=&s->at[i];
+    return (Vma){__atomic_load_n(&v->start,__ATOMIC_RELAXED),__atomic_load_n(&v->end,__ATOMIC_RELAXED),
+                 __atomic_load_n(&v->kind,__ATOMIC_RELAXED),__atomic_load_n(&v->prot,__ATOMIC_RELAXED),
+                 __atomic_load_n(&v->type,__ATOMIC_RELAXED),__atomic_load_n(&v->phys,__ATOMIC_RELAXED)};
+}
+static size_t snapshot_index(const VmaSnapshot *s, uintptr_t a) { /* first VMA with end > a */
+    size_t lo=0, hi=s->count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (__atomic_load_n(&s->at[mid].end,__ATOMIC_RELAXED)<=a) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static void remember_region(uint64_t generation, const Vma *v) {
+    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,v->start,v->end,v->kind};
+}
 /* The mapping table's generation (odd while it changes): callers cache regions against it. */
 const uint64_t *runtime_memory_generation(void) { return &table_generation; }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const int fast=!(runtime_disabled_optimizations & 1);
+    const CachedRegion *c=fast ? cached_region(address) : NULL;
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    VmaSnapshot s;
+    for (int tries=0; fast && tries<SNAPSHOT_TRIES && snapshot_open(&s); ++tries) {
+        size_t i=snapshot_index(&s,address);
+        Vma first={0};
+        const int found=i<s.count && (first=snapshot_vma(&s,i)).start<=address;
+        uint64_t length=0;
+        for (; i<s.count && length<size; ++i) {
+            const Vma v=snapshot_vma(&s,i);
+            if (v.start>address+length || v.kind==KIND_RESERVED) break;
+            length=v.end-address;
+        }
+        if (!snapshot_valid(&s)) continue;
+        if (found) remember_region(s.generation,&first);
+        return length<size ? length : size;
+    }
     read_lock();
     { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
     uint64_t length=0;
@@ -1246,8 +1315,24 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
 }
 /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
 int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const int fast=!(runtime_disabled_optimizations & 1);
+    const CachedRegion *c=fast ? cached_region(address) : NULL;
     if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
+    VmaSnapshot s;
+    for (int tries=0; fast && tries<SNAPSHOT_TRIES && snapshot_open(&s); ++tries) {
+        const size_t i=snapshot_index(&s,address);
+        Vma v={0}, left={0};
+        if (i<s.count) { v=snapshot_vma(&s,i); if (i) left=snapshot_vma(&s,i-1); }
+        if (!snapshot_valid(&s)) continue;
+        if (i>=s.count) return 0;
+        if (v.start<=address) {
+            remember_region(s.generation,&v);
+            *start=v.start; *end=v.end; *mapped=v.kind!=KIND_RESERVED;
+        } else {
+            *start=i ? left.end : 0; *end=v.start; *mapped=0;
+        }
+        return 1;
+    }
     read_lock();
     size_t i=vma_index(address);
     int found=i<vma_count;
