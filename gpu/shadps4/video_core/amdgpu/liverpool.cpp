@@ -602,6 +602,64 @@ void RunZpassDone(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.OcclusionEvent(event.address, event.pairs);
 }
 
+// bbport (Lantern Engine, S1-F07): the stand-in occlusion counts (BB_OCCLUSION_QUERIES off, the
+// default) in stream order. The game starts every query (0x1077660) with a DMA_DATA that zeroes
+// its 128-byte block, a WAIT_REG_MEM, then the counter dump; it reads the query as done only
+// when all 16 counters have bit 63 (0x216a3ca). That WAIT_REG_MEM is function 5 (>=) against
+// reference 0 with mask 0xffffffff on the PFP, so it always passes: it orders the PFP after the
+// DMA fill and does not wait for the zero. With the draw pipe the DMA runs later, on the
+// recording thread (RunDmaData), but the dump was written at once at decode: the zeroing landed
+// after the counts and the query never finished. The game polls its unfinished queries every
+// frame and makes new ones in their place: FPS fell over a session, and when the game could make
+// no more, it began a query with no handle (null read at guest+0x2169edc).
+// BB_ZPASS_IN_ORDER=0: written at decode, as before.
+struct ZpassDump {
+    VAddr address;
+    u64 value;
+    u32 num_pairs;
+};
+
+bool ZpassInOrder() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ZPASS_IN_ORDER");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+void WriteZpassCounters(Vulkan::Rasterizer* rasterizer, const ZpassDump& dump, bool in_order) {
+    u64* results = reinterpret_cast<u64*>(dump.address);
+    const u64 size = u64(dump.num_pairs) * 2 * sizeof(u64);
+    bool waited = false;
+    for (u32 i = 0; i < dump.num_pairs; ++i, results += 2) {
+        const VAddr address = reinterpret_cast<VAddr>(results);
+        if (!in_order || !rasterizer) {
+            *results = dump.value;
+            if (rasterizer) {
+                rasterizer->NoteLateCommandWrite(address, results, sizeof(*results));
+            }
+            continue;
+        }
+        // As a WRITE_DATA (RunWriteData): after the DMA before it, wherever that DMA wrote.
+        if (rasterizer->WriteDataOnGpu(address, &dump.value, sizeof(dump.value))) {
+            continue;
+        }
+        if (!waited) {
+            rasterizer->WaitHostCopiesFor(dump.address, size);
+            rasterizer->WaitDeferredSignals();
+            waited = true;
+        }
+        StoreLabel(results, dump.value, sizeof(dump.value));
+        rasterizer->NoteCommandWrite(address, &dump.value, sizeof(dump.value), true);
+    }
+}
+
+void RunZpassDump(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    ZpassDump dump;
+    std::memcpy(&dump, data, sizeof(dump));
+    WriteZpassCounters(&rasterizer, dump, true);
+}
+
 // bbport: COPY_DATA from memory or GDS, or of a value into GDS, on the recording thread in stream
 // order, as DMA_DATA (RunDmaData).
 struct CopyDataTask {
@@ -2002,15 +2060,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
-                        u64* results = event->Address<u64*>();
-                        for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
-                            *results = pixel_counter | OcclusionCounterValidMask;
-                            if (rasterizer) {
-                                rasterizer->NoteLateCommandWrite(reinterpret_cast<VAddr>(results),
-                                                                 results, sizeof(*results));
-                            }
-                        }
+                        const ZpassDump dump{event->Address<VAddr>(),
+                                             pixel_counter | OcclusionCounterValidMask,
+                                             u32(num_counter_pairs)};
                         pixel_counter += OcclusionCounterStep;
+                        // bbport (S1-F07): in order with the DMA that zeroed the block.
+                        if (rasterizer && ZpassInOrder()) {
+                            if (rasterizer->RunInOrder(&RunZpassDump, &dump, sizeof(dump),
+                                                       BbToggle::PipelinedMemoryWrites, false)) {
+                                rasterizer->NotePendingGpuWrite(
+                                    dump.address, u64(dump.num_pairs) * 2 * sizeof(u64));
+                            }
+                        } else {
+                            WriteZpassCounters(rasterizer, dump, false);
+                        }
                     }
                 }
                 break;
