@@ -209,11 +209,25 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     }
 }
 
+/// Lantern Engine: the guest memory a MaybeCpuDirty check compares, the same at marking and at
+/// refresh (they hashed different ranges, the whole image and its first 8x8 pixels, so the first
+/// check never matched). Such an image lies within the faulting page: cheap to hash whole, and a
+/// CPU write past its first pixels still counts.
+static u64 MaybeDirtyHash(const Image& image) {
+    return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
+}
+
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.hash == 0) {
-        // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.hash = XXH3_64bits(addr, image.info.guest_size);
+        // Initialize hash. Lantern Engine: from a copy read by CopySparseMemory (through the
+        // backing view where readbacks need it), the same bytes MaybeDirtyHash reads. This runs in
+        // the fault handlers with `mutex` held: a direct read of a GPU-written page of the image
+        // sent a guest thread to wait for the GPU command thread, which drains the draw
+        // recording thread first, which waited for `mutex`.
+        std::vector<u8> bytes(image.info.guest_size);
+        Core::Memory::Instance()->CopySparseMemory(image.info.guest_address, bytes.data(),
+                                                   bytes.size());
+        image.hash = XXH3_64bits(bytes.data(), bytes.size());
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
@@ -1065,16 +1079,9 @@ void TextureCache::RefreshImage(Image& image) {
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
         // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
+        // So this calculation should be very uncommon and reasonably fast.
+        // Lantern Engine: the same range as MarkAsMaybeDirty hashed (the whole image).
+        const u64 hash = MaybeDirtyHash(image);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
