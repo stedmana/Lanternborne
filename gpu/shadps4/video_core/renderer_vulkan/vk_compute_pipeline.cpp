@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include <memory>
 
 #include "common/serdes.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/pipeline_compile_queue.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -108,6 +110,48 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
+    // bbport (Lantern S1-F03): the start's cached pipelines are created in parallel (WarmupJobs);
+    // (S1-F02, BB_ASYNC_PIPELINES) one first seen during play on a compile thread, as graphics
+    // pipelines (the dispatch binds it once it is there: Pipeline::BindWhenCompiled). The stage
+    // info only points at its subgroup size and the module, which outlives the pipeline.
+    WarmupJobs* const warmup = preloading ? warmup_jobs : nullptr;
+    if ((warmup || (!preloading && AsyncPipelinesEnabled())) && subgroup_size_ci.pNext == nullptr &&
+        shader_ci.pSpecializationInfo == nullptr) {
+        struct Pending {
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size;
+            vk::ComputePipelineCreateInfo info;
+        };
+        auto job = std::make_shared<Pending>();
+        job->subgroup_size = subgroup_size_ci;
+        job->info = compute_pipeline_ci;
+        job->info.stage.pNext = shader_ci.pNext ? &job->subgroup_size : nullptr;
+        ready.store(false, std::memory_order_relaxed);
+        if (!warmup) {
+            SubmitPipelineJob(this, [this, job, device, cache = pipeline_cache, name = debug_str] {
+                auto [result, created] = device.createComputePipelineUnique(cache, job->info);
+                ReportPipelineFailure(fmt::format("compute {}", name), result,
+                                      std::span{&job->info.stage, 1});
+                ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+                           vk::to_string(result));
+                pipeline = std::move(created);
+                SetObjectName(device, *pipeline, "Compute Pipeline {}", name);
+                MarkReady();
+            });
+            return;
+        }
+        warmup->jobs.push_back([this, job, device, cache = pipeline_cache, name = debug_str] {
+            auto [result, created] = device.createComputePipelineUnique(cache, job->info);
+            ReportPipelineFailure(fmt::format("compute {}", name), result,
+                                  std::span{&job->info.stage, 1});
+            if (result == vk::Result::eSuccess) {
+                pipeline = std::move(created);
+                SetObjectName(device, *pipeline, "Compute Pipeline {}", name);
+            }
+            MarkReady();
+            return result == vk::Result::eSuccess;
+        });
+        return;
+    }
     auto [pipeline_result, pipe] =
         instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
     ReportPipelineFailure(fmt::format("compute {}", debug_str), pipeline_result,
@@ -124,6 +168,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
 }
 
-ComputePipeline::~ComputePipeline() = default;
+ComputePipeline::~ComputePipeline() {
+    WaitReady(); // bbport: another thread may still be creating it
+}
 
 } // namespace Vulkan

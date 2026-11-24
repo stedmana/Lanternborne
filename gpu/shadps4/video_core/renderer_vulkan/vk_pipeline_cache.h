@@ -3,17 +3,23 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <shared_mutex>
 #include <variant>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
+#include "common/polyfill_thread.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -117,7 +123,17 @@ struct PrepWorker {
 
 struct PreparedDraw;
 
-class PipelineCompiler;
+/// bbport (Lantern S1-F81): how far the start's pipeline warm-up is (a loading screen's bar).
+struct PrecacheProgress {
+    u32 total{};
+    u32 loaded{};
+    u32 rejected{};
+    bool complete{};
+
+    float Fraction() const {
+        return total ? float(loaded + rejected) / total : (complete ? 1.0f : 0.0f);
+    }
+};
 
 class PipelineCache {
 public:
@@ -128,9 +144,17 @@ public:
     void WarmUp();
     void Sync();
 
+    /// bbport (Lantern S1-F81): available even while the renderer constructor runs WarmUp().
+    static PrecacheProgress GetPrecacheProgress();
+    /// bbport: saves every pipeline cache now (Sync). For exit paths that end the process
+    /// without destructors (_Exit); the caches stay usable for nothing after it.
+    static void SaveAllForShutdown();
+
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
+    /// `expected_hash`: the permutation hash the key names (bbport, Lantern S1-F05: a record
+    /// of another permutation or program is not loaded).
+    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage, u64 expected_hash);
 
     /// `indirect`: the draw's arguments are in memory (bbport: never skipped while compiling).
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {},
@@ -173,6 +197,28 @@ public:
     std::function<void(VAddr, u64)> program_memory_sync;
 
 private:
+    /// bbport (Lantern S1-F01): the driver's VkPipelineCache, kept in <serial>-drv<id>.vkcache (a BPBC
+    /// envelope: vendor, device, driver version and id, cache UUID, checksum) and saved during
+    /// play (Android ends the game with SIGKILL: no save at exit is ever reached there).
+    void CreateNativeCache();
+    void SaveNativeCache();
+    enum class DriverCacheRead : u8 { Read, Off, Failed };
+    struct DriverCacheSnapshot {
+        DriverCacheRead status = DriverCacheRead::Off;
+        vk::Result result = vk::Result::eSuccess;
+        std::vector<u8> payload;
+    };
+    [[nodiscard]] DriverCacheSnapshot SnapshotDriverCache();
+    static std::mutex& DriverCacheSaveMutex();
+    void NoteDriverCachePipeline() noexcept;
+    void StartDriverCacheSaver();
+    void StopDriverCacheSaver();
+    void RunDriverCacheSaver(std::stop_token stop);
+    DriverCacheSave::Step TrySaveDriverCache();
+    void ReportDriverCacheSaves() const;
+    // Only pipeline creation and shutdown snapshots take this lock, never cache hits.
+    std::mutex native_cache_mutex;
+
     /// bbport: whether `code` is a whole program (its header where its first instruction says);
     /// `may_sync` (GPU command thread): what the GPU wrote there is read back once first.
     bool LooksLikeProgram(const u32* code, Shader::HwStage stage, bool may_sync);
@@ -200,6 +246,9 @@ private:
         return num_new_pipelines > 0;
     }
 
+    static std::mutex progress_mutex;
+    static PrecacheProgress precache_progress;
+
 private:
     const Instance& instance;
     Scheduler& scheduler;
@@ -217,6 +266,11 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
+    /// bbport (Lantern S1-F05): the warm-up's loaded stages: where each one's bindings start (its
+    /// specialization) and how many it has; `warmup_mip_bindings`: one has an image bound per
+    /// mip level, whose count needs the draw's descriptor.
+    std::array<Shader::Backend::Bindings, MaxShaderStages> warmup_start{}, warmup_count{};
+    bool warmup_mip_bindings = false;
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
 
@@ -225,16 +279,36 @@ private:
                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
         module_related_pipelines;
 
-    /// bbport BB_ASYNC_PIPELINES: a new graphics pipeline of a pass drawn every frame is compiled
-    /// on worker threads (PipelineCompiler) while its draws go without it for a frame or two,
-    /// instead of the game standing still for the driver (18 ms a pipeline on a GTX 1060, 1-4 s
-    /// hitches on a first session). Other passes (one-time renders) compile at once, as before.
-    struct PendingPipeline;
+    /// bbport BB_ASYNC_PIPELINES: a new pipeline is created on compile threads (Lantern S1-F02:
+    /// vk_graphics_pipeline.cpp, pipeline_compile_queue.h) instead of the game standing still for
+    /// the driver (18 ms a pipeline on a GTX 1060, 1-4 s hitches on a first session). A draw of a
+    /// pass drawn every frame (AsyncSkippable) goes without it for at most
+    /// BB_SKIP_UNCOMPILED_MS (SkipUncompiled); every other draw binds it on a recording thread
+    /// (Pipeline::BindWhenCompiled).
     bool AsyncSkippable(const PipelineSelection& sel, bool indirect);
-    const GraphicsPipeline* FinishPipeline(const GraphicsPipelineKey& key, PendingPipeline& job);
-    tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> pending_graphics;
-    u64 async_started = 0, async_skipped = 0, async_waited = 0; ///< statistics
-    std::unique_ptr<PipelineCompiler> compiler; ///< last: its threads are joined first
+    bool SkipUncompiled(const GraphicsPipeline* pipeline, bool indirect);
+
+    struct DriverCacheSaves {
+        u64 last_save_ns = 0;
+        u64 saved_through = 0;
+        u64 saved = 0;
+        u64 failed = 0;
+        u64 too_few = 0;
+        u64 too_soon = 0;
+        u64 compiling = 0;
+        u64 dropped = 0;
+        bool closed = false;
+    };
+    DriverCacheSaves driver_cache_saves;
+    std::atomic<u64> driver_cache_created{0};
+    std::atomic<u64> driver_cache_last_new_ns{0};
+    bool driver_cache_loaded = false;
+    bool driver_cache_save_in_play = false;
+    std::atomic<bool> driver_cache_device_lost{false};
+    std::atomic<bool> driver_cache_shutdown{false};
+    std::mutex driver_cache_wake_mutex;
+    std::condition_variable_any driver_cache_wake;
+    std::jthread driver_cache_saver; ///< last: stopped first (it reads the members above)
 };
 
 } // namespace Vulkan

@@ -1,8 +1,23 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_set>
+#include <vector>
+#include <sched.h>
+#include "bbport_threads.h"
+#include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -14,7 +29,9 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 11u; // UI edge stretch in vertex shaders (Profile::ui_edge_stretch)
+// 12: the Lantern Engine port (shader settings record in the profile, S3-30; recompiler changes
+// ported with it). Any version change rebuilds the whole cache once (WarmUp).
+static constexpr u32 ShaderBinaryVersion = 12u;
 static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 } // namespace Serialization
@@ -95,7 +112,7 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
 
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
                     std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
-                    Shader::StageSpecialization& spec, size_t& perm_idx) {
+                    Shader::StageSpecialization& spec, size_t& perm_idx, u64 expected_hash) {
     Serialization::Reader meta{ar};
 
     u32 meta_version{};
@@ -114,9 +131,17 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     meta.Read(perm_hash_ar);
     meta.Read(perm_idx);
 
-    spec.Deserialize(ar);
+    if (!spec.Deserialize(ar)) {
+        return false;
+    }
     // bbport: e.g. an SRT walker for another host (x86-64 code on arm64): recompiled instead.
     if (!info.Deserialize(ar)) {
+        return false;
+    }
+    // bbport (Lantern S1-F05): the record of the permutation the key names: a damaged index or
+    // a record of another program or permutation is not loaded.
+    if (perm_idx >= 4096 || perm_hash_ar != expected_hash ||
+        HashCombine(info.pgm_hash, perm_idx) != expected_hash) {
         return false;
     }
 
@@ -171,18 +196,23 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     Serialization::Archive meta_ar{std::move(meta_blob)};
 
-    if (!LoadPipelineStage(meta_ar, 0)) {
+    if (!LoadPipelineStage(meta_ar, 0, compute_key.value) ||
+        sel.infos[0]->hw_stage != Shader::HwStage::Compute) {
         return false;
     }
 
+    // bbport (Lantern S1-F05): two records of one key (their names differ) load it once.
+    if (compute_pipelines.contains(compute_key)) {
+        sel.infos.fill(nullptr);
+        sel.modules.fill(nullptr);
+        return true;
+    }
     // bbport: built before it is inserted: a pipeline the driver rejects while preloading throws
     // (Serialization::CorruptData) and leaves no empty entry behind.
     auto pipeline =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
                                           compute_key, *sel.infos[0], sel.modules[0], sdata, true);
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-    it.value() = std::move(pipeline);
+    compute_pipelines.emplace(compute_key, std::move(pipeline));
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -220,7 +250,18 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(&vertex_attributes, sizeof(vertex_attributes));
     sdata.Read(&vertex_bindings, sizeof(vertex_bindings));
     sdata.Read(&divisors, sizeof(divisors));
+    // bbport (Lantern S1-F05): the vectors' sizes and the multisample state's pointers are bytes
+    // of the file here: a damaged record must not index past the vectors or hand the driver a
+    // pointer of another process.
+    if (vertex_attributes.size() > vertex_attributes.capacity() ||
+        vertex_bindings.size() > vertex_bindings.capacity() ||
+        divisors.size() > divisors.capacity()) {
+        throw Serialization::CorruptData{"invalid cached vertex input count"};
+    }
     sdata.Read(multisampling);
+    if (multisampling.pNext || multisampling.pSampleMask) {
+        return false;
+    }
     sdata.Read(tcs);
     sdata.Read(tes);
     return true;
@@ -231,8 +272,15 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     sel.graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
+    if (!sdata.Deserialize(ar)) {
+        return false;
+    }
 
+    warmup_mip_bindings = false;
+    // bbport (Lantern S1-F05): each stage's bindings start where the stages before it end (the
+    // fragment shader's first, as RefreshGraphicsStages compiles them and BuildDescSetLayout lays
+    // them out).
+    Shader::Backend::Bindings expected{};
     for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
         const auto& hash = sel.graphics_key.stage_hashes[stage_idx];
         if (!hash) {
@@ -248,17 +296,47 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
         Serialization::Archive meta_ar{std::move(meta_blob)};
 
-        if (!LoadPipelineStage(meta_ar, stage_idx)) {
+        if (!LoadPipelineStage(meta_ar, stage_idx, hash) ||
+            u32(sel.infos[stage_idx]->sw_stage) != u32(stage_idx)) {
             return false;
         }
+        // A key of a module compiled after another fragment shader (StageSpecialization ignored
+        // the start of stages without guest resources) has a layout its shaders do not match:
+        // invalid Vulkan (AMD's driver ended the process on it; Turnip may hang). Left out, it
+        // compiles again in play. So is one with an image bound per mip level: its binding count
+        // needs the draw's descriptor, which the warm-up does not have. The layout is built from
+        // the program's Info (the first permutation loaded): it must have the bindings of this
+        // permutation's own record.
+        const auto& layout_info = *sel.infos[stage_idx];
+        if (warmup_mip_bindings || warmup_start[stage_idx].unified != expected.unified ||
+            warmup_start[stage_idx].buffer != expected.buffer ||
+            layout_info.buffers.size() != warmup_count[stage_idx].buffer ||
+            layout_info.buffers.size() + layout_info.images.size() + layout_info.samplers.size() !=
+                warmup_count[stage_idx].unified) {
+            return false;
+        }
+        expected.unified += warmup_count[stage_idx].unified;
+        expected.buffer += warmup_count[stage_idx].buffer;
+    }
+    // Without dynamic vertex input the vertex input is baked into the pipeline from the record: a
+    // record made where it was dynamic has none, and the vertex shader's attributes would read
+    // nothing (validation: Input-07904).
+    if (!instance.IsVertexInputDynamicState() && sel.fetch_shader &&
+        !sel.fetch_shader->attributes.empty() && sdata.vertex_attributes.empty()) {
+        return false;
     }
 
+    // Two records of one key (their names differ) load it once.
+    if (graphics_pipelines.contains(sel.graphics_key)) {
+        sel.infos.fill(nullptr);
+        sel.modules.fill(nullptr);
+        sel.fetch_shader.reset();
+        return true;
+    }
     auto pipeline = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
-    ASSERT(is_new);
-    it.value() = std::move(pipeline);
+    graphics_pipelines.emplace(sel.graphics_key, std::move(pipeline));
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -267,12 +345,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     return true;
 }
 
-bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
+bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, u64 expected_hash) {
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, perm_idx, expected_hash)) {
         return false;
     }
 
@@ -287,6 +365,15 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
         }
         return false;
+    }
+    // bbport (Lantern S1-F05): no instruction may run past the end (a cut-short binary must not
+    // reach the driver).
+    for (size_t word = 5; word < spv.size();) {
+        const u32 count = spv[word] >> 16;
+        if (!count || count > spv.size() - word) {
+            throw Serialization::CorruptData{"truncated SPIR-V in the shader cache"};
+        }
+        word += count;
     }
 
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
@@ -306,28 +393,44 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return created;
     };
 
+    // bbport (Lantern S1-F05): where this permutation's bindings start and how many it has, from
+    // its own record (LoadGraphicsPipeline checks them against the stages before it).
+    if (stage < MaxShaderStages) {
+        const auto& own = program->info;
+        warmup_start[stage] = spec.start;
+        warmup_count[stage] = {};
+        warmup_count[stage].buffer = u32(own.buffers.size());
+        warmup_count[stage].unified =
+            u32(own.buffers.size() + own.images.size() + own.samplers.size());
+        for (const auto& image : own.images) {
+            warmup_mip_bindings |=
+                image.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex;
+        }
+    }
+
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
         module = compile();
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-        if (it != it_pgm.value()->modules.end()) {
-            // A matching permutation is valid only at its original index. A different index means
-            // the store holds entries from more than one cache generation, so this pipeline is
-            // left to compile at runtime.
-            const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            if (perm_idx != idx) {
+        auto& modules = it_pgm.value()->modules;
+        if (perm_idx < modules.size() && modules[perm_idx].module) {
+            // bbport (Lantern S1-F05): the saved index is part of the pipeline key: the module
+            // there must be this specialization. Equal specializations at other indices are not
+            // conflicts (equality deliberately ignores some unused bindings).
+            if (!(modules[perm_idx].spec == spec)) {
                 LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
+                            "Cached permutation {} of {}_{:x} differs from the one loaded at that "
+                            "index, skipping preload",
+                            perm_idx, program->info.hw_stage, program->info.pgm_hash);
                 return false;
             }
-            module = it->module;
+            module = modules[perm_idx].module;
         } else {
             module = compile();
         }
+        // Never retain a pointer to the temporary Program in a cached StageSpecialization.
+        spec.info = &it_pgm.value()->info;
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
@@ -337,12 +440,106 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     return true;
 }
 
+namespace {
+/// bbport (Lantern S1-F03): the cores of the process's CPUs that are not of the slowest cluster
+/// (big and mid cores on a phone), from each CPU's capacity, else its highest clock; 0 when
+/// neither can be read or every CPU is the same.
+u32 FastCoreCount() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+        return 0;
+    }
+    const auto read_number = [](const std::string& path) -> u64 {
+        std::ifstream file{path};
+        u64 value = 0;
+        return file >> value ? value : 0;
+    };
+    std::vector<u64> speeds;
+    for (u32 cpu = 0; cpu < CPU_SETSIZE && cpu < 1024; ++cpu) {
+        if (!CPU_ISSET(cpu, &set)) {
+            continue;
+        }
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        u64 speed = read_number(base + "/cpu_capacity");
+        if (!speed) {
+            speed = read_number(base + "/cpufreq/cpuinfo_max_freq");
+        }
+        if (!speed) {
+            return 0;
+        }
+        speeds.push_back(speed);
+    }
+    if (speeds.empty()) {
+        return 0;
+    }
+    const u64 slowest = *std::ranges::min_element(speeds);
+    const auto fast = std::ranges::count_if(speeds, [slowest](u64 speed) { return speed > slowest; });
+    return u32(fast);
+}
+
+/// Threads that create the start's cached pipelines (the driver's compile): BB_WARMUP_THREADS
+/// (1-16), else the big and mid cores, at most 4 (thermals; Lantern uses the hardware threads
+/// minus one, at most 8, on a desktop), else the hardware threads minus one, at most 4.
+u32 WarmupThreads() {
+    if (const char* env = std::getenv("BB_WARMUP_THREADS"); env && env[0]) {
+        return u32(std::clamp(std::atoi(env), 1, 16));
+    }
+    if (const u32 fast = FastCoreCount(); fast != 0) {
+        return std::clamp<u32>(fast, 1, 4);
+    }
+    const u32 available = BbThreads::Available();
+    return std::clamp<u32>(available > 1 ? available - 1 : 1, 1, 4);
+}
+} // namespace
+
+namespace {
+/// bbport (Lantern S3-30): settings outside Shader::Profile that change the compiled shaders,
+/// saved after the profile: a cache built with other values is rebuilt, not reused (its shaders
+/// would read guest memory another way). A "BCS1" record: its words are the settings' values.
+struct ShaderSettings {
+    static constexpr std::array<const char*, 1> Names = {"BB_DIRECT_MEMORY_ACCESS"};
+    std::array<u32, 1 + Names.size()> words{};
+
+    static ShaderSettings Current() {
+        ShaderSettings settings;
+        settings.words[0] = 0x31534342u; // "BCS1"
+        settings.words[1] = u32(EmulatorSettings.IsDirectMemoryAccessEnabled());
+        return settings;
+    }
+    /// The first setting that differs, or null.
+    const char* FirstDifference(const ShaderSettings& other) const {
+        for (size_t i = 0; i < Names.size(); ++i) {
+            if (words[1 + i] != other.words[1 + i]) {
+                return Names[i];
+            }
+        }
+        return nullptr;
+    }
+};
+} // namespace
+
 void PipelineCache::WarmUp() {
+    // bbport (Lantern S1-F81): progress for a loading screen (GetPrecacheProgress).
+    {
+        std::scoped_lock lock{progress_mutex};
+        precache_progress = {};
+    }
+    struct Complete {
+        ~Complete() {
+            std::scoped_lock lock{progress_mutex};
+            precache_progress.rejected = precache_progress.total - precache_progress.loaded;
+            precache_progress.complete = true;
+        }
+    } complete;
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return;
     }
 
     Storage::DataBase::Instance().Open();
+    if (!Storage::DataBase::Instance().IsOpened()) {
+        return;
+    }
 
     // Shader metadata and SPIR-V filenames share permutation indices. After a backend version
     // change, retaining old blobs alongside new ones can associate a valid metadata entry with
@@ -351,10 +548,14 @@ void PipelineCache::WarmUp() {
                                                Serialization::ShaderMetaVersion,
                                                Serialization::PipelineKeyVersion};
     constexpr size_t header_size = sizeof(cache_versions);
+    const auto settings = ShaderSettings::Current();
+    constexpr size_t settings_size = sizeof(settings.words);
     const auto save_profile = [&] {
-        std::vector<u8> current(header_size + sizeof(profile));
+        std::vector<u8> current(header_size + sizeof(profile) + settings_size);
         std::memcpy(current.data(), cache_versions.data(), header_size);
         std::memcpy(current.data() + header_size, &profile, sizeof(profile));
+        std::memcpy(current.data() + header_size + sizeof(profile), settings.words.data(),
+                    settings_size);
         Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
                                            std::move(current));
     };
@@ -369,13 +570,27 @@ void PipelineCache::WarmUp() {
         save_profile();
         return;
     }
-    const bool versions_match = profile_data.size() == header_size + sizeof(Shader::Profile) &&
+    const bool versions_match =
+        profile_data.size() == header_size + sizeof(Shader::Profile) + settings_size &&
         std::memcmp(profile_data.data(), cache_versions.data(), header_size) == 0;
     Shader::Profile cached_profile{};
+    ShaderSettings cached_settings{};
     if (versions_match) {
         std::memcpy(&cached_profile, profile_data.data() + header_size, sizeof(cached_profile));
+        std::memcpy(cached_settings.words.data(),
+                    profile_data.data() + header_size + sizeof(cached_profile), settings_size);
     }
-    if (!versions_match || cached_profile != profile) {
+    const char* changed_setting =
+        versions_match && cached_settings.words[0] == settings.words[0]
+            ? settings.FirstDifference(cached_settings)
+            : nullptr;
+    if (changed_setting) {
+        std::printf("GPU cache: the saved shaders were built with another %s; rebuilding the cache\n",
+                    changed_setting);
+        std::fflush(stdout);
+    }
+    if (!versions_match || cached_profile != profile ||
+        cached_settings.words[0] != settings.words[0] || changed_setting) {
         // bbport: upstream closed the cache for the session here, so it was never rewritten
         // and every later session compiled every shader again (stutters on each new area).
         // Start a fresh cache for this build and GPU instead.
@@ -386,48 +601,220 @@ void PipelineCache::WarmUp() {
         return;
     }
 
-    u32 num_pipelines{};
-    u32 num_total_pipelines{};
+    auto& database = Storage::DataBase::Instance();
+    const auto names = database.ListBlobs(Storage::BlobType::PipelineKey);
+    {
+        std::scoped_lock lock{progress_mutex};
+        precache_progress.total = static_cast<u32>(names.size());
+    }
+    const auto count = [](bool loaded) {
+        std::scoped_lock lock{progress_mutex};
+        loaded ? ++precache_progress.loaded : ++precache_progress.rejected;
+    };
     u32 num_damaged{};
 
-    Storage::DataBase::Instance().ForEachBlob(
-        Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
-            ++num_total_pipelines;
-            // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
-            // driver) used to stop the game at every start until the cache was deleted by hand
-            // (issues #28, #38, #39). It is counted here and the cache is rebuilt below.
-            try {
-                Serialization::Archive ar{std::move(data)};
-                Serialization::Reader pldata{ar};
-
-                u32 version{};
-                pldata.Read(version);
-                if (version != Serialization::PipelineKeyVersion) {
-                    return;
+    // bbport (Lantern S1-F04): a GPU driver that crashes building one cached pipeline would end
+    // every start the same way. The pipelines being built are written to warmup.running, one a
+    // line (the OS keeps the write when the process dies); the next start leaves those pipelines
+    // out and builds the others. BB_WARMUP_GUARD=0: not used.
+    std::unordered_set<std::string> crashed;
+    std::filesystem::path guard_path;
+    if (const auto folder = database.FolderPath(); !folder.empty()) {
+        const char* guard_env = std::getenv("BB_WARMUP_GUARD");
+        if (!(guard_env && guard_env[0] == '0')) {
+            guard_path = folder / "warmup.running";
+            if (std::ifstream last{guard_path}; last) {
+                for (std::string line; std::getline(last, line);) {
+                    while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) {
+                        line.pop_back();
+                    }
+                    if (!line.empty()) {
+                        crashed.insert(line);
+                    }
                 }
+            }
+            for (const auto& name : crashed) {
+                database.Remove(Storage::BlobType::PipelineKey, name);
+                std::printf("GPU cache: the game ended while cached pipeline %s was built at the last "
+                            "start (a GPU driver crash, or the app closed it); it is left out (it "
+                            "compiles again when a draw needs it)\n",
+                            name.c_str());
+            }
+        }
+    }
+    // A driver that crashes in the warm-up may do so on many cached pipelines (Lantern: an RX 9070
+    // XT ended each start in it, eight more pipelines left out each time): the warm-up then stays
+    // off with this driver and engine build, and the pipelines compile in play. Another driver or
+    // engine build tries it again. Android adaptation: the app ends the game with SIGKILL, also
+    // during a start's warm-up, which leaves warmup.running as a crash does; so the warm-up is
+    // turned off only after two starts in a row ended in it (warmup.off counts them), and a
+    // warm-up that completes clears the count.
+    std::filesystem::path off_path;
+    if (!guard_path.empty()) {
+        off_path = guard_path.parent_path() / "warmup.off";
+        const std::string off_id = "driver " + std::to_string(instance.GetDriverVersion()) + " (id " +
+                                   std::to_string(u32(instance.GetDriverID())) + "), engine built " +
+                                   __DATE__ + " " + __TIME__;
+        u32 strikes = 0;
+        if (std::ifstream last{off_path}; last) {
+            std::string line;
+            std::getline(last, line);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line == off_id && !(last >> strikes)) {
+                strikes = 0;
+            }
+        }
+        if (!crashed.empty()) {
+            ++strikes;
+            std::ofstream{off_path, std::ios::trunc} << off_id << '\n' << strikes << '\n';
+        } else if (strikes == 0) {
+            std::error_code ignored;
+            std::filesystem::remove(off_path, ignored);
+        }
+        if (strikes >= 2) {
+            std::error_code ignored;
+            std::filesystem::remove(guard_path, ignored);
+            {
+                std::scoped_lock lock{progress_mutex};
+                precache_progress.rejected = precache_progress.total;
+            }
+            std::printf("GPU cache: not built at the start: %u starts in a row ended in the start's "
+                        "warm-up (%s); pipelines compile in play until the driver or the engine "
+                        "changes (delete warmup.off in the cache folder to try again)\n",
+                        strikes, off_id.c_str());
+            std::fflush(stdout);
+            database.FinishPreload();
+            return;
+        }
+    }
+    std::mutex guard_mutex;
+    std::vector<std::string> building; // under guard_mutex once the driver's threads run
+    // Written over in place (spaces over what a longer list left; the reader skips blank lines).
+    std::fstream guard;
+    if (!guard_path.empty()) {
+        guard.open(guard_path, std::ios::out | std::ios::trunc);
+    }
+    size_t guard_size = 0;
+    const auto write_guard = [&] {
+        if (!guard.is_open()) {
+            return;
+        }
+        std::string text;
+        for (const auto& name : building) {
+            text += name;
+            text += '\n';
+        }
+        const size_t size = text.size();
+        text.resize(std::max(size, guard_size), ' ');
+        guard_size = size;
+        guard.seekp(0);
+        guard << text;
+        guard.flush();
+    };
 
+    // bbport (Lantern S1-F03, docs/pipeline_compiles.md): how long the start waits for the cached
+    // pipelines.
+    const auto warmup_started = std::chrono::steady_clock::now();
+    database.ReadAhead();
+    // The pipelines' state is rebuilt here, one after the other: selection, programs, SRT walker
+    // allocation and archive reads are shared. Their creation by the driver (100-300 ms each with
+    // its cache cold, after every compiler or driver change) is collected (WarmupJobs) and runs
+    // on BB_WARMUP_THREADS threads below; the game starts once all are there, as before.
+    WarmupJobs batch;
+    std::vector<const std::string*> job_names;
+    warmup_jobs = &batch;
+    for (const auto& name : names) {
+        bool loaded = false;
+        // No stage of a key rejected before is left in the selection.
+        sel.infos.fill(nullptr);
+        sel.modules.fill(nullptr);
+        sel.fetch_shader.reset();
+        if (crashed.contains(name)) {
+            count(false);
+            continue;
+        }
+        building.assign(1, name);
+        write_guard();
+        const size_t jobs_before = batch.jobs.size();
+        // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
+        // driver) used to stop the game at every start until the cache was deleted by hand
+        // (issues #28, #38, #39). It is counted here and the cache is rebuilt below.
+        try {
+            std::vector<u8> data;
+            database.Load(Storage::BlobType::PipelineKey, name, data);
+            Serialization::Archive ar{std::move(data)};
+            Serialization::Reader pldata{ar};
+
+            u32 version{};
+            pldata.Read(version);
+            if (version == Serialization::PipelineKeyVersion) {
                 u32 is_compute{};
                 pldata.Read(is_compute);
-
-                bool result{};
-                if (is_compute) {
-                    result = LoadComputePipeline(ar);
-                } else {
-                    result = LoadGraphicsPipeline(ar);
-                }
-
-                if (result) {
-                    ++num_pipelines;
-                }
-            } catch (const std::exception& e) {
-                if (num_damaged++ == 0) {
-                    LOG_WARNING(Render, "Pipeline cache: damaged entry ({})", e.what());
-                }
-                sel.infos.fill(nullptr);
-                sel.modules.fill(nullptr);
-                sel.fetch_shader.reset();
+                loaded = is_compute ? LoadComputePipeline(ar) : LoadGraphicsPipeline(ar);
             }
-        });
+        } catch (const std::exception& e) {
+            if (num_damaged++ == 0) {
+                LOG_WARNING(Render, "Pipeline cache: damaged entry {} ({})", name, e.what());
+            }
+        }
+        job_names.resize(batch.jobs.size(), &name);
+        if (batch.jobs.size() != jobs_before) {
+            continue; // counted when its job has run
+        }
+        count(loaded);
+    }
+    warmup_jobs = nullptr;
+    sel.infos.fill(nullptr);
+    sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
+
+    const auto rebuilt_at = std::chrono::steady_clock::now();
+    const u32 threads = u32(std::min<size_t>(WarmupThreads(), std::max<size_t>(batch.jobs.size(), 1)));
+    std::atomic<size_t> next_job{0};
+    std::atomic<u32> refused{0};
+    const auto worker = [&] {
+        for (size_t i; (i = next_job.fetch_add(1)) < batch.jobs.size();) {
+            {
+                std::scoped_lock lock{guard_mutex};
+                building.push_back(*job_names[i]);
+                write_guard();
+            }
+            const bool created = batch.jobs[i]();
+            {
+                std::scoped_lock lock{guard_mutex};
+                building.erase(std::find(building.begin(), building.end(), *job_names[i]));
+                write_guard();
+            }
+            if (!created) {
+                refused.fetch_add(1);
+                LOG_WARNING(Render, "Skipping pipeline {}: the driver refused it", *job_names[i]);
+            }
+            count(created);
+        }
+    };
+    building.clear();
+    write_guard();
+    std::vector<std::thread> pool;
+    for (u32 t = 1; t < threads; ++t) {
+        pool.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : pool) {
+        thread.join();
+    }
+    // A pipeline the driver refuses is a damaged cache entry, as one whose record fails to load.
+    num_damaged += refused.load();
+    if (guard.is_open()) {
+        guard.close();
+        std::error_code ignored;
+        std::filesystem::remove(guard_path, ignored);
+        // The warm-up completed: a start that ended in it before no longer counts.
+        if (!off_path.empty()) {
+            std::filesystem::remove(off_path, ignored);
+        }
+    }
 
     if (num_damaged) {
         // Nothing preloaded is trusted: modules of a damaged entry may sit in programs that later
@@ -450,23 +837,41 @@ void PipelineCache::WarmUp() {
             instance.GetDevice().destroyShaderModule(vk::ShaderModule{module});
         }
         program_cache.clear();
-        Storage::DataBase::Instance().Clear();
-        Storage::DataBase::Instance().FinishPreload();
+        database.Clear();
+        database.FinishPreload();
         save_profile();
+        std::scoped_lock lock{progress_mutex};
+        precache_progress.loaded = 0;
         return;
     }
 
-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
-    if (num_total_pipelines > num_pipelines) {
-        LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
-                    num_total_pipelines - num_pipelines);
-    }
+    const auto status = GetPrecacheProgress();
+    LOG_INFO(Render, "Preloaded {} of {} pipelines ({} rejected)", status.loaded, status.total,
+             status.rejected);
+    std::printf("GPU cache: %u of %u cached pipelines built at the start in %.1f s (%u left out; "
+                "their state %.1f s, then the driver on %u threads, BB_WARMUP_THREADS)\n",
+                status.loaded, status.total,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - warmup_started).count(),
+                status.rejected, std::chrono::duration<double>(rebuilt_at - warmup_started).count(),
+                threads);
+    std::fflush(stdout);
 
-    Storage::DataBase::Instance().FinishPreload();
+    database.FinishPreload();
 }
 
 void PipelineCache::Sync() {
-    Storage::DataBase::Instance().Close();
+    // bbport (Lantern S1-F01): the driver cache is saved with the records (once: the saver
+    // during play stops for good here).
+    driver_cache_shutdown.store(true, std::memory_order_release);
+    StopDriverCacheSaver();
+    std::scoped_lock save_lock{DriverCacheSaveMutex()};
+    std::scoped_lock lock{native_cache_mutex};
+    try {
+        SaveNativeCache();
+        Storage::DataBase::Instance().Close();
+    } catch (const std::exception& error) {
+        LOG_WARNING(Render, "Pipeline cache shutdown save failed: {}", error.what());
+    }
 }
 
 } // namespace Vulkan
