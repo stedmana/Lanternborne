@@ -32,7 +32,7 @@ namespace Serialization {
 // 12: the Lantern Engine port (shader settings record in the profile, S3-30; recompiler changes
 // ported with it). Any version change rebuilds the whole cache once (WarmUp).
 static constexpr u32 ShaderBinaryVersion = 12u;
-static constexpr u32 ShaderMetaVersion = 7u; // bbport: ImageResource::needs_native
+static constexpr u32 ShaderMetaVersion = 8u; // bbport: ImageResource::needs_native; 8: serdes writer no longer pads records (Lantern port)
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 } // namespace Serialization
 
