@@ -3,11 +3,13 @@
 
 #include <string_view>
 #include <thread>
+#include <vector>
 #ifdef __ANDROID__
 #include <sys/sysinfo.h>
 #endif
 #include <xxhash.h>
 
+#include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_free_check.h"
 #include "bbport_gc_budget.h"
@@ -135,6 +137,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
+    image.mip_hashes_current = false; // its data lands in guest memory
     vk::BufferImageCopy image_copy = {
         .bufferOffset = 0,
         .bufferRowLength = image.info.pitch,
@@ -209,12 +212,49 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     }
 }
 
+/// Lantern Engine: a hash of guest memory for the refresh checks. From 1 MiB on, 256 KiB chunks
+/// are hashed on the copy threads and then their hashes: a 1080p R32F image the game refreshes
+/// every frame (its own compute copy of the depth buffer) cost ~1 ms of hashing on the draw
+/// recording thread. Only compared with hashes made here. BB_PARALLEL_IMAGE_HASH=0: one XXH3.
+/// Homed pages (BB_TEX_HOME) are rebuilt on this thread first: the copy threads must not fault
+/// on them (BbTexHome::BeforeAccess, as the buffer cache's queued copies).
+static u64 GuestMemoryHash(const void* data, u64 size) {
+    static const bool parallel = [] {
+        const char* env = std::getenv("BB_PARALLEL_IMAGE_HASH");
+        return !(env && env[0] == '0');
+    }();
+    constexpr u64 Chunk = 256 * 1024;
+    if (!parallel || size < 4 * Chunk || !BbCopy::Enabled()) {
+        return XXH3_64bits(data, size);
+    }
+    BbTexHome::BeforeAccess(reinterpret_cast<std::uintptr_t>(data), size);
+    const auto* bytes = static_cast<const u8*>(data);
+    const u64 count = (size + Chunk - 1) / Chunk;
+    boost::container::small_vector<u64, 128> hashes(count);
+    BbCopy::ParallelFor(count, [&](std::size_t i) {
+        const u64 offset = i * Chunk;
+        hashes[i] = XXH3_64bits(bytes + offset, std::min(Chunk, size - offset));
+    });
+    return XXH3_64bits(hashes.data(), count * sizeof(u64));
+}
+
+/// Lantern Engine: whether a GPU-dirty refresh may keep the mip hashes (RefreshImage).
+/// BB_KEEP_MIP_HASHES=0: hashed every time.
+static bool KeepMipHashes() {
+    static const bool keep = [] {
+        const char* env = std::getenv("BB_KEEP_MIP_HASHES");
+        return !(env && env[0] == '0');
+    }();
+    return keep;
+}
+
 /// Lantern Engine: the guest memory a MaybeCpuDirty check compares, the same at marking and at
 /// refresh (they hashed different ranges, the whole image and its first 8x8 pixels, so the first
 /// check never matched). Such an image lies within the faulting page: cheap to hash whole, and a
 /// CPU write past its first pixels still counts.
 static u64 MaybeDirtyHash(const Image& image) {
-    return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
+    return GuestMemoryHash(std::bit_cast<const u8*>(image.info.guest_address),
+                           image.info.guest_size);
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
@@ -227,7 +267,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         std::vector<u8> bytes(image.info.guest_size);
         Core::Memory::Instance()->CopySparseMemory(image.info.guest_address, bytes.data(),
                                                    bytes.size());
-        image.hash = XXH3_64bits(bytes.data(), bytes.size());
+        image.hash = GuestMemoryHash(bytes.data(), bytes.size());
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
@@ -240,6 +280,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
         const auto image_begin = image.info.guest_address;
         const auto image_end = image.info.guest_address + image.info.guest_size;
+        image.mip_hashes_current = false;
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
@@ -1089,10 +1130,19 @@ void TextureCache::RefreshImage(Image& image) {
         image.hash = hash;
     }
 
+    const u32 entry_flags = u32(image.flags);
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    // Lantern Engine: a GPU-dirty refresh uploads the buffer cache's data, and the guest memory
+    // the mip hashes record is unchanged unless something wrote it since they were taken (which
+    // clears mip_hashes_current): they are kept instead of hashing it again. The game's compute
+    // copy of the depth buffer into a 1080p R32F image made that ~1 ms of every frame on the draw
+    // recording thread.
+    constexpr u32 CpuDirtyBits = u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::CpuDirty);
+    const bool keep_hashes = is_gpu_dirty && image.mip_hashes_current &&
+                             (entry_flags & CpuDirtyBits) == 0 && KeepMipHashes();
     static const bool sync_log = std::getenv("BB_IMAGE_SYNC_LOG") != nullptr;
     if (sync_log && is_gpu_dirty) {
         static std::atomic<u32> printed{0};
@@ -1151,15 +1201,18 @@ void TextureCache::RefreshImage(Image& image) {
         // is GpuDirty): else the first refresh after the GPU wrote it (a CPU write elsewhere in
         // its page) found no hash and uploaded unchanged memory over the GPU's data. The character
         // creator's exposure (1x1, written by a compute shader) went to 0: no character (upstream
-        // bloodborne_pc #178).
-        if (is_gpu_modified) {
-            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const u64 hash = XXH3_64bits(addr + mip_offset, mip_size);
-            if (!is_gpu_dirty && image.mip_hashes[m] == hash) {
-                continue;
-            }
-            image.mip_hashes[m] = hash;
+        // bloodborne_pc #178). Lantern Engine: every upload records the guest memory it saw, not
+        // only uploads of images the GPU had already written: a plain texture the GPU writes
+        // later had no reference either.
+        const u8* mip_addr = std::bit_cast<u8*>(image.info.guest_address) + mip_offset;
+        u64 mip_hash = image.mip_hashes[m];
+        if (!keep_hashes) {
+            mip_hash = GuestMemoryHash(mip_addr, mip_size);
         }
+        if (is_gpu_modified && !is_gpu_dirty && image.mip_hashes[m] == mip_hash) {
+            continue;
+        }
+        image.mip_hashes[m] = mip_hash;
 
         const u32 extent_width = mip_pitch ? std::min(mip_pitch, width) : width;
         const u32 extent_height = mip_height ? std::min(mip_height, height) : height;
@@ -1177,6 +1230,10 @@ void TextureCache::RefreshImage(Image& image) {
             .imageExtent = {extent_width, extent_height, depth},
         });
     }
+
+    // Only a tracked image hears of the writes that would outdate them.
+    image.mip_hashes_current =
+        image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end;
 
     WatchImage(image, image_copies.empty() ? "refresh: nothing to copy" : "refresh: uploading");
     if (image_copies.empty()) {
@@ -1336,6 +1393,7 @@ void TextureCache::TrackImageTail(ImageId image_id) {
 
 void TextureCache::UntrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false; // writes go unseen until it is tracked again
     if (!image.IsTracked()) {
         return;
     }
@@ -1350,6 +1408,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false;
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
         return;
@@ -1368,6 +1427,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false;
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
         return;
