@@ -1584,12 +1584,15 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 }
 
 float TemporalUpscaler::SceneMipBias() const {
-    if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
-    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips).
-    if (!UpscalerSkips::TemporalInputs(unresolved_frames)) return 0.0f;
+    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips), and
+    // F93: the player's own offset (bbport.ini mip_bias, BB_MIP_BIAS; 0 by default) on top of
+    // the render/output ratio. Android has no DLSS, so no extra DLSS mip level.
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
-    return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
+    float offset = BbSettings::Get().mip_bias.load(std::memory_order_relaxed);
+    offset = std::isfinite(offset) ? std::clamp(offset, BbSettings::MipBiasMin, BbSettings::MipBiasMax) : 0.0f;
+    return UpscalerSkips::SceneBias(Active(), BbSettings::Get().upscaler == BbSettings::UpscalerTaa,
+                                    unresolved_frames, render, output, false, offset);
 }
 
 bool TemporalUpscaler::Scaled() const {

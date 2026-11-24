@@ -27,6 +27,7 @@ inline bool IsExternalUpscaler(int upscaler) {
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, Potato, PresetCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
 enum class MenuLanguage { English, Russian };
+inline constexpr float MipBiasMin = -2.0f, MipBiasMax = 1.0f;
 
 /// Game effects switched by the community patches at start (patches.py EFFECTS): ini key,
 /// menu label, default (the game's own behaviour).
@@ -81,6 +82,9 @@ struct Values {
     /// The sun shadow cascades' distances x this (0.25 .. 2, 1 the game's; Lantern Engine graphics.cpp). Live, through a
     /// native hook slot (bbport_lantern_hooks.cpp); bbport.ini shadow_distance, BB_SHADOW_DISTANCE.
     std::atomic<float> shadow_distance{1.0f};
+    /// Texture LOD bias added to the upscaler's scene bias (Lantern Engine F93; -2 sharper .. 1 blurrier, 0 none).
+    /// Only while a temporal upscaler other than TAA runs. bbport.ini mip_bias, BB_MIP_BIAS.
+    std::atomic<float> mip_bias{0.0f};
     /// Set when the renderer hook slot is in (bbport_lantern_hooks.cpp): turning motion blur, SSAO or the game's AA off
     /// applies at once (they are switched per view); turning one on that started off still needs a restart.
     std::atomic<bool> live_effects{false};
