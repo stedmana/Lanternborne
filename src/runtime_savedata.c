@@ -79,7 +79,29 @@ static size_t mounts_done, memory_writes;
 /* Bloodborne "sound hack" (rainvmaker, from the Diegolix29 shadPS4 fork): the game data
  * save carries a flag at 0x204E of userdata0010; with it clear, parts of the game's audio
  * (e.g. the player's weapon sounds) never play. It is set before the game reads the save.
- * BB_SOUND_HACK=0 leaves saves untouched. */
+ * BB_SOUND_HACK=0 leaves saves untouched. Hardening (technique of Lantern Engine's save_data.c): the byte is only
+ * written in a userdata0010 of exactly SOUND_SAVE_SIZE bytes (anything else is not the save this offset belongs
+ * to), and only after a one-time copy of the untouched file was made (SPRJ0005.sce_sys/userdata0010.sound-flag-
+ * backup, written beside and renamed into place); no backup, no change. */
+enum { SOUND_FLAG_OFFSET=0x204E, SOUND_SAVE_SIZE=0x40000 };
+/* 0: the backup exists (made now or earlier); -1: it could not be made. */
+static int sound_backup_once(FILE *source,const char *dir,const char *backup) {
+    struct stat st;
+    if (!stat(backup,&st)) return 0;
+    if (mkdir(dir,0755) && errno!=EEXIST) return -1;
+    char temp[1200];
+    if ((size_t)snprintf(temp,sizeof(temp),"%s.tmp",backup)>=sizeof(temp) || fseek(source,0,SEEK_SET)) return -1;
+    FILE *out=fopen(temp,"wb");
+    if (!out) return -1;
+    char buffer[65536];
+    int failed=0;
+    for (size_t n; !failed && (n=fread(buffer,1,sizeof(buffer),source))>0;) failed=fwrite(buffer,1,n,out)!=n;
+    failed|=ferror(source)!=0;
+    failed|=fflush(out)!=0 || fsync(fileno(out))!=0;
+    failed|=fclose(out)!=0;
+    if (failed || rename(temp,backup)) { unlink(temp); return -1; }
+    return 0;
+}
 static void bloodborne_sound_hack(void) {
     static const char *const ids[]={"CUSA00207","CUSA00208","CUSA00299","CUSA00900","CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
     const char *env=getenv("BB_SOUND_HACK");
@@ -93,14 +115,26 @@ static void bloodborne_sound_hack(void) {
     if (!dir) return;
     for (struct dirent *e; (e=readdir(dir));) {
         if (e->d_name[0]=='.') continue;
-        char path[1100];
+        char path[1100], meta[1100], backup[1150];
         snprintf(path,sizeof(path),"%s/%s/%s/SPRJ0005/userdata0010",users,e->d_name,title_id);
+        snprintf(meta,sizeof(meta),"%s/%s/%s/SPRJ0005.sce_sys",users,e->d_name,title_id);
+        snprintf(backup,sizeof(backup),"%s/userdata0010.sound-flag-backup",meta);
+        struct stat st;
+        if (stat(path,&st)) continue;
+        if (!S_ISREG(st.st_mode) || st.st_size!=SOUND_SAVE_SIZE) {
+            printf("Runtime: Bloodborne sound flag left alone in %s: not a %d-byte file\n",path,(int)SOUND_SAVE_SIZE);
+            continue;
+        }
         FILE *f=fopen(path,"r+b");
         if (!f) continue;
-        int old=fseek(f,0x204E,SEEK_SET) ? EOF : fgetc(f);
-        if (old!=EOF && old!=1 && !fseek(f,0x204E,SEEK_SET)) {
-            fputc(1,f);
-            printf("Runtime: Bloodborne sound flag set in %s (was %d)\n",path,old);
+        int old=fseek(f,SOUND_FLAG_OFFSET,SEEK_SET) ? EOF : fgetc(f);
+        if (old!=EOF && old!=1) {
+            const char *failure=NULL;
+            if (sound_backup_once(f,meta,backup)) failure="the backup could not be made; the save was not changed";
+            else if (fseek(f,SOUND_FLAG_OFFSET,SEEK_SET) || fputc(1,f)==EOF) failure="the byte could not be written";
+            else if (fflush(f)) failure="the change may not have reached the disk";
+            if (failure) printf("Runtime: Bloodborne sound flag not set in %s: %s\n",path,failure);
+            else printf("Runtime: Bloodborne sound flag set in %s (was %d; original kept as %s)\n",path,old,backup);
         }
         fclose(f);
     }
