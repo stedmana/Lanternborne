@@ -32,6 +32,7 @@
 #include "lantern_frame_clock.h"
 #include "lantern_pacing_stats.h"
 #include "../../src/guest_cpu.h"
+extern "C" __attribute__((weak)) void bbgpu_adpf_loading_pace(float seconds); // bbport_adpf.cpp
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -210,6 +211,7 @@ bool Tick() {
     if (pace != paced) {
         paced = pace;
         live->shortest = pace ? target : game_shortest;
+        if (bbgpu_adpf_loading_pace) bbgpu_adpf_loading_pace(pace ? target : 0.0f); // ADPF target
     }
     if (world && !world_seen) {
         world_seen = true;

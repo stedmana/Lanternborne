@@ -86,6 +86,7 @@ struct State {
     int attempts = 0;
     u64 next_attempt_ns = 0;
     bool measure_logged = false;
+    bool power_efficient = false; ///< what the session was last told
     std::once_flag once;
 };
 State& S() {
@@ -144,9 +145,28 @@ bool HintsAvailable(const Api& a) {
            a.close_session;
 }
 
+std::atomic<float> loading_pace_s{0.0f};
+
+/// Lantern Engine port (wave 2): the limit in force, published by the present thread (cap to the
+/// display's refresh, frame generation cap; Lantern::Meter::FlipCap), else the setting; a paced
+/// load (fast loading) holds the target at the loading pace.
 i64 TargetNs() {
-    const unsigned limit = EmulatorSettings.GetFrameLimit();
-    return 1000000000ll / (limit ? limit : 60);
+    unsigned limit = Lantern::Meter::FlipCap();
+    if (!limit) {
+        limit = EmulatorSettings.GetFrameLimit();
+    }
+    i64 target = 1000000000ll / (limit ? limit : 60);
+    if (const float pace = loading_pace_s.load(std::memory_order_relaxed); pace > 0.0f) {
+        target = std::max(target, i64(double(pace) * 1e9));
+    }
+    return target;
+}
+
+/// The session prefers power efficiency while the frame limit holds the rate back (the bottleneck
+/// meter's verdict; Unknown without BB_FRAME_STATS: never).
+bool WantPowerEfficiency() {
+    static const bool allowed = !EnvOff("BB_ADPF_POWER_EFFICIENT");
+    return allowed && Lantern::Meter::Verdict() == Lantern::Meter::Stage::Capped;
 }
 
 void OpenProbe(Probe& p, int tid) {
@@ -252,7 +272,7 @@ void EnsureSession() {
         s.api.close_session(s.session);
         s.session = fresh;
         if (s.api.set_prefer_power_efficiency) {
-            s.api.set_prefer_power_efficiency(s.session, false);
+            s.api.set_prefer_power_efficiency(s.session, s.power_efficient);
         }
     }
     s.session_threads = s.tids.size();
@@ -414,6 +434,15 @@ void FrameSubmitted() {
         s.target_ns = target;
         s.api.update_target(s.session, target);
     }
+    if (s.api.set_prefer_power_efficiency) {
+        if (const bool efficient = WantPowerEfficiency(); efficient != s.power_efficient) {
+            s.power_efficient = efficient;
+            s.api.set_prefer_power_efficiency(s.session, efficient);
+            std::printf("ADPF: %s (bottleneck meter: %s)\n",
+                        efficient ? "prefers power efficiency" : "prefers performance",
+                        Lantern::Meter::Name(Lantern::Meter::Verdict()));
+        }
+    }
     // Not a frame of play: the first, a pause or a load (over a second), a doubled flip.
     if (!measured || interval < 500000ull || interval > 1000000000ull || work == 0) {
         return;
@@ -421,7 +450,15 @@ void FrameSubmitted() {
     work = std::min(work, interval);
     s.api.report_actual(s.session, i64(work));
 }
+
+void SetLoadingPace(float seconds) {
+    loading_pace_s.store(seconds > 0.0f ? seconds : 0.0f, std::memory_order_relaxed);
+}
 } // namespace BbAdpf
+
+extern "C" void bbgpu_adpf_loading_pace(float seconds) {
+    BbAdpf::SetLoadingPace(seconds);
+}
 
 extern "C" void bbgpu_adpf_register_main(void) {
     BbAdpf::RegisterMainThread();
