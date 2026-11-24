@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "bbport_toggles.h"
 
 #include "video_core/host_shaders/camera_motion_comp.h"
+#include "video_core/host_shaders/camera_motion_clean_comp.h"
 #include "video_core/host_shaders/camera_motion_debug_comp.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
@@ -113,6 +117,31 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
         const auto motion_module = CompileSPV(CAMERA_MOTION_COMP, device);
         motion_pipeline = CreateComputePipeline(device, motion_module, *motion_pipeline_layout);
         device.destroyShaderModule(motion_module);
+        // Lantern Engine: the same pass that also scrubs NaN/Inf pixels from the scene colour
+        // (binding 3, RGBA16F storage, General).
+        const std::array<vk::DescriptorSetLayoutBinding, 4> clean_bindings = {{
+            motion_bindings[0],
+            motion_bindings[1],
+            motion_bindings[2],
+            {.binding = 3,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        }};
+        clean_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(clean_bindings.size()),
+            .pBindings = clean_bindings.data(),
+        }));
+        clean_pipeline_layout = Check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*clean_desc_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        }));
+        const auto clean_module = CompileSPV(CAMERA_MOTION_CLEAN_COMP, device);
+        clean_pipeline = CreateComputePipeline(device, clean_module, *clean_pipeline_layout);
+        device.destroyShaderModule(clean_module);
     }
     if (!debug_overlay) {
         return;
@@ -205,7 +234,7 @@ vk::Image CameraMotion::ObjectMotionImage(u32 width, u32 height) const noexcept 
 }
 
 void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width,
-                                u32 height) {
+                                u32 height, vk::ImageView color_view) {
     CommitFrameCamera();
     bool object_valid = false;
     const vk::ImageView object_view = object_motion && object_motion->Enabled()
@@ -221,16 +250,20 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
     };
     // bbport: everything the pass reads is captured: it may be recorded on a recording thread
     // while this thread goes on with the next frame's camera.
-    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view, width, height,
-                      pipeline = *motion_pipeline,
-                      layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
+    const bool clean = color_view && clean_pipeline;
+    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view,
+                      color_view, clean, width, height,
+                      pipeline = clean ? *clean_pipeline : *motion_pipeline,
+                      layout = clean ? *clean_pipeline_layout : *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
         const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo object_info{.imageView = object_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 3> writes = {{
+        const vk::DescriptorImageInfo color_info{.imageView = color_view,
+                                                 .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 4> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
@@ -243,11 +276,27 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &object_info},
+            {.dstBinding = 3,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &color_info},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmdbuf.pushDescriptorSetKHR(
+            vk::PipelineBindPoint::eCompute, layout, 0,
+            vk::ArrayProxy<const vk::WriteDescriptorSet>(clean ? 4u : 3u, writes.data()));
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmdbuf.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        if (clean) {
+            const vk::MemoryBarrier2 written{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+        }
     });
 }
 
@@ -321,7 +370,13 @@ void CameraMotion::OnConstants(const float* data) {
                         pass_camera.proj[1] < 0.0f ? "-y" : "+y");
         }
     }
-    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f;
+    // Lantern Engine: a non-finite camera is invalid (its vectors would poison upscaler history).
+    const auto finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+    };
+    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f &&
+                        finite(pass_camera.proj) && finite(pass_camera.view) &&
+                        finite(pass_camera.inv_view);
     const std::array<u32, 2> size{u32(data[4]), u32(data[5])};
     if (size != render_size) {
         std::printf("Camera motion: scene render size %ux%u\n", size[0], size[1]);
@@ -342,12 +397,69 @@ void CameraMotion::OnConstants(const float* data) {
 void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y_sign) {
     if (depth != depth_id) {
         // Another depth target: another G-buffer pass, with its own camera.
+        if (depth_id) {
+            // Lantern Engine: kept for RepickDepth.
+            if (earlier_count == earlier_passes.size()) {
+                std::move(earlier_passes.begin() + 1, earlier_passes.end(), earlier_passes.begin());
+                --earlier_count;
+            }
+            earlier_passes[earlier_count++] = {depth_id, pass_camera, pass_has_camera};
+        }
         depth_id = depth;
         pass_has_camera = false;
         ++frame_gbuffer_passes;
     }
     gbuffer_x_sign = x_sign;
     gbuffer_y_sign = y_sign;
+}
+
+bool CameraMotion::RepickDepth(u32 width, u32 height) {
+    if (committed || !earlier_count || PreviewFrame()) {
+        return false;
+    }
+    std::array<Vulkan::UpscalerSkips::PassDepth, 4> sizes{};
+    for (u32 i = 0; i < earlier_count; ++i) {
+        const auto& image = texture_cache.GetImage(earlier_passes[i].depth);
+        sizes[i] = {image.info.size.width, image.info.size.height,
+                    earlier_passes[i].has_camera && earlier_passes[i].camera.valid};
+    }
+    const int picked = Vulkan::UpscalerSkips::PickDepth(sizes.data(), earlier_count, width, height);
+    if (picked < 0) {
+        return false;
+    }
+    const auto& pass = earlier_passes[picked];
+    static bool told = false;
+    if (!told) {
+        told = true;
+        const auto& last = texture_cache.GetImage(depth_id);
+        std::printf("Camera motion: the last G-buffer depth is %ux%u, the frame %ux%u: an earlier "
+                    "pass's depth and camera are used\n",
+                    last.info.size.width, last.info.size.height, width, height);
+    }
+    depth_id = pass.depth;
+    pass_camera = pass.camera;
+    pass_has_camera = true;
+    return true;
+}
+
+bool CameraMotion::MirroredPasses() const noexcept {
+    // BB_REFLECTION_PASSES=0: every frame with several passes is a preview.
+    static const bool on = [] {
+        const char* env = std::getenv("BB_REFLECTION_PASSES");
+        return !(env && env[0] == '0');
+    }();
+    if (!on) return false;
+    const u32 n = std::min<u32>(frame_gbuffer_passes, u32(pass_positions.size()));
+    const auto& first = pass_positions[0];
+    for (u32 i = 1; i < n; ++i) {
+        const auto& p = pass_positions[i];
+        // NaN (a pass without a camera) fails every comparison: a preview.
+        if (!(std::abs(p[0] - first[0]) < 0.05f && std::abs(p[2] - first[2]) < 0.05f &&
+              std::abs(p[1] - first[1]) > 0.01f)) {
+            return false;
+        }
+    }
+    return n > 1;
 }
 
 void CameraMotion::CommitFrameCamera() {
@@ -380,7 +492,12 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     frame_has_camera = false;
     pass_has_camera = false;
     committed = false;
+    last_frame_gbuffer_passes = frame_gbuffer_passes;
+    last_frame_reflection = frame_gbuffer_passes > 1 && MirroredPasses();
+    // A pass whose camera is not seen next frame must not keep this frame's position.
+    for (auto& position : pass_positions) position.fill(std::numeric_limits<float>::quiet_NaN());
     frame_gbuffer_passes = 0;
+    earlier_count = 0;
     depth_id = {};
 }
 

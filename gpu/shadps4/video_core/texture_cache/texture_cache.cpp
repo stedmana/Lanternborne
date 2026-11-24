@@ -3,11 +3,13 @@
 
 #include <string_view>
 #include <thread>
+#include <vector>
 #ifdef __ANDROID__
 #include <sys/sysinfo.h>
 #endif
 #include <xxhash.h>
 
+#include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_free_check.h"
 #include "bbport_gc_budget.h"
@@ -22,6 +24,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
@@ -127,6 +130,61 @@ void TextureCache::ProcessDownloadImages() {
     download_images.clear();
 }
 
+/// Lantern Engine: the part of an image's guest memory whose pages the image still watches. A
+/// write beside the image on its first or last page (the game's heap header in front of it) ends
+/// the watch of that page, and later writes there, inside the image too, go unseen: after the
+/// game freed the block, its heap kept the free list in those bytes, and a write-back of the
+/// whole image put pixels over it (crash in the game's heap after a death and reload).
+/// Those pages are left as the game has them. BB_STORE_UNWATCHED=1: the whole image, as before.
+static std::pair<VAddr, u64> WatchedPart(Image& image, VAddr address, u64 size,
+                                         const char* outcome) {
+    static const bool whole = [] {
+        const char* env = std::getenv("BB_STORE_UNWATCHED");
+        return env && env[0] == '1';
+    }();
+    if (whole || !image.IsTracked()) {
+        return {address, size};
+    }
+    const VAddr begin = std::max(address, image.track_addr);
+    const VAddr end = std::min(address + size, image.track_addr_end);
+    if (begin >= end) {
+        return {address, 0};
+    }
+    if (end - begin != size && outcome != nullptr) {
+        static std::atomic<u32> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 6) {
+            std::printf("Texture cache: image at %#llx %s: %llu bytes on its first or last page "
+                        "are no longer watched (the game wrote beside it there; "
+                        "BB_STORE_UNWATCHED=1: all of it)\n",
+                        static_cast<unsigned long long>(address), outcome,
+                        static_cast<unsigned long long>(size - (end - begin)));
+        }
+    }
+    return {begin, end - begin};
+}
+
+/// Lantern Engine (BB_IMAGE_WRITEBACK_GC): GPU-written tiled images are stored into guest memory
+/// (StoreTiledImage) and freed under memory pressure instead of staying resident for good.
+/// Android: off by default (BB_IMAGE_WRITEBACK_GC=1 enables) until verified on devices with
+/// BB_TEX_HOME and BB_UMA; each store waits for the GPU.
+static bool StoreTiledImages() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_IMAGE_WRITEBACK_GC");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+/// Lantern Engine: at most this many stores per collector pass (each is a scheduler.Finish(), a
+/// full GPU wait). BB_IMAGE_WRITEBACK_PER_PASS, default 2 on Android (Lantern 4), at most 4.
+static size_t MaxStoresPerPass() {
+    static const size_t stores = [] {
+        const char* env = std::getenv("BB_IMAGE_WRITEBACK_PER_PASS");
+        return std::clamp<size_t>(env && env[0] ? std::strtoull(env, nullptr, 10) : 2, 1, 4);
+    }();
+    return stores;
+}
+
 void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
@@ -135,6 +193,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
+    image.mip_hashes_current = false; // its data lands in guest memory
     vk::BufferImageCopy image_copy = {
         .bufferOffset = 0,
         .bufferRowLength = image.info.pitch,
@@ -188,10 +247,20 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         download.Invalidate();
         BbFreeCheck::Check(image.info.guest_address, download_size, download.mapped,
                            BbFreeCheck::ImageDownload);
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
-                                                  download.mapped, download_size);
+        // Lantern Engine: the caches' own thread (the collector, fence processing on the GPU
+        // side): a readback the range needs runs here, inline (assume_locks), and before the
+        // write so it cannot land over the image's data. Sent to the GPU command thread, it
+        // waited for that thread, or for this one, which never came back to run it.
         if (!WriteTracking()) {
-            buffer_cache.InvalidateMemory(image.info.guest_address, download_size);
+            buffer_cache.InvalidateMemory(image.info.guest_address, download_size, true);
+        }
+        // Only the pages the image still watches (WatchedPart).
+        const auto watched =
+            WatchedPart(image, image.info.guest_address, download_size, "written back without them");
+        if (watched.second != 0) {
+            Core::Memory::Instance()->TryWriteBacking(
+                std::bit_cast<u8*>(watched.first),
+                download.mapped + (watched.first - image.info.guest_address), watched.second);
         }
     } else {
         scheduler.DeferPriorityOperation(
@@ -209,11 +278,226 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     }
 }
 
+/// Lantern Engine: a hash of guest memory for the refresh checks. From 1 MiB on, 256 KiB chunks
+/// are hashed on the copy threads and then their hashes: a 1080p R32F image the game refreshes
+/// every frame (its own compute copy of the depth buffer) cost ~1 ms of hashing on the draw
+/// recording thread. Only compared with hashes made here. BB_PARALLEL_IMAGE_HASH=0: one XXH3.
+/// Homed pages (BB_TEX_HOME) are rebuilt on this thread first: the copy threads must not fault
+/// on them (BbTexHome::BeforeAccess, as the buffer cache's queued copies).
+static u64 GuestMemoryHash(const void* data, u64 size) {
+    static const bool parallel = [] {
+        const char* env = std::getenv("BB_PARALLEL_IMAGE_HASH");
+        return !(env && env[0] == '0');
+    }();
+    constexpr u64 Chunk = 256 * 1024;
+    if (!parallel || size < 4 * Chunk || !BbCopy::Enabled()) {
+        return XXH3_64bits(data, size);
+    }
+    BbTexHome::BeforeAccess(reinterpret_cast<std::uintptr_t>(data), size);
+    const auto* bytes = static_cast<const u8*>(data);
+    const u64 count = (size + Chunk - 1) / Chunk;
+    boost::container::small_vector<u64, 128> hashes(count);
+    BbCopy::ParallelFor(count, [&](std::size_t i) {
+        const u64 offset = i * Chunk;
+        hashes[i] = XXH3_64bits(bytes + offset, std::min(Chunk, size - offset));
+    });
+    return XXH3_64bits(hashes.data(), count * sizeof(u64));
+}
+
+/// Lantern Engine: whether a GPU-dirty refresh may keep the mip hashes (RefreshImage).
+/// BB_KEEP_MIP_HASHES=0: hashed every time.
+static bool KeepMipHashes() {
+    static const bool keep = [] {
+        const char* env = std::getenv("BB_KEEP_MIP_HASHES");
+        return !(env && env[0] == '0');
+    }();
+    return keep;
+}
+
+/// Lantern Engine: the guest memory a MaybeCpuDirty check compares, the same at marking and at
+/// refresh (they hashed different ranges, the whole image and its first 8x8 pixels, so the first
+/// check never matched). Such an image lies within the faulting page: cheap to hash whole, and a
+/// CPU write past its first pixels still counts.
+static u64 MaybeDirtyHash(const Image& image) {
+    return GuestMemoryHash(std::bit_cast<const u8*>(image.info.guest_address),
+                           image.info.guest_size);
+}
+
+namespace {
+/// Lantern Engine (GPU hang guard): the collector never frees, nor writes back, an image used in
+/// the last this many collector passes, one per guest submission and several a frame
+/// (BB_GC_RECENT_FRAMES, default 48; 0: off). The memo hits that bind most images (texture sets,
+/// binding and target memos) do not touch the LRU, so an image sampled every frame looked idle:
+/// it was freed while in use, re-created and uploaded again, and GPU-written render targets went
+/// through a synchronous write-back each time (stalls of 0.3-2 s in area loads before a
+/// VK_ERROR_DEVICE_LOST in a full-screen blit). The last-resort pass over the critical mark
+/// ignores the recent passes (out of memory otherwise) but still never frees an image the GPU
+/// has not finished with.
+u64 GcRecentFrames() {
+    static const u64 frames = [] {
+        const char* env = std::getenv("BB_GC_RECENT_FRAMES");
+        return std::min<u64>(env && env[0] ? std::strtoull(env, nullptr, 10) : 48, 60);
+    }();
+    return frames;
+}
+/// Lantern Engine (GPU hang guard): a deleted image's Vulkan objects outlive its unregistration
+/// by this many collector passes (submissions), then the GPU's completion of the tick of that
+/// pass (BB_IMAGE_FREE_DELAY_FRAMES; 0: only the GPU tick, as shadPS4). A reference that outlived
+/// the registry change (a memo, a proxy, the upscaler) then reads a still valid image instead of
+/// freed memory. Android: 16 by default (Lantern 32), a few frames past the frames in flight,
+/// to keep the memory peak of area loads on shared-memory phones lower.
+u64 ImageFreeDelayFrames() {
+    static const u64 frames = [] {
+        const char* env = std::getenv("BB_IMAGE_FREE_DELAY_FRAMES");
+        return std::min<u64>(env && env[0] ? std::strtoull(env, nullptr, 10) : 16, 240);
+    }();
+    return frames;
+}
+} // namespace
+
+// Lantern Engine: freeing a GPU-written tiled image under memory pressure. Its contents exist
+// only in VRAM, in linear form; guest memory holds the surface tiled. The image is copied out
+// linearly and tiled by the tiling shader into a host buffer that already holds the guest bytes,
+// writing only texels inside the image's extent (TileImage's extent_only): padding rows and
+// columns, and whatever lies beyond a render target's hinted size, keep the game's bytes. The
+// buffer then replaces the guest surface (only the pages the image still watches, WatchedPart).
+bool TextureCache::StoreTiledImage(ImageId image_id, bool partial) {
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::GpuModified)) {
+        return true; // guest memory already has it
+    }
+    const ImageInfo& info = image.info;
+    const VAddr address = info.guest_address;
+    const u64 size = info.guest_size;
+    // Texture quality's reduced images (skip_levels) do not describe the whole guest surface.
+    if (!info.props.is_tiled || address == 0 || size == 0 || !image.backing ||
+        info.skip_levels != 0) {
+        return false;
+    }
+    const auto watched = WatchedPart(image, address, size, nullptr);
+    if (watched.second == 0 || (watched.second != size && !partial)) {
+        return false;
+    }
+
+    // What the tiling shader can express: one colour plane, single-sampled, thin tiling, no
+    // compression metadata, whole texels of a size it has a pipeline for; not a scene proxy's
+    // source (its newest contents may be in the reduced-resolution copy).
+    const bool plain_colour =
+        image.aspect_mask == vk::ImageAspectFlags{vk::ImageAspectFlagBits::eColor} &&
+        !info.props.is_depth && !info.props.has_stencil && info.stencil_addr == 0 &&
+        !info.props.is_block && !info.props.is_volume && info.num_samples == 1 &&
+        AmdGpu::GetMicroTileThickness(info.array_mode) == 1 && !image.scene_proxy &&
+        info.meta_info.cmask_addr == 0 && info.meta_info.fmask_addr == 0 &&
+        info.meta_info.htile_addr == 0;
+    const u32 bits = info.num_bits;
+    const bool texel_size =
+        bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 96 || bits == 128;
+    if (!plain_colour || !texel_size) {
+        return false;
+    }
+    const u32 texel_bytes = bits / 8;
+    // The shader runs in groups of 64 texels over the whole surface, and finds a texel's mip by
+    // walking the mip sizes: the surface must be whole groups, its mips back to back, each
+    // pitch x height x layers texels.
+    const u32 levels = info.resources.levels;
+    const u32 layers = info.resources.layers;
+    if (size % (u64{texel_bytes} * 64) != 0 || levels == 0 || layers == 0 ||
+        levels > info.mips_layout.size()) {
+        return false;
+    }
+    u64 next_offset = 0;
+    for (u32 level = 0; level < levels; ++level) {
+        const auto& mip = info.mips_layout[level];
+        const u64 expected = u64{mip.pitch} * mip.height * texel_bytes * layers;
+        if (mip.pitch == 0 || mip.height == 0 || (mip.pitch | mip.height) % 8 != 0 ||
+            mip.offset != next_offset || mip.size != expected) {
+            return false;
+        }
+        next_offset += mip.size;
+    }
+    if (next_offset != size) {
+        return false;
+    }
+
+    // Guest memory must take all of it, and nothing else may have GPU data there that storing
+    // this image would overwrite (the buffer cache's, or another image's).
+    auto* const memory = Core::Memory::Instance();
+    if (memory->ClampRangeSize(address, size) != size ||
+        buffer_cache.IsRegionGpuModified(address, size)) {
+        return false;
+    }
+    ImageIds others;
+    bool others_hold_gpu_data = false;
+    ForEachImageInRegion(address, size, [&](ImageId other_id, Image& other) {
+        if (other_id != image_id) {
+            others.push_back(other_id);
+            others_hold_gpu_data |= True(other.flags & ImageFlagBits::GpuModified);
+        }
+    });
+    if (others_hold_gpu_data) {
+        return false;
+    }
+
+    // The guest bytes first (the shader leaves the padding as it finds it), then the image.
+    // CopySparseMemory rebuilds homed pages (BB_TEX_HOME) before reading them.
+    const auto host = runtime.GetStagingPool().Request(
+        size, MemoryType::HostCached, std::max<u64>(instance.StorageMinAlignment(), 16));
+    if (!host.mapped) {
+        return false;
+    }
+    buffer_cache.InvalidateMemory(address, size, true);
+    memory->CopySparseMemory(address, host.mapped, size);
+    host.Flush();
+
+    boost::container::small_vector<vk::BufferImageCopy, 14> copies;
+    for (u32 level = 0; level < levels; ++level) {
+        const auto& mip = info.mips_layout[level];
+        copies.push_back(vk::BufferImageCopy{
+            .bufferOffset = mip.offset,
+            .bufferRowLength = mip.pitch,
+            .bufferImageHeight = mip.height,
+            .imageSubresource{vk::ImageAspectFlagBits::eColor, level, 0, layers},
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {std::min(mip.pitch, std::max(info.size.width >> level, 1u)),
+                            std::min(mip.height, std::max(info.size.height >> level, 1u)), 1},
+        });
+    }
+    scheduler.EndRendering();
+    tile_manager.TileImage(image, copies, host.buffer, host.offset, std::nullopt,
+                           /*extent_only=*/true);
+    runtime.FlushBarriers();
+    // Waited for here: the image still watches its pages until the store has landed (a store
+    // after FreeImage would land over whatever the game put there meanwhile).
+    scheduler.Finish();
+    host.Invalidate();
+    BbFreeCheck::Check(address, size, host.mapped, BbFreeCheck::ImageDownload);
+    const bool stored = memory->TryWriteBacking(std::bit_cast<u8*>(watched.first),
+                                                host.mapped + (watched.first - address),
+                                                watched.second);
+    image.mip_hashes_current = false;
+    // Guest memory changed under the buffer cache's copies of it (nothing there is GPU-modified:
+    // checked above, so no readback).
+    buffer_cache.InvalidateMemory(address, size, true);
+    // The other images over the range read guest memory again at their next use.
+    for (const ImageId other_id : others) {
+        Image& other = slot_images[other_id];
+        other.flags |= ImageFlagBits::CpuDirty;
+        UntrackImage(other_id);
+    }
+    return stored;
+}
+
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     if (image.hash == 0) {
-        // Initialize hash
-        const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-        image.hash = XXH3_64bits(addr, image.info.guest_size);
+        // Initialize hash. Lantern Engine: from a copy read by CopySparseMemory (through the
+        // backing view where readbacks need it), the same bytes MaybeDirtyHash reads. This runs in
+        // the fault handlers with `mutex` held: a direct read of a GPU-written page of the image
+        // sent a guest thread to wait for the GPU command thread, which drains the draw
+        // recording thread first, which waited for `mutex`.
+        std::vector<u8> bytes(image.info.guest_size);
+        Core::Memory::Instance()->CopySparseMemory(image.info.guest_address, bytes.data(),
+                                                   bytes.size());
+        image.hash = GuestMemoryHash(bytes.data(), bytes.size());
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
@@ -226,6 +510,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
         const auto image_begin = image.info.guest_address;
         const auto image_end = image.info.guest_address + image.info.guest_size;
+        image.mip_hashes_current = false;
         if (image.Overlaps(addr, size)) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
@@ -325,8 +610,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         requested_info.props.has_stencil == cache_image.info.props.has_stencil;
     const bool bpp_match = requested_info.num_bits == cache_image.info.num_bits;
 
-    // If an image in the cache has less slices we need to expand it
-    bool recreate = cache_image.info.resources < requested_info.resources;
+    // If an image in the cache has less slices we need to expand it. Lantern Engine: decided
+    // from the guest subresource geometry (the lexicographic `resources <` is not containment).
+    bool recreate = !requested_info.ViewRejection(cache_image.info).empty();
 
     switch (binding) {
     case BindingType::Texture:
@@ -359,22 +645,49 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     }
 
     if (recreate) {
-        auto new_info = requested_info;
-        new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
-        new_info.UpdateSize();
+        // Lantern Engine: use a real covering allocation's layout. Combining independently larger
+        // mip/layer counts (a lexicographic max) or recomputing attachment padding can invent
+        // guest memory or shift later mips. The color-channel -> MS depth conversion has different
+        // samples/bpp but the same byte footprint; only those two fields are normalized for the
+        // geometry check.
+        auto source_layout = cache_image.info;
+        source_layout.num_bits = requested_info.num_bits;
+        source_layout.num_samples = requested_info.num_samples;
+        const bool request_covers = source_layout.ViewRejection(requested_info).empty();
+        const bool cache_covers = requested_info.ViewRejection(source_layout).empty();
+        if (!request_covers && !cache_covers) {
+            return {}; // incompatible guest subresource layouts: no conversion
+        }
+        auto new_info = request_covers ? requested_info : source_layout;
+        new_info.pixel_format = requested_info.pixel_format;
+        new_info.props.is_depth = requested_info.props.is_depth;
+        new_info.props.has_stencil = requested_info.props.has_stencil;
+        new_info.meta_info = requested_info.meta_info;
+        new_info.stencil_addr = requested_info.stencil_addr;
+        new_info.stencil_size = requested_info.stencil_size;
         const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
         RegisterImage(new_image_id);
 
+        // Lantern Engine: SlotVector insertion may relocate images: the source is taken again
+        // after the allocation (the reference from before could dangle).
+        auto& source_image = slot_images[cache_image_id];
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
-        new_image.usage = cache_image.usage;
+        new_image.usage = source_image.usage;
         new_image.flags &= ~ImageFlagBits::Dirty;
+        RefreshImage(source_image);
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
-        runtime.CopyColorAndDepth(&cache_image, &new_image);
+        runtime.CopyColorAndDepth(&source_image, &new_image);
 
+        // Keep bound attachments valid until the renderer notices the replacement.
+        if (source_image.binding.is_bound || source_image.binding.is_target) {
+            source_image.binding.needs_rebind = 1u;
+        }
+        new_image.binding.is_target = source_image.binding.is_target;
         // Free the cache image.
         FreeImage(cache_image_id);
+        TrackImage(new_image_id);
         return new_image_id;
     }
 
@@ -387,8 +700,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                                                            ImageId cache_image_id,
                                                            ImageId merged_image_id) {
     auto& cache_image = slot_images[cache_image_id];
+    // Lantern Engine: an image freed earlier in this search, or a stencil/depth association
+    // record (undefined format), is not a candidate.
+    if (cache_image_id == merged_image_id || False(cache_image.flags & ImageFlagBits::Registered) ||
+        cache_image.info.pixel_format == vk::Format::eUndefined) {
+        return {merged_image_id, -1, -1};
+    }
+    // Lantern Engine: a rejected candidate is retired only while cold, unbound and not written
+    // by the GPU (normal GC can write those back): a rejection must not lose GPU data.
     const bool safe_to_delete =
-        scheduler.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval;
+        scheduler.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval &&
+        !cache_image.binding.is_bound && !cache_image.binding.is_target &&
+        False(cache_image.flags & ImageFlagBits::GpuModified);
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
@@ -566,7 +889,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                   merged_image_id.index, static_cast<int>(binding), scheduler.CurrentTick(),
                   scheduler.CurrentTick() - cache_image.tick_accessed_last);
 
-        UNREACHABLE_MSG("Encountered unresolvable image overlap with equal memory address.");
+        // Lantern Engine: no longer fatal (UNREACHABLE): the request gets an image of its own.
+        // The cached one is kept (or retired while cold and unwritten).
+        if (safe_to_delete) {
+            FreeImage(cache_image_id);
+        }
+        return {merged_image_id, -1, -1};
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.
@@ -584,29 +912,34 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         return {{}, -1, -1};
     } else {
-        // Left overlap, the image from cache is a possible subresource of the image requested
-        if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
-            if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
-                // We have a larger image created and a separate one, representing a subres of it
-                // bound as render target. In this case we need to rebind render target.
-                if (cache_image.binding.is_target) {
-                    cache_image.binding.needs_rebind = 1u;
-                    if (merged_image_id) {
-                        GetImage(merged_image_id).binding.is_target = 1u;
-                    }
-
-                    FreeImage(cache_image_id);
-                    return {merged_image_id, -1, -1};
-                }
-
-                // We need to have a larger, already allocated image to copy this one into
-                if (merged_image_id) {
-                    auto& merged_image = slot_images[merged_image_id];
-                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
-                    FreeImage(cache_image_id);
-                }
-            }
+        // Left overlap, the image from cache is a possible subresource of the image requested.
+        // Lantern Engine: the cached mip/array slice (a bound render target too) is copied into
+        // the larger image before it is retired; the old code freed a bound target before any
+        // larger image or copy existed, and lost a child's GPU data when no larger image had been
+        // made yet.
+        const int mip = cache_image.info.MipOf(image_info);
+        const int slice = mip >= 0 ? cache_image.info.SliceOf(image_info, mip) : -1;
+        if (mip < 0 || slice < 0 ||
+            !cache_image.info.ViewRejection(image_info, {u32(mip), u32(slice)}).empty() ||
+            !IsVulkanFormatCompatible(image_info.pixel_format, cache_image.info.pixel_format)) {
+            return {merged_image_id, -1, -1}; // not a covered child: a chance overlap, kept
         }
+        if (!merged_image_id) {
+            merged_image_id = slot_images.insert(instance, runtime, slot_image_views, image_info);
+            RegisterImage(merged_image_id);
+            RefreshImage(slot_images[merged_image_id]);
+        }
+        // Inserting the parent may relocate SlotVector storage.
+        auto& source = slot_images[cache_image_id];
+        auto& merged = slot_images[merged_image_id];
+        RefreshImage(source);
+        runtime.CopyMip(&source, &merged, mip, slice);
+        if (source.binding.is_bound || source.binding.is_target) {
+            source.binding.needs_rebind = 1u;
+        }
+        merged.binding.is_target |= source.binding.is_target;
+        FreeImage(cache_image_id);
+        TrackImage(merged_image_id);
     }
 
     return {merged_image_id, -1, -1};
@@ -620,7 +953,10 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
+    // Lantern Engine: the source is brought up to date before it is copied.
+    RefreshImage(src_image);
     runtime.CopyImage(&src_image, &new_image);
+    new_image.binding.is_target = src_image.binding.is_target;
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -713,8 +1049,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     auto& cached = find_image_cache[key_hash % find_image_cache.size()];
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
+    // Lantern Engine: the slot must still be allocated (a freed slot was returned), and the image
+    // must still cover the request's levels and layers with the same guest layout.
     const auto still_exact = [&] {
-        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id) {
+        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id ||
+            !slot_images.is_allocated(cached.image_id)) {
             return false;
         }
         const Image& image = slot_images[cached.image_id];
@@ -722,7 +1061,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.guest_info.guest_address == info.guest_address &&
                image.guest_info.guest_size == info.guest_size &&
                image.guest_info.size == info.size &&
-               image.guest_info.pixel_format == info.pixel_format;
+               image.guest_info.pixel_format == info.pixel_format &&
+               image.guest_info.type == info.type &&
+               image.guest_info.resources.Contains(info.resources) &&
+               image.guest_info.LayoutKey() == info.LayoutKey();
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
@@ -730,15 +1072,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
+        cached.layout_key == info.LayoutKey() &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
+        // Lantern Engine: the subresource's location adds to the view's own base (a memo hit
+        // overwrote it).
         if (cached.view_mip > 0) {
-            desc.view_info.range.base.level = cached.view_mip;
+            desc.view_info.range.base.level += cached.view_mip;
         }
         if (cached.view_slice > 0) {
-            desc.view_info.range.base.layer = cached.view_slice;
+            desc.view_info.range.base.layer += cached.view_slice;
         }
         AdjustView(image, desc.view_info);
         return cached.image_id;
@@ -843,12 +1188,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     image.tick_accessed_last = scheduler.CurrentTick();
     TouchImage(image);
 
-    // If the image requested is a subresource of the image from cache record its location.
+    // If the image requested is a subresource of the image from cache record its location
+    // (added to the view's own base: Lantern Engine).
     if (view_mip > 0) {
-        desc.view_info.range.base.level = view_mip;
+        desc.view_info.range.base.level += view_mip;
     }
     if (view_slice > 0) {
-        desc.view_info.range.base.layer = view_slice;
+        desc.view_info.range.base.layer += view_slice;
     }
     AdjustView(image, desc.view_info);
 
@@ -862,6 +1208,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .binding = desc.type,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
+        .layout_key = info.LayoutKey(),
         .generation = registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
         .view_mip = view_mip,
@@ -1076,16 +1423,9 @@ void TextureCache::RefreshImage(Image& image) {
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
         // The image size should be less than page size to be considered MaybeCpuDirty
-        // So this calculation should be very uncommon and reasonably fast
-        // For now we'll just check up to 64 first pixels
-        const auto addr = std::bit_cast<u8*>(image.info.guest_address);
-        const u32 w = std::min(image.info.size.width, u32(8));
-        const u32 h = std::min(image.info.size.height, u32(8));
-
-        const u32 s_w = image.info.props.is_block ? Common::DivCeil(w, 4u) : w;
-        const u32 s_h = image.info.props.is_block ? Common::DivCeil(h, 4u) : h;
-        const u32 size = s_w * s_h * (image.info.num_bits / 8);
-        const u64 hash = XXH3_64bits(addr, size);
+        // So this calculation should be very uncommon and reasonably fast.
+        // Lantern Engine: the same range as MarkAsMaybeDirty hashed (the whole image).
+        const u64 hash = MaybeDirtyHash(image);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;
             return;
@@ -1093,10 +1433,19 @@ void TextureCache::RefreshImage(Image& image) {
         image.hash = hash;
     }
 
+    const u32 entry_flags = u32(image.flags);
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
+    // Lantern Engine: a GPU-dirty refresh uploads the buffer cache's data, and the guest memory
+    // the mip hashes record is unchanged unless something wrote it since they were taken (which
+    // clears mip_hashes_current): they are kept instead of hashing it again. The game's compute
+    // copy of the depth buffer into a 1080p R32F image made that ~1 ms of every frame on the draw
+    // recording thread.
+    constexpr u32 CpuDirtyBits = u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::CpuDirty);
+    const bool keep_hashes = is_gpu_dirty && image.mip_hashes_current &&
+                             (entry_flags & CpuDirtyBits) == 0 && KeepMipHashes();
     static const bool sync_log = std::getenv("BB_IMAGE_SYNC_LOG") != nullptr;
     if (sync_log && is_gpu_dirty) {
         static std::atomic<u32> printed{0};
@@ -1155,15 +1504,18 @@ void TextureCache::RefreshImage(Image& image) {
         // is GpuDirty): else the first refresh after the GPU wrote it (a CPU write elsewhere in
         // its page) found no hash and uploaded unchanged memory over the GPU's data. The character
         // creator's exposure (1x1, written by a compute shader) went to 0: no character (upstream
-        // bloodborne_pc #178).
-        if (is_gpu_modified) {
-            const u8* addr = std::bit_cast<u8*>(image.info.guest_address);
-            const u64 hash = XXH3_64bits(addr + mip_offset, mip_size);
-            if (!is_gpu_dirty && image.mip_hashes[m] == hash) {
-                continue;
-            }
-            image.mip_hashes[m] = hash;
+        // bloodborne_pc #178). Lantern Engine: every upload records the guest memory it saw, not
+        // only uploads of images the GPU had already written: a plain texture the GPU writes
+        // later had no reference either.
+        const u8* mip_addr = std::bit_cast<u8*>(image.info.guest_address) + mip_offset;
+        u64 mip_hash = image.mip_hashes[m];
+        if (!keep_hashes) {
+            mip_hash = GuestMemoryHash(mip_addr, mip_size);
         }
+        if (is_gpu_modified && !is_gpu_dirty && image.mip_hashes[m] == mip_hash) {
+            continue;
+        }
+        image.mip_hashes[m] = mip_hash;
 
         const u32 extent_width = mip_pitch ? std::min(mip_pitch, width) : width;
         const u32 extent_height = mip_height ? std::min(mip_height, height) : height;
@@ -1181,6 +1533,10 @@ void TextureCache::RefreshImage(Image& image) {
             .imageExtent = {extent_width, extent_height, depth},
         });
     }
+
+    // Only a tracked image hears of the writes that would outdate them.
+    image.mip_hashes_current =
+        image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end;
 
     WatchImage(image, image_copies.empty() ? "refresh: nothing to copy" : "refresh: uploading");
     if (image_copies.empty()) {
@@ -1354,6 +1710,7 @@ void TextureCache::TrackImageTail(ImageId image_id) {
 
 void TextureCache::UntrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false; // writes go unseen until it is tracked again
     if (!image.IsTracked()) {
         return;
     }
@@ -1368,6 +1725,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false;
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
         return;
@@ -1386,6 +1744,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
+    image.mip_hashes_current = false;
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
         return;
@@ -1485,12 +1844,32 @@ void TextureCache::GarbageCollectImages() {
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
+    bool last_resort = false;
     u64 below_tick = 0;
     size_t num_deletions = 0;
     u32 visited = 0;
+    // Lantern Engine: GPU-written tiled images are stored into guest memory (StoreTiledImage)
+    // and freed under pressure (StoreTiledImages()). An image that could not be stored waits 60
+    // ticks before the next try, twice as long after each further failure (up to 1920): one that
+    // failed by chance comes back soon, one that never fits stops costing GPU waits.
+    const bool store_tiled = StoreTiledImages();
+    size_t stores = 0;
+    // Lantern Engine (GPU hang guard): the submission tick GcRecentFrames() passes ago; images
+    // accessed at or after it are in use. 0: the guard is off. Until that many passes have
+    // happened, every image counts as recent.
+    const u64 recent_frames = GcRecentFrames();
+    const u64 recent_tick =
+        recent_frames == 0
+            ? 0
+            : (gc_tick >= recent_frames
+                   ? std::max<u64>(sched_tick_at_gc[(gc_tick - recent_frames) %
+                                                    sched_tick_at_gc.size()],
+                                   1)
+                   : ~0ull);
 
     // emergency: over the critical mark after evicting what was unused for a second.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
+        last_resort = emergency;
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
         const u64 ticks_to_destroy = std::min<u64>(aggresive ? 160 : pressured ? 80 : 16, gc_tick);
@@ -1517,19 +1896,63 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        // Lantern Engine (GPU hang guard): in use in the last passes (GcRecentFrames), or by GPU
+        // work not finished yet: kept, whatever its LRU age says.
+        const bool in_flight = !scheduler.IsFree(image.tick_accessed_last);
+        if (in_flight || (!last_resort && recent_tick != 0 &&
+                          image.tick_accessed_last >= recent_tick)) {
+            lru_cache.Touch(image.lru_id, gc_tick);
+            BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
+            ++gc_recent_kept;
+            return false;
+        }
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         // bbport: images that cannot go now (GPU-written: their contents exist only here, and
-        // tiled ones cannot be written back at all) neither use up the deletions nor stay first
-        // in line. The oldest ten being such render targets stopped the collector for good, and
-        // VRAM grew with every area visited up to the pressure mark (~10 GB on 16 GB).
-        if ((tiled && download) || (download && !pressured)) {
+        // tiled ones only through a store that succeeded) neither use up the deletions nor stay
+        // first in line. The oldest ten being such render targets stopped the collector for good,
+        // and VRAM grew with every area visited up to the pressure mark (~10 GB on 16 GB).
+        const auto keep = [&] {
             lru_cache.Touch(image.lru_id, gc_tick);
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
+        };
+        if (download && !pressured) {
+            return keep();
+        }
+        bool written_back = false;
+        if (tiled && download) {
+            // Lantern Engine: freed only once its contents are in guest memory, tiled.
+            if (!store_tiled || gc_tick < image.store_retry_tick) {
+                return keep();
+            }
+            const u64 guest_size = image.info.guest_size;
+            const u64 watched_size =
+                WatchedPart(image, image.info.guest_address, guest_size, nullptr).second;
+            const bool partial = watched_size != 0 && watched_size != guest_size;
+            const bool critical = total_used_memory >= critical_gc_memory;
+            if (partial && !critical) {
+                return keep();
+            }
+            if (stores >= MaxStoresPerPass()) {
+                return false; // each waits for the GPU: the next pass, still first in line
+            }
+            ++stores;
+            if (!StoreTiledImage(image_id, partial && critical)) {
+                image.store_retry_tick = gc_tick + (u64{60} << std::min<u8>(image.store_failures, 5));
+                image.store_failures = static_cast<u8>(std::min(image.store_failures + 1, 255));
+                return keep();
+            }
+            if (partial) {
+                WatchedPart(image, image.info.guest_address, guest_size,
+                            "stored back without them at critical memory pressure");
+            }
+            image.store_failures = 0;
+            written_back = true;
+            ++gc_tiled_written;
         }
         --num_deletions;
-        if (download) {
+        if (download && !written_back) {
             // bbport: synchronously, while the image still protects its pages. A deferred
             // write-back landed after FreeImage had unprotected them, over whatever the game
             // had meanwhile stored there (e.g. its heap after unloading an area).
@@ -1568,17 +1991,19 @@ void TextureCache::GarbageCollectImages() {
         lru_cache.ForEachItemBelow(below_tick, clean_up);
     }
     // bbport: evictions under memory pressure, at most every 5 s (BB_FRAME_STATS or not).
-    if (pressured || gc_downloads != 0) {
+    if (pressured || gc_downloads != 0 || gc_tiled_written != 0) {
         const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
-                        "%llu images evicted, %llu written back since the last report\n",
+                        "%llu images evicted, %llu written back, %llu tiled stored, %llu kept as "
+                        "in use since the last report\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
-                        (unsigned long long)gc_evictions, (unsigned long long)gc_downloads);
+                        (unsigned long long)gc_evictions, (unsigned long long)gc_downloads,
+                        (unsigned long long)gc_tiled_written, (unsigned long long)gc_recent_kept);
             gc_report_time = now;
-            gc_evictions = gc_downloads = 0;
+            gc_evictions = gc_downloads = gc_tiled_written = gc_recent_kept = 0;
         }
     }
 }
@@ -1635,6 +2060,10 @@ void TextureCache::RunGarbageCollector() {
     SCOPE_EXIT {
         ++gc_tick;
     };
+    // Lantern Engine (GPU hang guard): this pass's submission tick (GcRecentFrames), and the
+    // images deleted long enough ago (ImageFreeDelayFrames).
+    sched_tick_at_gc[gc_tick % sched_tick_at_gc.size()] = scheduler.CurrentTick();
+    FlushImageGraveyard();
 
     GarbageCollectImages();
     GarbageCollectSamplers();
@@ -1672,7 +2101,32 @@ void TextureCache::DeleteImage(ImageId image_id) {
             download_images.erase(image_id);
         }
     }
+    // Lantern Engine: its scene proxies are released at the next SceneTargets::Get.
+    if (image.scene_proxy && runtime.scene_targets) {
+        runtime.scene_targets->Forget(image.image_uid);
+    }
 
+    // Lantern Engine (GPU hang guard): kept for ImageFreeDelayFrames() passes first
+    // (FlushImageGraveyard).
+    if (ImageFreeDelayFrames() != 0) {
+        std::scoped_lock lk{graveyard_mutex};
+        image_graveyard.push_back({gc_tick, image_id});
+        return;
+    }
+    ReclaimImage(image_id);
+}
+
+void TextureCache::FlushImageGraveyard() {
+    const u64 delay = ImageFreeDelayFrames();
+    std::scoped_lock lk{graveyard_mutex};
+    while (!image_graveyard.empty() && image_graveyard.front().gc_tick + delay <= gc_tick) {
+        // Deferred again: freed once the GPU has finished everything recorded until now.
+        ReclaimImage(image_graveyard.front().image_id);
+        image_graveyard.pop_front();
+    }
+}
+
+void TextureCache::ReclaimImage(ImageId image_id) {
     // Reclaim image and any image views it references.
     scheduler.DeferOperation([this, image_id] {
         Image& image = slot_images[image_id];

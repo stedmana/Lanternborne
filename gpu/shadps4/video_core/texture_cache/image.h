@@ -163,6 +163,10 @@ public:
     /// bbport: gc tick of the last LRU touch; skips the LRU list (a cache miss) when current.
     mutable u64 lru_touched_tick = ~0ULL;
     u64 tick_accessed_last{};
+    /// Lantern Engine (StoreTiledImage): the collector does not try storing this image again
+    /// before this gc tick; each failure doubles the wait (store_failures).
+    u64 store_retry_tick = 0;
+    u8 store_failures = 0;
     /// bbport: scheduler tick of the last binding that lets the GPU write it (render or depth target,
     /// storage image); 0 never.
     u64 gpu_write_tick{};
@@ -213,6 +217,10 @@ public:
     };
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};
+    /// Lantern Engine: mip_hashes still describe guest memory. Set when RefreshImage has hashed
+    /// every mip of a fully tracked image; cleared by whatever may write that memory unseen
+    /// afterwards (an invalidation over its pages, untracking, a download into it).
+    bool mip_hashes_current = false;
     u64 lru_id{};
     u64 hash{};
 

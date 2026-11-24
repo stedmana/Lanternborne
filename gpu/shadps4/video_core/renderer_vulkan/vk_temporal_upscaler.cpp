@@ -160,6 +160,63 @@ void PrintIssues(const char* what, u64 issues) {
     std::printf("\n");
 }
 
+/// Lantern Engine (GitHub issue 43): with sub-pixel jitter, the game's full-screen passes leave
+/// the scene's last row and column brighter in some phases (a shimmering line at the right and
+/// bottom edges once upscaled). The row and column before them are copied over them before the
+/// upscaler reads the scene: one edge pixel, and jitter keeps its full detail. The image is in
+/// General layout; callers end the render pass first (scheduler.EndRendering), so the copies run
+/// outside one. BB_SCENE_EDGE_CLAMP=0: off.
+void ClampSceneEdges(Scheduler& scheduler, vk::Image image, u32 width, u32 height) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SCENE_EDGE_CLAMP");
+        return !(env && env[0] == '0');
+    }();
+    if (!on || width < 2 || height < 2) {
+        return;
+    }
+    scheduler.EndRendering();
+    scheduler.Record([image, width, height](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 before{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+        const vk::ImageSubresourceLayers layers{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        const vk::ImageCopy row{
+            .srcSubresource = layers,
+            .srcOffset = {0, s32(height - 2), 0},
+            .dstSubresource = layers,
+            .dstOffset = {0, s32(height - 1), 0},
+            .extent = {width, 1, 1},
+        };
+        cmdbuf.copyImage(image, vk::ImageLayout::eGeneral, image, vk::ImageLayout::eGeneral, row);
+        const vk::MemoryBarrier2 between{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &between});
+        const vk::ImageCopy column{
+            .srcSubresource = layers,
+            .srcOffset = {s32(width - 2), 0, 0},
+            .dstSubresource = layers,
+            .dstOffset = {s32(width - 1), 0, 0},
+            .extent = {1, height, 1},
+        };
+        cmdbuf.copyImage(image, vk::ImageLayout::eGeneral, image, vk::ImageLayout::eGeneral, column);
+        const vk::MemoryBarrier2 after{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        };
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    });
+}
+
 } // namespace
 
 void DumpFinalFrameIfDue(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
@@ -421,6 +478,7 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_upscaler = upscaler;
     last_active = active;
     last_jitter = jitter_on;
+    NoteResolvedFrame(active);
     dispatched_last_frame = false;
 
     // Diagnostics BB_UI_TRACE=1: the draws of frames that ended without the output-size UI
@@ -445,8 +503,9 @@ bool TemporalUpscaler::OnFrameStart() {
     snapshot_taken = false;
     opaque_valid = false;
     mask_ready = false;
-    // Halton(2, 3); the menu or toggle 1 << 25 disables it.
-    if (!jitter_on) {
+    // Halton(2, 3); the menu or toggle 1 << 25 disables it. Lantern Engine: also off while the
+    // upscaler has not run for kUnresolvedFramesBeforeNative frames (UpscalerSkips).
+    if (!jitter_on || !UpscalerSkips::TemporalInputs(unresolved_frames)) {
         jitter = {};
         return changed;
     }
@@ -459,12 +518,55 @@ bool TemporalUpscaler::OnFrameStart() {
     return changed;
 }
 
+void TemporalUpscaler::NoteResolvedFrame(bool active) {
+    const bool resolved = dispatched_last_frame;
+    const auto path = resolved ? UpscalerSkips::Path::Upscaled : frame_path;
+    const auto reason = resolved ? UpscalerSkips::Reason::Upscaled : frame_reason;
+    frame_path = UpscalerSkips::Path::None;
+    frame_reason = UpscalerSkips::Reason::NoUiDraw;
+    const u32 before = unresolved_frames;
+    unresolved_frames = UpscalerSkips::NextUnresolved(unresolved_frames, resolved);
+    if (!active) {
+        return;
+    }
+    // Lantern reports this once per load end (BbEngine::Loading); Android has no loading-screen
+    // flag in this layer, so the frame count alone decides, reported at most a few times.
+    if (before + 1 == UpscalerSkips::kUnresolvedFramesBeforeNative &&
+        unresolved_frames == UpscalerSkips::kUnresolvedFramesBeforeNative) {
+        static u32 told = 0;
+        if (told++ < 8) {
+            std::printf("Upscaler: %s has not run for %u frames (%s, %s); scene LOD bias 0 and no "
+                        "jitter until it runs\n",
+                        BbSettings::UpscalerName(applied_upscaler),
+                        UpscalerSkips::kUnresolvedFramesBeforeNative,
+                        path == UpscalerSkips::Path::Copy ? "copy" : "none",
+                        UpscalerSkips::ReasonName(reason));
+        }
+    }
+    if (!BbStats::enabled) {
+        return;
+    }
+    path_window.Add(path, reason);
+    if (const auto now = std::chrono::steady_clock::now();
+        now - path_window_start >= std::chrono::seconds(5)) {
+        std::printf("Upscaler frames: %s\n",
+                    UpscalerSkips::Describe(BbSettings::UpscalerName(applied_upscaler), path_window)
+                        .c_str());
+        path_window = {};
+        path_window_start = now;
+    }
+}
+
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
     if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
         return;
     }
     done_this_frame = true;
-    if (!scene_color || !camera_motion.Ready() || !Active()) {
+    // Lantern Engine: a frame with several G-buffer passes (not a water reflection) is a menu's
+    // 3D preview (character creation): its "scene" is one of the previews, and accumulating it
+    // into the history held the hunter's old hair and parts on screen after changes. Not
+    // anti-aliased; the history starts again after it.
+    if (!scene_color || !camera_motion.Ready() || !Active() || camera_motion.PreviewFrame()) {
         reset = true;
         return;
     }
@@ -632,6 +734,9 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     taa_next = 0;
     CreatePipelines();
     opaque_valid = false;
+    // Lantern Engine: a mask made earlier in this frame was in the image just replaced: the new
+    // one is unwritten (undefined layout) and must not be read as this frame's reactive mask.
+    mask_ready = false;
     reset = true;
     resources_ready = true;
     resources_fsr4 = use_fsr4;
@@ -1197,16 +1302,21 @@ void TemporalUpscaler::Run() {
     runtime.FlushBarriers();
     vk::Image input_color = color.GetImage(), input_depth = depth.GetImage();
     vk::ImageView input_color_view = color_view, input_depth_view = depth_view;
+    bool color_storage = true; // Lantern Engine: the NaN/Inf scrub writes the colour (F44)
     if (reduced) {
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
         const auto c = scene_targets.Read(scene_color, ci);
+        color_storage = bool(c.usage & vk::ImageUsageFlagBits::eStorage);
         ci.format = depth.info.pixel_format;
         const auto d = scene_targets.Read(camera_motion.Depth(), ci);
         input_color = c.image;
         input_depth = d.image;
         input_color_view = c.view;
         input_depth_view = d.view;
+    }
+    if (jitter[0] != 0.0f || jitter[1] != 0.0f) {
+        ClampSceneEdges(scheduler, input_color, w, h);
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "TAA"};
@@ -1236,7 +1346,8 @@ void TemporalUpscaler::Run() {
     own_barrier(vk::Image(output_image), vk::ImageLayout::eUndefined, all,
                 vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);
 
-    camera_motion.RecordMotion(input_depth_view, *motion_view, w, h);
+    camera_motion.RecordMotion(input_depth_view, *motion_view, w, h,
+                               color_storage ? input_color_view : vk::ImageView{});
     own_barrier(vk::Image(motion_image), vk::ImageLayout::eGeneral,
                 vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
                 vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
@@ -1474,6 +1585,8 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
+    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips).
+    if (!UpscalerSkips::TemporalInputs(unresolved_frames)) return 0.0f;
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
@@ -1530,7 +1643,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
     }
     const auto& image = texture_cache.GetImage(color);
     const bool movie = vs_hash == ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||
-                       (scaled_session && native_viewport);
+                       (scaled_session && native_viewport &&
+                        !UiComposition::SceneHasUiViewportSize(render_width, render_height));
     if (ui_trace_on && ui_trace.size() < 1500) {
         ui_trace += fmt::format(" [vs {:x} {}x{} fmt {} movie {} display {}]", vs_hash,
                                 image.info.size.width, image.info.size.height,
@@ -1542,9 +1656,18 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
          image.info.pixel_format == vk::Format::eR8G8B8A8Srgb) &&
         RenderTarget(image.info.size.width, image.info.size.height) &&
         !FrameCapture::IsDisplayBuffer(image.info.guest_address);
-    switch (UiComposition::Choose(Scaled(), ui_draw,
-                                  camera_motion.Ready() && ldr_target == color,
-                                  Active() && !failed)) {
+    const bool temporal_ready = Active() && !failed;
+    const auto background = UiComposition::Choose(
+        Scaled(), ui_draw, camera_motion.Ready() && ldr_target == color, temporal_ready);
+    if (background != UiComposition::Background::None) {
+        // Lantern Engine: why this frame is not upscaled, if it is not (NoteResolvedFrame).
+        frame_path = UpscalerSkips::Path::Copy;
+        frame_reason = background == UiComposition::Background::Temporal
+                           ? UpscalerSkips::Reason::NotDispatched
+                           : UpscalerSkips::CopyReason(temporal_ready, bool(ldr_target),
+                                                       ldr_target == color, camera_motion.Ready());
+    }
+    switch (background) {
     case UiComposition::Background::None:
         return;
     case UiComposition::Background::Temporal:
@@ -1784,12 +1907,19 @@ void TemporalUpscaler::RunScaled() {
                        [label] { return std::string{label}; });
     }
     auto& color = texture_cache.GetImage(ldr_target);
-    auto& depth = texture_cache.GetImage(camera_motion.Depth());
     // The scene fills the top-left w x h of its targets (iw x ih, aligned by the game).
     const u32 iw = color.info.size.width, ih = color.info.size.height;
+    // Lantern Engine: motion vectors use the G-buffer pass whose depth matches the frame size
+    // (a water reflection's pass may come last).
+    if (const auto& last = texture_cache.GetImage(camera_motion.Depth());
+        last.info.size.width != iw || last.info.size.height != ih) {
+        camera_motion.RepickDepth(iw, ih);
+    }
+    auto& depth = texture_cache.GetImage(camera_motion.Depth());
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
     if (depth.info.size.width != iw || depth.info.size.height != ih || w > ow || h > oh) {
+        frame_reason = UpscalerSkips::Reason::SizeMismatch;
         return;
     }
     if (!EnsureResources(w, h, ow, oh, false)) {
@@ -1852,6 +1982,9 @@ void TemporalUpscaler::RunScaled() {
     const auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
                               vk::AccessFlagBits2::eColorAttachmentWrite;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+    if (jitter[0] != 0.0f || jitter[1] != 0.0f) {
+        ClampSceneEdges(scheduler, color_image, source_width, source_height);
+    }
     // The previous frame's display pass read it: all commands before.
     barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral, all, rw);

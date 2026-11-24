@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_toggles.h"
+#include <atomic>
+#include <cstdio>
+#include <mutex>
 #include <ranges>
+#include <tuple>
+#include <unordered_map>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -18,6 +23,31 @@ namespace VideoCore {
 using namespace Vulkan;
 
 Common::IncrementalIdProvider<u64> Image::global_image_uid{};
+
+/// Lantern Engine: the driver's answer for a format, type, usage and flags never changes, and an
+/// area load creates hundreds of images of a few kinds: asked once per kind instead of once per
+/// image.
+static vk::ResultValue<vk::ImageFormatProperties2> ImageFormatProperties(
+    const Vulkan::Instance& instance, const vk::PhysicalDeviceImageFormatInfo2& format_info) {
+    using Key = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const {
+            return std::hash<u64>{}((u64(std::get<0>(k)) << 40) ^ (u64(std::get<1>(k)) << 36) ^
+                                    (u64(std::get<2>(k)) << 18) ^ u64(std::get<3>(k)));
+        }
+    };
+    static std::mutex mutex;
+    static std::unordered_map<Key, vk::ResultValue<vk::ImageFormatProperties2>, KeyHash> cache;
+    const Key key{VkFormat(format_info.format), VkImageType(format_info.type),
+                  VkImageUsageFlags(format_info.usage), VkImageCreateFlags(format_info.flags)};
+    std::scoped_lock lock{mutex};
+    if (const auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    const auto result = instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    cache.emplace(key, result);
+    return result;
+}
 
 static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance& instance,
                                            const ImageInfo& info) {
@@ -180,8 +210,19 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         .usage = usage_flags,
         .flags = flags,
     };
-    const auto image_format_properties =
-        instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    auto image_format_properties = ImageFormatProperties(instance, format_info);
+    // Lantern Engine: a BC image with storage usage the driver rejects (Turnip exposes BC formats
+    // without storage support) falls back to a sampled-only image.
+    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported &&
+        info.props.is_block && (usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        vk::PhysicalDeviceImageFormatInfo2 sampled_info = format_info;
+        sampled_info.usage &= ~vk::ImageUsageFlagBits::eStorage;
+        auto sampled = ImageFormatProperties(instance, sampled_info);
+        if (sampled.result == vk::Result::eSuccess) {
+            usage_flags = sampled_info.usage;
+            image_format_properties = sampled;
+        }
+    }
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),
@@ -213,11 +254,15 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
     backing->image.Create(image_ci);
 
-    Vulkan::SetObjectName(instance.GetDevice(), GetImage(),
-                          "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
-                          info.size.height, info.size.depth, AmdGpu::NameOf(info.tile_mode),
-                          vk::to_string(info.pixel_format), info.guest_address, info.guest_size,
-                          info.resources.layers, info.resources.levels, info.num_samples);
+    // Lantern Engine: the name is formatted only when debug utils is loaded.
+    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDebugUtilsObjectNameEXT) {
+        Vulkan::SetObjectName(instance.GetDevice(), GetImage(),
+                              "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
+                              info.size.height, info.size.depth, AmdGpu::NameOf(info.tile_mode),
+                              vk::to_string(info.pixel_format), info.guest_address,
+                              info.guest_size, info.resources.layers, info.resources.levels,
+                              info.num_samples);
+    }
 }
 
 Image::~Image() = default;
@@ -278,7 +323,19 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                 // NOTE: these loops may produce a lot of small barriers.
                 // If this becomes a problem, we can optimize it by merging adjacent barriers.
                 const auto subres_idx = mip * info.resources.layers + layer;
-                ASSERT(subres_idx < subresource_states.size());
+                // Lantern Engine: a range past the image's own mips or layers (a view of more than
+                // the cached image has; a Chalice Dungeon crash) stopped the engine here. Those
+                // subresources do not exist: nothing to transition.
+                if (mip >= info.resources.levels || layer >= info.resources.layers ||
+                    subres_idx >= subresource_states.size()) {
+                    static std::atomic<u32> said{0};
+                    if (said.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        std::printf("Texture cache: a transition of mip %u layer %u of an image "
+                                    "with %u mips and %u layers was left out\n",
+                                    mip, layer, info.resources.levels, info.resources.layers);
+                    }
+                    continue;
+                }
                 auto& state = subresource_states[subres_idx];
 
                 constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |

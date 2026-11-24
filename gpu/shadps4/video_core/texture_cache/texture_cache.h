@@ -436,6 +436,12 @@ private:
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
+    /// Lantern Engine: stores a GPU-written tiled image into guest memory, tiled (the collector,
+    /// BB_IMAGE_WRITEBACK_GC). `partial`: the pages it no longer watches are left out. False when
+    /// the image cannot be stored (the tiling shader cannot express it, or other GPU data lies in
+    /// its range); it is then kept.
+    bool StoreTiledImage(ImageId image_id, bool partial);
+
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
 
@@ -467,6 +473,14 @@ private:
 
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);
+
+    /// Lantern Engine (GPU hang guard): frees the image's Vulkan objects and slot once the GPU
+    /// is past the work recorded so far.
+    void ReclaimImage(ImageId image_id);
+
+    /// Lantern Engine (GPU hang guard): hands images deleted ImageFreeDelayFrames() collector
+    /// passes ago to ReclaimImage (RunGarbageCollector).
+    void FlushImageGraveyard();
 
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
@@ -574,6 +588,19 @@ private:
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
     u64 sampler_generation = 0; ///< bbport: samplers freed so far (SamplerGeneration)
+    /// Lantern Engine (GPU hang guard): scheduler.CurrentTick() at each of the last 64 collector
+    /// passes (by gc_tick).
+    std::array<u64, 64> sched_tick_at_gc{};
+    /// Lantern Engine (GPU hang guard): unregistered images whose Vulkan objects are kept for a
+    /// few more passes (DeleteImage, FlushImageGraveyard).
+    struct GraveImage {
+        u64 gc_tick;
+        ImageId image_id;
+    };
+    std::deque<GraveImage> image_graveyard;
+    std::mutex graveyard_mutex;
+    u64 gc_recent_kept = 0; ///< images kept because in use (pressure report)
+    u64 gc_tiled_written = 0; ///< tiled images stored by StoreTiledImage (pressure report)
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
@@ -591,6 +618,7 @@ private:
         BindingType binding{};
         u32 levels = 0;
         u32 layers = 0;
+        std::array<u32, 6> layout_key{}; ///< ImageInfo::LayoutKey of the request
         u64 generation = ~0ULL;
         ImageId image_id{};
         int view_mip = -1;
