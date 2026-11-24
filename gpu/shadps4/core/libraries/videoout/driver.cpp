@@ -24,8 +24,10 @@
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
 #include "bb_lsfg_state.h"
+#include "lantern_frame_clock.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
+#include "lantern_vblank_watch.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1259,12 +1261,35 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const auto slot_ready = [&](std::chrono::steady_clock::time_point now) {
         return precise ? flips.Ready(now) : now >= next_flip;
     };
+    // bbport: Lantern Engine's frame-start pacing (lantern_frame_clock.h; BB_FRAME_START_PACING=0
+    // turns it off): the flip grid {next slot, period, display refresh} for the game thread, which
+    // waits for its slot at the start of a frame (BbFrameRate::FrameStep) and steps by whole
+    // refreshes. The refresh is the app's (BB_DISPLAY_HZ) when the limit is a whole share of it,
+    // else 0 (no rounding to refreshes). No limit: no grid.
+    if (precise_pacing) {
+        LanternFrameClock::SetWaiter([](std::int64_t deadline) {
+            LanternPacing::WaitUntil(LanternPacing::Clock::time_point(std::chrono::nanoseconds(deadline)), true);
+        });
+    }
+    const auto publish_grid = [&] {
+        if (!frame_limit || !LanternFrameClock::Enabled()) {
+            LanternFrameClock::Clear();
+            return;
+        }
+        const double hz = LanternPacingLimit::DisplayHz();
+        const unsigned refreshes = LanternVblankWatch::LockRefreshes(hz, hz, frame_limit);
+        const auto anchor = precise ? flips.Slot() : next_flip;
+        LanternFrameClock::Publish(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(anchor.time_since_epoch()).count(),
+            frame_period.count(), refreshes ? std::int64_t(1e9 / hz) : 0);
+    };
     const auto slot_taken = [&](std::chrono::steady_clock::time_point now) {
         if (precise) {
             flips.Taken(now);
         } else {
             next_flip = next_slot(next_flip, now);
         }
+        publish_grid();
     };
     /// When a flip may be taken (precise: a sixteenth of a period before the slot).
     const auto slot_opens = [&] {
@@ -1284,7 +1309,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         frame_period = period_of(frame_limit);
         precise = frame_limit != 0 && precise_pacing;
         flips.SetPeriod(frame_period);
+        publish_grid();
     };
+    publish_grid();
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -1393,6 +1420,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         std::this_thread::sleep_until(tick_deadline);
     }
+    LanternFrameClock::Clear();
 }
 
 } // namespace Libraries::VideoOut

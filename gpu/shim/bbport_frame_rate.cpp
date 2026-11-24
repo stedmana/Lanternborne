@@ -29,6 +29,7 @@
 #include "bbport_hook_sites.h"
 #include "bbport_patch_notes.h"
 #include "bbport_toggles.h"
+#include "lantern_frame_clock.h"
 #include "../../src/guest_cpu.h"
 
 #include <sys/mman.h>
@@ -86,10 +87,42 @@ struct alignas(64) Live {
 Live* live = nullptr;
 bool cloth_hooked = false; ///< ClothStiffnessFactor replaces Havok's factor (the slot at 0x1167a80)
 
+// ---- Frame-start pacing (Lantern Engine, lantern_frame_clock.h; engine/frame_rate.cpp PaceFrameStart) ----
+/// Set by PatchImage when the hooks run the frame rate (off in the hook tests, which call FrameStep alone).
+bool frame_start = false;
+std::int64_t last_start = 0;  ///< the last paced frame start (steady ns), 0: none
+std::int64_t step_carry = 0;  ///< what the steps owe the real time, within one refresh
+
+/// The present thread's flip grid (VideoOutDriver::PresentThread): waits for this frame's slot on it
+/// and returns the frame's step, a whole number of display refreshes when the limit is a whole share
+/// of the refresh (the rest carried), the time between the starts otherwise. -1: not paced (no grid,
+/// no frame limit, or BB_FRAME_START_PACING=0); the game's measured frame time stands then.
+/// Lantern writes the game timer's stamp so that the game measures this step; here the step is
+/// what FrameStep gives the game (and what it writes back to the measured frame time).
+float PaceFrameStart() {
+    LanternFrameClock::Grid grid;
+    if (!frame_start || !LanternFrameClock::Live().load(std::memory_order_relaxed) || !LanternFrameClock::Current(grid)) {
+        last_start = 0;
+        return -1.0f;
+    }
+    const std::int64_t now = LanternFrameClock::SteadyNs();
+    const std::int64_t start = LanternFrameClock::NextStart(now, last_start, grid);
+    if (start > now) {
+        LanternFrameClock::WaitUntil(start);
+    }
+    const std::int64_t step = LanternFrameClock::Step(start, last_start, grid, step_carry);
+    last_start = start;
+    return float(double(step) / 1e9);
+}
+
 /// The pacer at the main loop's step (rdi: it): this frame's values. `frames` below is the frame's
 /// length in the game's 30 FPS frames: up to 30 * longest_frame (1.5 with a 20 FPS bound).
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
-    const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
+    float measured = *reinterpret_cast<const float*>(pacer + 0x264);
+    if (const float paced = PaceFrameStart(); paced > 0.0f) {
+        measured = paced;
+        std::memcpy(reinterpret_cast<void*>(pacer + 0x264), &measured, sizeof(measured));
+    }
     float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, longest_frame);
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
     // that fraction a frame, so frame-to-frame jitter of the measurement does not reach the
@@ -689,6 +722,12 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     }
     if (stub_page) mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
     unlocked = true;
+    // Lantern Engine's frame-start pacing: on whenever the present thread holds a frame limit (it
+    // publishes the grid then). BB_FRAME_START_PACING=0: off.
+    frame_start = true;
+    std::printf("Frame rate: frame-start pacing %s\n",
+                LanternFrameClock::Enabled() ? "on (with a frame limit; BB_FRAME_START_PACING=0 turns it off)"
+                                             : "off (BB_FRAME_START_PACING=0)");
     // The cloth's stiffness factor (a slot, slot mode only): per second instead of per frame.
     const char* cloth_why = "per frame (no native hook slots)";
     if (slot_mode && !(slot_test & 32)) cloth_hooked = HookClothStiffness(cloth_why);
