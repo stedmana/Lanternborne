@@ -10,6 +10,7 @@
 // in the session, which is what the hint's boost applies to).
 #include "bbport_adpf.h"
 #include "core/emulator_settings.h"
+#include "lantern_ab_flip.h"
 #include "lantern_meter.h"
 
 #include <dlfcn.h>
@@ -100,6 +101,8 @@ u64 NowNs() {
     return u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
 }
 
+void RegisterAbSwitches();
+
 /// libandroid's symbols, once. Without APerformanceHint (API < 33) the hints stay off; the thermal
 /// readout needs only AThermal (API 30).
 void LoadApi() {
@@ -108,6 +111,7 @@ void LoadApi() {
     if (!s.enabled) {
         return;
     }
+    RegisterAbSwitches();
     void* lib = dlopen("libandroid.so", RTLD_NOW);
     if (!lib) {
         s.enabled = false;
@@ -162,11 +166,22 @@ i64 TargetNs() {
     return target;
 }
 
+/// Switches read live (the A/B flip, lantern_ab_flip.h, may change them).
+std::atomic<int> power_efficient_allowed{1}; ///< BB_ADPF_POWER_EFFICIENT
+std::atomic<int> hints_reported{1};          ///< work durations reported (the hints' effect)
+
+void RegisterAbSwitches() {
+    power_efficient_allowed.store(EnvOff("BB_ADPF_POWER_EFFICIENT") ? 0 : 1);
+    (void)Lantern::AbFlip::Register("adpf_hints", &hints_reported, 0);
+    (void)Lantern::AbFlip::Register("adpf_power_efficient", &power_efficient_allowed,
+                                    power_efficient_allowed.load() ? 0 : 1);
+}
+
 /// The session prefers power efficiency while the frame limit holds the rate back (the bottleneck
 /// meter's verdict; Unknown without BB_FRAME_STATS: never).
 bool WantPowerEfficiency() {
-    static const bool allowed = !EnvOff("BB_ADPF_POWER_EFFICIENT");
-    return allowed && Lantern::Meter::Verdict() == Lantern::Meter::Stage::Capped;
+    return power_efficient_allowed.load(std::memory_order_relaxed) &&
+           Lantern::Meter::Verdict() == Lantern::Meter::Stage::Capped;
 }
 
 void OpenProbe(Probe& p, int tid) {
@@ -448,7 +463,9 @@ void FrameSubmitted() {
         return;
     }
     work = std::min(work, interval);
-    s.api.report_actual(s.session, i64(work));
+    if (hints_reported.load(std::memory_order_relaxed)) {
+        s.api.report_actual(s.session, i64(work));
+    }
 }
 
 void SetLoadingPace(float seconds) {

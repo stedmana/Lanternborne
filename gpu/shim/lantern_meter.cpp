@@ -12,6 +12,7 @@
 
 #include "bbport_cpu.h"
 #include "bbport_toggles.h"
+#include "lantern_ab_flip.h"
 
 namespace Lantern::Meter {
 namespace {
@@ -123,6 +124,27 @@ Stage Decide(const Window& w) {
     return Stage::Mixed;
 }
 
+/// The A/B flip's sides (lantern_ab_flip.h): window averages.
+struct Side {
+    u32 windows = 0;
+    double fps = 0, gpu = 0, main = 0, stage_a = 0, stage_b = 0;
+    void Add(const Window& w) {
+        const auto share = [&](u64 ns) { return 100.0 * double(ns) / w.window_ns; };
+        ++windows;
+        fps += w.fps;
+        gpu += w.gpu_known ? share(w.gpu_busy_ns) : 0;
+        main += w.main_known ? share(w.main_ns) : 0;
+        stage_a += w.stage_a_known ? share(w.stage_a_cpu_ns) : 0;
+        stage_b += w.pipe ? share(w.stage_b_busy_ns) : 0;
+    }
+    void Print(const char* name) const {
+        const double n = windows ? double(windows) : 1.0;
+        std::printf(" %s: %.1f FPS, GPU %.0f%%, main %.0f%%, stage A %.0f%%, stage B %.0f%% (%u windows);",
+                    name, fps / n, gpu / n, main / n, stage_a / n, stage_b / n, windows);
+    }
+};
+Side sides[2];
+
 } // namespace
 
 const char* Name(Stage stage) noexcept {
@@ -219,6 +241,7 @@ void Report(double window_s, u64 frames) noexcept {
     if (auto* collect = gpu_collect.load(std::memory_order_acquire)) {
         collect();
     }
+    const AbFlip::Half side = AbFlip::Current(); // flips happen only at a window's end
     Window w;
     w.window_ns = window_s * 1e9;
     w.frames = frames;
@@ -286,6 +309,16 @@ void Report(double window_s, u64 frames) noexcept {
                 "cap wait %.0f%%, present wait %.0f%%, stalls %.0f%%)\n",
                 Name(stage), w.fps, w.cap, gpu, b, a, main, pct(w.cap_wait_ns),
                 pct(w.present_wait_ns), pct(w.stall_ns));
+    if (side != AbFlip::Half::None) {
+        sides[side == AbFlip::Half::Before ? 0 : 1].Add(w);
+        if (sides[0].windows && sides[1].windows) {
+            std::printf("Limit A/B (%s):", AbFlip::Switches());
+            sides[0].Print("A");
+            sides[1].Print("B");
+            std::printf("\n");
+        }
+        AbFlip::Advance(SteadyNs());
+    }
 }
 
 } // namespace Lantern::Meter
