@@ -32,7 +32,9 @@ namespace Serialization {
 // 12: the Lantern Engine port (shader settings record in the profile, S3-30; recompiler changes
 // ported with it). Any version change rebuilds the whole cache once (WarmUp).
 static constexpr u32 ShaderBinaryVersion = 12u;
-static constexpr u32 ShaderMetaVersion = 8u; // bbport: ImageResource::needs_native; 8: serdes writer no longer pads records (Lantern port)
+// bbport: 7 ImageResource::needs_native; 8 serdes writer no longer pads records (Lantern port);
+// 9 the table plan (BB_NATIVE_TABLES) is stored after the SRT info (Lantern port).
+static constexpr u32 ShaderMetaVersion = 9u;
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
 // bbport (Lantern S1-F45): the binary version of a motion vertex shader's record. Those read the
 // object-motion addresses from set 1 (MotionVectors::Addresses) instead of SPIR-V constants, so
@@ -921,6 +923,9 @@ void Info::Serialize(Serialization::Archive& ar) const {
     info.Write(this, sizeof(InfoPersistent));
     info.Write(flattened_ud_buf);
     srt_info.Serialize(ar);
+    // bbport (Lantern S2-F1b): last in the record (nothing when the plan is invalid), so a
+    // cached shader runs its plan with BB_NATIVE_TABLES=1.
+    table_plan.Serialize(ar);
 }
 
 bool Info::Deserialize(Serialization::Archive& ar) {
@@ -929,7 +934,20 @@ bool Info::Deserialize(Serialization::Archive& ar) {
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
 
-    return srt_info.Deserialize(ar);
+    if (!srt_info.Deserialize(ar)) {
+        return false;
+    }
+    // bbport (Lantern S2-F1b): a record without a plan ends here (its shader runs the walker).
+    // Zero bytes to the end are padding an older writer left, not a plan.
+    table_plan = {};
+    if (ar.IsEoS()) {
+        return true;
+    }
+    const u8* rest = ar.CurrPtr();
+    if (std::all_of(rest, rest + ar.Remaining(), [](u8 byte) { return byte == 0; })) {
+        return true;
+    }
+    return table_plan.Deserialize(ar);
 }
 
 void Gcn::FetchShaderData::Serialize(Serialization::Archive& ar) const {
