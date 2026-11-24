@@ -610,8 +610,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         requested_info.props.has_stencil == cache_image.info.props.has_stencil;
     const bool bpp_match = requested_info.num_bits == cache_image.info.num_bits;
 
-    // If an image in the cache has less slices we need to expand it
-    bool recreate = cache_image.info.resources < requested_info.resources;
+    // If an image in the cache has less slices we need to expand it. Lantern Engine: decided
+    // from the guest subresource geometry (the lexicographic `resources <` is not containment).
+    bool recreate = !requested_info.ViewRejection(cache_image.info).empty();
 
     switch (binding) {
     case BindingType::Texture:
@@ -644,22 +645,49 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     }
 
     if (recreate) {
-        auto new_info = requested_info;
-        new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
-        new_info.UpdateSize();
+        // Lantern Engine: use a real covering allocation's layout. Combining independently larger
+        // mip/layer counts (a lexicographic max) or recomputing attachment padding can invent
+        // guest memory or shift later mips. The color-channel -> MS depth conversion has different
+        // samples/bpp but the same byte footprint; only those two fields are normalized for the
+        // geometry check.
+        auto source_layout = cache_image.info;
+        source_layout.num_bits = requested_info.num_bits;
+        source_layout.num_samples = requested_info.num_samples;
+        const bool request_covers = source_layout.ViewRejection(requested_info).empty();
+        const bool cache_covers = requested_info.ViewRejection(source_layout).empty();
+        if (!request_covers && !cache_covers) {
+            return {}; // incompatible guest subresource layouts: no conversion
+        }
+        auto new_info = request_covers ? requested_info : source_layout;
+        new_info.pixel_format = requested_info.pixel_format;
+        new_info.props.is_depth = requested_info.props.is_depth;
+        new_info.props.has_stencil = requested_info.props.has_stencil;
+        new_info.meta_info = requested_info.meta_info;
+        new_info.stencil_addr = requested_info.stencil_addr;
+        new_info.stencil_size = requested_info.stencil_size;
         const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
         RegisterImage(new_image_id);
 
+        // Lantern Engine: SlotVector insertion may relocate images: the source is taken again
+        // after the allocation (the reference from before could dangle).
+        auto& source_image = slot_images[cache_image_id];
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
-        new_image.usage = cache_image.usage;
+        new_image.usage = source_image.usage;
         new_image.flags &= ~ImageFlagBits::Dirty;
+        RefreshImage(source_image);
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
-        runtime.CopyColorAndDepth(&cache_image, &new_image);
+        runtime.CopyColorAndDepth(&source_image, &new_image);
 
+        // Keep bound attachments valid until the renderer notices the replacement.
+        if (source_image.binding.is_bound || source_image.binding.is_target) {
+            source_image.binding.needs_rebind = 1u;
+        }
+        new_image.binding.is_target = source_image.binding.is_target;
         // Free the cache image.
         FreeImage(cache_image_id);
+        TrackImage(new_image_id);
         return new_image_id;
     }
 
@@ -672,8 +700,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                                                            ImageId cache_image_id,
                                                            ImageId merged_image_id) {
     auto& cache_image = slot_images[cache_image_id];
+    // Lantern Engine: an image freed earlier in this search, or a stencil/depth association
+    // record (undefined format), is not a candidate.
+    if (cache_image_id == merged_image_id || False(cache_image.flags & ImageFlagBits::Registered) ||
+        cache_image.info.pixel_format == vk::Format::eUndefined) {
+        return {merged_image_id, -1, -1};
+    }
+    // Lantern Engine: a rejected candidate is retired only while cold, unbound and not written
+    // by the GPU (normal GC can write those back): a rejection must not lose GPU data.
     const bool safe_to_delete =
-        scheduler.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval;
+        scheduler.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval &&
+        !cache_image.binding.is_bound && !cache_image.binding.is_target &&
+        False(cache_image.flags & ImageFlagBits::GpuModified);
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
@@ -851,7 +889,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                   merged_image_id.index, static_cast<int>(binding), scheduler.CurrentTick(),
                   scheduler.CurrentTick() - cache_image.tick_accessed_last);
 
-        UNREACHABLE_MSG("Encountered unresolvable image overlap with equal memory address.");
+        // Lantern Engine: no longer fatal (UNREACHABLE): the request gets an image of its own.
+        // The cached one is kept (or retired while cold and unwritten).
+        if (safe_to_delete) {
+            FreeImage(cache_image_id);
+        }
+        return {merged_image_id, -1, -1};
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.
@@ -869,29 +912,34 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         return {{}, -1, -1};
     } else {
-        // Left overlap, the image from cache is a possible subresource of the image requested
-        if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
-            if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
-                // We have a larger image created and a separate one, representing a subres of it
-                // bound as render target. In this case we need to rebind render target.
-                if (cache_image.binding.is_target) {
-                    cache_image.binding.needs_rebind = 1u;
-                    if (merged_image_id) {
-                        GetImage(merged_image_id).binding.is_target = 1u;
-                    }
-
-                    FreeImage(cache_image_id);
-                    return {merged_image_id, -1, -1};
-                }
-
-                // We need to have a larger, already allocated image to copy this one into
-                if (merged_image_id) {
-                    auto& merged_image = slot_images[merged_image_id];
-                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
-                    FreeImage(cache_image_id);
-                }
-            }
+        // Left overlap, the image from cache is a possible subresource of the image requested.
+        // Lantern Engine: the cached mip/array slice (a bound render target too) is copied into
+        // the larger image before it is retired; the old code freed a bound target before any
+        // larger image or copy existed, and lost a child's GPU data when no larger image had been
+        // made yet.
+        const int mip = cache_image.info.MipOf(image_info);
+        const int slice = mip >= 0 ? cache_image.info.SliceOf(image_info, mip) : -1;
+        if (mip < 0 || slice < 0 ||
+            !cache_image.info.ViewRejection(image_info, {u32(mip), u32(slice)}).empty() ||
+            !IsVulkanFormatCompatible(image_info.pixel_format, cache_image.info.pixel_format)) {
+            return {merged_image_id, -1, -1}; // not a covered child: a chance overlap, kept
         }
+        if (!merged_image_id) {
+            merged_image_id = slot_images.insert(instance, runtime, slot_image_views, image_info);
+            RegisterImage(merged_image_id);
+            RefreshImage(slot_images[merged_image_id]);
+        }
+        // Inserting the parent may relocate SlotVector storage.
+        auto& source = slot_images[cache_image_id];
+        auto& merged = slot_images[merged_image_id];
+        RefreshImage(source);
+        runtime.CopyMip(&source, &merged, mip, slice);
+        if (source.binding.is_bound || source.binding.is_target) {
+            source.binding.needs_rebind = 1u;
+        }
+        merged.binding.is_target |= source.binding.is_target;
+        FreeImage(cache_image_id);
+        TrackImage(merged_image_id);
     }
 
     return {merged_image_id, -1, -1};
@@ -905,7 +953,10 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
+    // Lantern Engine: the source is brought up to date before it is copied.
+    RefreshImage(src_image);
     runtime.CopyImage(&src_image, &new_image);
+    new_image.binding.is_target = src_image.binding.is_target;
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;

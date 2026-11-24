@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "common/types.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/tiling.h"
@@ -56,6 +58,11 @@ struct ImageInfo {
     s32 SliceOf(const ImageInfo& info, s32 mip) const;
 
     bool IsCompatible(const ImageInfo& info) const;
+    /// Lantern Engine: why this image cannot be a view of `candidate` at `base` (empty: it can).
+    /// Geometry/storage coverage only; depth/color view compatibility is binding-dependent.
+    std::string_view ViewRejection(const ImageInfo& candidate, SubresourceBase base = {}) const;
+    /// Lantern Engine: the two differ only by power-of-two padding (one level, one layer).
+    bool PaddingOnlyDifference(const ImageInfo& other) const;
     /// Lantern Engine: the guest memory layout of the image's surface (pitch, texel size,
     /// samples, tiling and the flags that change it), for comparisons of image descriptions.
     std::array<u32, 6> LayoutKey() const;
