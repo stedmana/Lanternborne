@@ -810,7 +810,25 @@ private:
     u32 copy_fifo_over_log_second = 0;  ///< "over the cap, nothing idle" last logged
     u64 copy_returned_total = 0;
     u64 residency_size = 0, residency_used = 0;
-    std::future<vk::DeviceMemory> spare_residency; ///< the next block, allocated in the background
+    /// bbport (Lantern Engine, S1-F66): the next block, allocated in the background. Taken with
+    /// a 50 ms cap (TakeSpareResidency): a std::future wait once froze the game; a block that
+    /// comes later is freed by its thread.
+    struct SpareBlock {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false, abandoned = false;
+        vk::DeviceMemory memory{};
+    };
+    std::shared_ptr<SpareBlock> spare_residency;
+    u32 spare_residency_timeouts = 0;
+    vk::DeviceMemory TakeSpareResidency();
+    /// bbport (Lantern Engine, S1-F66): device memory against the driver's budget, refreshed once
+    /// a second (UpdateVramLevel): 0 room, 1 tight (BB_VRAM_PRESSURE_PERCENT, default 85), 2 full
+    /// (5 points more). On a phone the budget is the shared RAM the system leaves the game.
+    int vram_level = 0;
+    u32 vram_level_second = 0;
+    u32 vram_level_reports = 0;
+    void UpdateVramLevel(u32 now);
     /// bbport: VRAM blocks no longer needed. Per 2 MiB of guest addresses, the second
     /// (BbStats::coarse_second) it was last bound: blocks in VRAM unused for BB_VRAM_IDLE_SECONDS
     /// (60, 0: never) go back to the game's memory, and residency chunks left without blocks

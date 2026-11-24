@@ -906,6 +906,15 @@ void BufferCache::EnsureBdaTablePages(u64 offset, u64 size) {
 }
 
 BufferCache::~BufferCache() {
+    // bbport (S1-F66): a background spare block not taken: freed here, or by its thread.
+    if (spare_residency) {
+        std::scoped_lock lk{spare_residency->mutex};
+        if (spare_residency->done && spare_residency->memory) {
+            instance.GetDevice().freeMemory(spare_residency->memory);
+        }
+        spare_residency->abandoned = true;
+        spare_residency.reset();
+    }
     // bbport BB_UMA: the demoter uses the scheduler and the granule table: stopped first.
     if (uma_demoter.joinable()) {
         uma_demoter.request_stop();
@@ -2137,8 +2146,9 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     };
     if (residency_used + bytes > residency_size) {
         u64 size = std::max(bytes, ResidencyBlock);
+        // bbport (S1-F66): null when it failed or did not come within 50 ms.
         vk::DeviceMemory memory =
-            size == ResidencyBlock && spare_residency.valid() ? spare_residency.get() : vk::DeviceMemory{};
+            size == ResidencyBlock && spare_residency ? TakeSpareResidency() : vk::DeviceMemory{};
         // bbport: VRAM full and no system memory to spill to (NVIDIA's sparse buffers take VRAM
         // only; RTX 3050 4 GB: "Failed to allocate 64 MiB for guest memory copies", the game
         // stopped): the texture collector evicts by submissions again for a while, and this
@@ -2202,16 +2212,85 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     const u64 offset = residency_used;
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
-    if (!spare_residency.valid() && residency_used * 2 >= residency_size) {
-        spare_residency = std::async(std::launch::async, allocate, ResidencyBlock);
+    // bbport (S1-F66): no spare block while memory is tight (UpdateVramLevel).
+    if (!spare_residency && residency_used * 2 >= residency_size && vram_level == 0) {
+        auto spare = std::make_shared<SpareBlock>();
+        spare_residency = spare;
+        std::thread([this, spare, allocate] {
+            const vk::DeviceMemory memory = allocate(ResidencyBlock);
+            std::scoped_lock lk{spare->mutex};
+            if (spare->abandoned) {
+                // Stage B stopped waiting and allocated on its own.
+                if (memory) {
+                    instance.GetDevice().freeMemory(memory);
+                    BbStats::residency_alloc_bytes.fetch_sub(ResidencyBlock,
+                                                             std::memory_order_relaxed);
+                    BbStats::device_free_bytes.fetch_add(ResidencyBlock, std::memory_order_relaxed);
+                }
+                return;
+            }
+            spare->memory = memory;
+            spare->done = true;
+            spare->cv.notify_all();
+        }).detach();
     }
     NoteResidencyUnused();
     return {residency_memory, offset};
 }
 
+vk::DeviceMemory BufferCache::TakeSpareResidency() {
+    const auto spare = std::move(spare_residency);
+    spare_residency.reset();
+    if (!spare) {
+        return {};
+    }
+    std::unique_lock lk{spare->mutex};
+    if (!spare->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return spare->done; })) {
+        spare->abandoned = true;
+        if (spare_residency_timeouts++ < 10) {
+            std::printf("Guest memory: the background 64 MiB block was not ready after 50 ms; "
+                        "allocated directly (it is freed when it comes)\n");
+        }
+        return {};
+    }
+    return spare->memory;
+}
+
+void BufferCache::UpdateVramLevel(u32 now) {
+    if (now == vram_level_second) {
+        return;
+    }
+    vram_level_second = now;
+    static const u64 percent = [] {
+        const char* env = std::getenv("BB_VRAM_PRESSURE_PERCENT");
+        return std::min<u64>(env ? std::strtoull(env, nullptr, 10) : 85, 95);
+    }();
+    int level = 0;
+    u64 used = 0, budget = 0;
+    if (percent != 0 && instance.CanReportMemoryUsage()) {
+        used = instance.GetDeviceMemoryUsage();
+        budget = instance.GetDeviceMemoryBudgetNow();
+        if (budget != 0) {
+            level = used * 100 >= budget * (percent + 5) ? 2 : used * 100 >= budget * percent ? 1 : 0;
+        }
+    }
+    if (level != vram_level && vram_level_reports < 40) {
+        ++vram_level_reports;
+        static constexpr const char* kWhat[] = {
+            "room again: copies of the game's data stay until over the cap",
+            "tight: copies unused for 30 s go back to the game's memory, no spare block",
+            "full: copies unused for 10 s go back to the game's memory, no spare block",
+        };
+        std::printf("Guest memory: device memory %llu of %llu MiB budget, %s\n",
+                    (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20),
+                    kWhat[level]);
+    }
+    vram_level = level;
+}
+
 void BufferCache::NoteResidencyUnused() {
     const u64 unused = free_slot_count * block_size + (residency_size - residency_used) +
-                       (spare_residency.valid() ? 64_MB : 0);
+                       (spare_residency ? 64_MB : 0);
     BbStats::residency_unused_bytes.store(unused, std::memory_order_relaxed);
     BbStats::residency_chunk_count.store(residency_chunks.size(), std::memory_order_relaxed);
 }
@@ -2504,7 +2583,13 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
         return;
     }
     copy_fifo_scan_tick = tick;
-    const u32 idle_seconds = VramIdleSeconds(); // 0: no idle test (the oldest go whatever their use)
+    u32 idle_seconds = VramIdleSeconds(); // 0: no idle test (the oldest go whatever their use)
+    // bbport (Lantern Engine, S1-F66): memory tight against the driver's budget (the system's RAM
+    // on a phone): idle copies go back sooner, below the cap too.
+    UpdateVramLevel(now);
+    if (vram_level != 0 && idle_seconds != 0) {
+        idle_seconds = std::min<u32>(idle_seconds, vram_level == 2 ? 10 : 30);
+    }
     if (!copy_fifo_logged) {
         copy_fifo_logged = true;
         std::printf("VRAM copies: FIFO queue, cap %llu MiB, idle >= %u s\n",
@@ -2519,7 +2604,7 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     BbStats::vram_copy_bytes.store(bytes, std::memory_order_relaxed);
     BbStats::vram_copy_queue_length.store(copy_fifo.size(), std::memory_order_relaxed);
     const u64 cap = CopyCapBytes(), low = cap - cap / 10;
-    if (bytes > cap) {
+    if (bytes > cap || vram_level != 0) {
         copy_fifo_draining = true;
     } else if (bytes <= low) {
         copy_fifo_draining = false;
@@ -2534,7 +2619,9 @@ void BufferCache::ReturnQueuedCopies(u32 now) {
     if (copy_budget_blocks == 0) {
         return;
     }
-    const u64 wanted = std::min<u64>(copy_budget_blocks, (bytes - low + block_size - 1) >> block_shift);
+    // bbport (S1-F66): under memory pressure, idle copies go back below the cap too.
+    const u64 over = bytes > low ? (bytes - low + block_size - 1) >> block_shift : 0;
+    const u64 wanted = vram_level != 0 ? copy_budget_blocks : std::min<u64>(copy_budget_blocks, over);
     std::vector<u64> take;
     std::vector<CopyEntry> second_chance;
     const size_t limit = std::min<size_t>(copy_fifo.size(), 8192);
