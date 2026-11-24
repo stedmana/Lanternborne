@@ -108,6 +108,8 @@ static struct {
 
 /* ADATASPACE_BT2020_PQ (android/data_space.h): STANDARD_BT2020 | TRANSFER_ST2084 | RANGE_FULL. */
 #define BBP_DATASPACE_BT2020_PQ 163971072
+/* ADATASPACE_UNKNOWN: a control's dataspace until one is set (SurfaceFlinger takes the buffers as sRGB). */
+#define BBP_DATASPACE_UNKNOWN 0
 
 static void load_api(void) {
     void* lib = dlopen("libandroid.so", RTLD_NOW);
@@ -155,6 +157,9 @@ static struct {
     /* HDR10 frames (the connection's HELLO asked for BB_PRESENT_FLAG_HDR10 and the API has the dataspace call):
      * every transaction tags its buffer BT2020_PQ. */
     int hdr10;
+    /* S.sc was given BT2020_PQ by a transaction (it keeps a dataspace once set: an SDR connection after an HDR one on
+     * the same control sets it back to UNKNOWN). 0 for a new control. */
+    int sc_pq;
     /* The app asks for no display work (an online game while the app is in the background or the screen is off: the
      * game must keep running, never block on a frame that nobody shows). Frames are released at once, paced. */
     int hold;
@@ -241,6 +246,7 @@ static void drop_surface_control(void) {
 static void make_surface_control(void) {
     if (!api.ok || !S.window || S.sc) return;
     S.sc = api.create_from_window(S.window, "bbpresent");
+    S.sc_pq = 0;
     if (!S.sc) LOGE("ASurfaceControl_createFromWindow failed");
     else LOGI("surface control created");
 }
@@ -331,6 +337,8 @@ static void show_frame(uint32_t generation, uint32_t index, uint64_t frame, uint
     ASurfaceTransaction* t = api.txn_create();
     api.set_buffer(t, S.sc, S.bufs[index], acquire_fd); /* takes the fd */
     if (S.hdr10) api.set_dataspace(t, S.sc, BBP_DATASPACE_BT2020_PQ);
+    else if (S.sc_pq) api.set_dataspace(t, S.sc, BBP_DATASPACE_UNKNOWN); /* set_dataspace exists: it set PQ */
+    S.sc_pq = S.hdr10;
     api.set_geometry(t, S.sc, &src, &dst, 0);
     api.set_transparency(t, S.sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     api.set_visibility(t, S.sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);

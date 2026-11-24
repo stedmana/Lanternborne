@@ -306,6 +306,15 @@ if [ "$(setting vsync)" = 1 ]; then export BB_VSYNC=1; else export BB_VSYNC=0; f
 # (Choreographer, Android 10+) and with a frame limit that is a whole share of the refresh the flips are locked to its
 # vblanks. BB_VBLANK_PACING=1 in bionic-local.sh does the same.
 [ "$(setting vblank_pacing)" = 1 ] && export BB_VBLANK_PACING=1
+# HDR output (hdr_output=1, off by default; Lantern Engine S1-F92): the game sends HDR10 frames (BT.2020, PQ, 10:10:10:2)
+# and the app tags them so (bb_present HELLO flag HDR10). Only while the app found HDR10 on the display and Android is 10
+# or newer (BB_DISPLAY_HDR10=1, MainActivity.addHdrPeak, which also sets BB_HDR_PEAK). The game stays SDR when the app
+# refuses (no ASurfaceTransaction_setBufferDataSpace) and with Lossless Scaling frame generation. BB_HDR in the
+# environment or bionic-local.sh overrides.
+if [ -z "${BB_HDR:-}" ] && [ "$(setting hdr_output)" = 1 ]; then
+    if [ "${BB_DISPLAY_HDR10:-0}" = 1 ]; then export BB_HDR=1; echo "HDR output: on (HDR10, peak ${BB_HDR_PEAK:-1000} nits)"
+    else echo "HDR output: off (the display does not report HDR10)"; fi
+fi
 # Texture quality (texture_quality: full, half, quarter, auto; auto when missing): big mipmapped textures leave out
 # their top levels (half: one, quarter: two), which saves memory and bandwidth. Auto is half on a phone with 12 GB of
 # RAM or less, else full (libbbgpu resolves auto the same way when BB_TEXTURE_QUALITY is not set). BB_TEXTURE_QUALITY
