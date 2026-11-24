@@ -8,7 +8,12 @@
 #include "common/types.h"
 
 #include <functional>
+#include <span>
+#include <atomic>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Storage {
@@ -42,11 +47,28 @@ public:
     void Load(BlobType type, const std::string& name, std::vector<u32>& data);
 
     void ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func);
+    std::vector<std::string> ListBlobs(BlobType type) const;
+
+    /// bbport: the cache is a folder of files (not the archive): records can be removed and
+    /// rewritten during preload, synchronously.
+    [[nodiscard]] bool IsFolder() const;
+    /// The cache folder (empty for the archive or a closed cache).
+    [[nodiscard]] std::filesystem::path FolderPath() const {
+        return IsFolder() ? cache_path : std::filesystem::path{};
+    }
+    bool SaveNow(BlobType type, const std::string& name, std::span<const u8> data);
+    void Remove(BlobType type, const std::string& name);
+    void ReadAhead();
 
 private:
+    bool TakeAhead(BlobType type, const std::string& name, std::vector<u8>& data);
+    void Forget(BlobType type, const std::string& name);
+
     std::jthread io_worker{};
     std::filesystem::path cache_path{};
-    bool opened{};
+    std::atomic<bool> opened{};
+    std::mutex ahead_mutex;
+    std::unordered_map<std::string, std::vector<u8>> ahead;
 };
 
 } // namespace Storage
