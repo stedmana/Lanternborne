@@ -147,11 +147,14 @@ final class SettingsDialog {
      *  phone with 12 GB of RAM or less. run-bionic.sh turns it into BB_TEXTURE_QUALITY; it applies at the next start. */
     private static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
     private static final String[] TEXTURE_NAMES={"Auto (half up to 12 GB of RAM)","Full","Half","Quarter"};
+    /** anisotropy: run-bionic.sh turns it into BB_ANISO (vk_rasterizer ForceAnisotropy); 0, the default, is the game's own. */
+    private static final String[] ANISO_VALUES={"0","2","4","8","16"};
+    private static final String[] ANISO_NAMES={"Game's own","2x","4x","8x","16x"};
 
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
-        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
+        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
     }
 
     private final Activity activity;
@@ -422,6 +425,13 @@ final class SettingsDialog {
             +"Auto picks Half on phones with 12 GB of RAM or less.");
         box.addView(textureNote);
 
+        heading(box,"Anisotropic filtering");
+        final RadioGroup aniso=choices(box,ANISO_NAMES,indexOf(ANISO_VALUES,get("anisotropy","0"),0));
+        TextView anisoNote=new TextView(activity); anisoNote.setTextSize(13); anisoNote.setAlpha(0.7f);
+        anisoNote.setText("Sharper floors, stairs and walls seen at a slant. Higher costs more GPU time (texture bandwidth); "
+            +"2x or 4x is a good trade on a phone. Applies at the next start.");
+        box.addView(anisoNote);
+
         ScrollView scroll=new ScrollView(activity); scroll.addView(box);
         new AlertDialog.Builder(activity).setTitle("Graphics settings").setView(scroll)
             .setNegativeButton("Cancel",null)
@@ -443,6 +453,7 @@ final class SettingsDialog {
                 for (int i=0;i<EFFECTS.length;++i) changed.put(EFFECTS[i][0],effects[i].isChecked() ? "1" : "0");
                 changed.put("model_lod",LOD_VALUES[Math.max(0,checkedIndex(lods))]);
                 changed.put("texture_quality",TEXTURE_VALUES[Math.max(0,checkedIndex(textures))]);
+                changed.put("anisotropy",ANISO_VALUES[Math.max(0,checkedIndex(aniso))]);
                 apply(changed);
             }).show();
     }

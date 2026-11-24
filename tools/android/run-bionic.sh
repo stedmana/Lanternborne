@@ -294,6 +294,13 @@ if [ -z "${BB_TEXTURE_QUALITY:-}" ]; then
     esac
 fi
 export BB_TEXTURE_QUALITY
+# Anisotropic filtering (anisotropy: 0, 2, 4, 8, 16; 0 when missing or unknown, from Lantern Engine): mipmapped linear
+# samplers of the scene get that many times (vk_rasterizer ForceAnisotropy); 0 keeps the game's own filtering, as
+# 16x costs texture bandwidth on a phone GPU. BB_ANISO in bionic-local.sh overrides.
+if [ -z "${BB_ANISO:-}" ]; then
+    case $(setting anisotropy) in 2|4|8|16) BB_ANISO=$(setting anisotropy) ;; *) BB_ANISO=0 ;; esac
+fi
+export BB_ANISO
 # The game's language (language: a PS4 system language id, 1 English US when missing or unknown; the game reads
 # it at start). BB_LANGUAGE in bionic-local.sh overrides.
 if [ -z "${BB_LANGUAGE:-}" ]; then
