@@ -2057,6 +2057,10 @@ public final class MainActivity extends Activity {
                         out.println(OnlineSettings.scrub(line)); out.flush();
                         if (!driverTrouble && driverTrouble(line)) driverTrouble=true;
                         if (line.startsWith("STOP:")) stopLine=line; // the native code's own reason (a miss, a library for another game build)
+                        final String precache=precacheNotice(line);
+                        if (precache!=null) main.post(() -> {
+                            if (!destroyed && game==launched && !playing && !hadError) { status.setText(precache); status.setVisibility(View.VISIBLE); }
+                        });
                     }
                     int code=launched.waitFor();
                     if (game==launched) {
@@ -2073,6 +2077,21 @@ public final class MainActivity extends Activity {
                 }
             },"Bloodborne-log"); log.setDaemon(true); log.start();
         } catch (Exception ex) { error(ex.toString()); }
+    }
+    /** The start notice for the game's pipeline warm-up ("GPU cache: precache <done> of <total>", Lantern Engine S1-F81):
+     *  a text bar with the share built, or null for any other line. Shown until the first frame (pollFrames). */
+    static String precacheNotice(String line) {
+        if (!line.startsWith("GPU cache: precache ")) return null;
+        String[] words=line.substring("GPU cache: precache ".length()).trim().split(" ");
+        if (words.length!=3 || !words[1].equals("of")) return null;
+        long done, total;
+        try { done=Long.parseLong(words[0]); total=Long.parseLong(words[2]); } catch (NumberFormatException e) { return null; }
+        if (total<=0 || done<0) return null;
+        done=Math.min(done,total);
+        int percent=(int)(done*100/total), filled=(int)(done*20/total);
+        StringBuilder bar=new StringBuilder("Preparing shaders\n");
+        for (int i=0;i<20;i++) bar.append(i<filled ? '\u2588' : '\u2591');
+        return bar.append("  ").append(percent).append(" %  (").append(done).append(" of ").append(total).append(')').toString();
     }
     /** Whether a game log line points at the GPU driver: the GPU lost the device (a hang or a driver fault), the
      *  driver did not load or start (vk_driver_loader, vk_instance), or a native crash inside the Vulkan driver
