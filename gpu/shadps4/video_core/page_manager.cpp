@@ -597,6 +597,11 @@ struct PageManager::Impl {
             current_fault_rip = 0;
             return handled;
         } else {
+            // bbport (S1-F29): a draw-preparation worker's read leaves the draw to the GPU
+            // thread (its recovery point) instead of a readback that could fault forever.
+            if (fault_recovers_only && runtime_fault_recover) {
+                return false;
+            }
             BbStats::read_faults.fetch_add(1, std::memory_order_relaxed);
             BbStats::Timer timer{BbStats::t_read_faults};
             // bbport: within the faulting page (see Rasterizer::OnWriteFault).

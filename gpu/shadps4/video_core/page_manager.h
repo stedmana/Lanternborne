@@ -15,6 +15,12 @@ class Rasterizer;
 
 namespace VideoCore {
 
+/// bbport (Lantern Engine, S1-F29): set on threads whose guest reads are speculative (the
+/// draw-preparation workers). While such a thread has a recovery point (runtime_fault_recover),
+/// a read fault on a tracked page is not handled (no readback from the GPU command thread): the
+/// thread resumes its recovery point instead.
+inline thread_local bool fault_recovers_only = false;
+
 struct UffdImpl;
 struct SignalImpl;
 

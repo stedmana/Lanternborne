@@ -1208,8 +1208,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         // pointers in the registers; ahead of the GPU thread that memory may already be
         // reused. A fault returns here (runtime_fault_recover) and the draw is left to the GPU
         // thread. A jump out of the specialization leaks its partial allocations (rare).
+        // bbport (S1-F29): the worker's own recovery point for the whole draw
+        // (DrawPreparation::WorkerLoop) comes back after this one: jumping there would leave
+        // programs_mutex locked.
+        sigjmp_buf* const outer_recover = runtime_fault_recover;
         sigjmp_buf recover;
         if (sigsetjmp(recover, 0)) {
+            runtime_fault_recover = outer_recover;
             worker.failed = true;
             return {};
         }
@@ -1220,12 +1225,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         if (info.has_fetch_shader &&
             !Shader::Gcn::FetchShaderDecodes(
                 Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base))) {
-            runtime_fault_recover = nullptr;
+            runtime_fault_recover = outer_recover;
             worker.failed = true;
             return {};
         }
         auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-        runtime_fault_recover = nullptr;
+        runtime_fault_recover = outer_recover;
         const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
         if (it == program->modules.end()) {
             worker.failed = true;
