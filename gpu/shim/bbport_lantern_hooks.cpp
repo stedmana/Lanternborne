@@ -24,6 +24,10 @@
 //   follow the settings (BbSettings effects: turning one off applies at once; BB_LIVE_EFFECTS=0 off), and the sun
 //   shadow setup (0xeac210) scales the cascade distances by BbSettings shadow_distance (0.25 .. 2; shorter cascades,
 //   fewer shadow draws; BB_LIVE_SHADOW_DISTANCE=0 off).
+// - Online (Lantern online_fixes.cpp): with The Hunter's Dream (BB_ONLINE=1, BB_NET_BACKEND=thd) Matching Regions
+//   starts at Worldwide (a value slot at 0x1c8af63 instead of the fixed patch `c6 43 0f 00` -> `01`;
+//   BB_MATCHING_REGION=game keeps the game's), and BB_SIGN_TIMEOUT (seconds, <= 600) sets the summon sign timeout,
+//   the rodata limit (180 s) of the net update's age check at 0x18729ed (a data write, no slot).
 #include "bbport_lantern_hooks.h"
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
@@ -517,6 +521,64 @@ const char* InstallShadows(int& no_slot) {
     return BbLanternHooks::Install(ShadowSetup, ShadowSetupEntry.data(), 6, BeforeShadowSetup, nullptr, no_slot);
 }
 } // namespace Graphics
+
+// ---- Online: Matching Regions default, sign timeout (Lantern Engine online_fixes.cpp) ----
+namespace Online {
+/// The matching settings' defaults: mov byte [rbx + 0xf], 0 is Matching Regions (0: the player's region).
+constexpr u64 MatchingRegion = 0x1c8af63;
+constexpr std::array<u8, 4> MatchingRegionGame = {0xc6, 0x43, 0x0f, 0x00};
+/// The net update's age check: vucomiss xmm0, [rip + limit] (the limit, 180.0 s, is rodata).
+constexpr u64 AgeCheck = 0x18729ed;
+constexpr std::array<u8, 4> AgeCheckHead = {0xc5, 0xf8, 0x2e, 0x05};
+constexpr float GameTimeout = 180.0f;
+constexpr long LongestTimeout = 600;
+
+bool worldwide = false; ///< decided at start; the slot is set either way (so that the catalog generator sees it)
+
+/// Instead of `mov byte [rbx + 0xf], 0`: Worldwide (1) when asked for, then the next instruction.
+std::uint32_t MatchingRegionSlot(void*, GuestRegsEx* r) {
+    if (!worldwide) return GUEST_HOOK_CONTINUE;
+    Store<u8>(r->gpr[GUEST_RBX] + 0xf, 1);
+    r->rip = image_base + MatchingRegion + 4;
+    return GUEST_HOOK_JUMP;
+}
+
+/// The Hunter's Dream (BB_ONLINE=1, BB_NET_BACKEND=thd) starts Matching Regions at Worldwide, as bbhost 0.2.31;
+/// BB_MATCHING_REGION=game keeps the game's default.
+const char* InstallMatching(int& no_slot) {
+    const auto env = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v ? v : "";
+    };
+    worldwide = std::strcmp(env("BB_ONLINE"), "1") == 0 && std::strcmp(env("BB_NET_BACKEND"), "thd") == 0 &&
+                std::strcmp(env("BB_MATCHING_REGION"), "game") != 0;
+    const char* what = BbLanternHooks::Install(MatchingRegion, MatchingRegionGame.data(), MatchingRegionGame.size(), MatchingRegionSlot,
+                                               nullptr, no_slot, {image_base + MatchingRegion + 4});
+    if (std::strcmp(what, "on") != 0) return what;
+    return worldwide ? "Worldwide" : "the game's (not The Hunter's Dream, or BB_MATCHING_REGION=game)";
+}
+
+/// BB_SIGN_TIMEOUT (seconds, at most 600): how long a summon sign entry lasts (the game's 180 s). A data write.
+const char* SetSignTimeout() {
+#ifdef BB_HOOK_SITE_DUMP
+    return "the game's"; // the catalog generator prints the bytes the patchers write: rodata is no code
+#else
+    const char* env = std::getenv("BB_SIGN_TIMEOUT");
+    const long seconds = env ? std::strtol(env, nullptr, 10) : 0;
+    if (seconds <= 0 || seconds == 180) return "the game's";
+    if (!Matches(AgeCheck, AgeCheckHead)) return "the game's (the age check is not 1.09's)";
+    std::int32_t disp = 0;
+    std::memcpy(&disp, reinterpret_cast<const void*>(image_base + AgeCheck + 4), 4);
+    const u64 limit = AgeCheck + 8 + u64(std::int64_t(disp));
+    if (limit + 4 > image_size || Load<float>(image_base + limit) != GameTimeout) return "the game's (its limit is not 180 s)";
+    const float wanted = float(std::min(seconds, LongestTimeout));
+    Store<float>(image_base + limit, wanted); // the loader sets the image's protection after bbgpu_patch_image
+    static char text[48];
+    std::snprintf(text, sizeof(text), "%.0f s", double(wanted));
+    return text;
+#endif
+}
+} // namespace Online
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -530,9 +592,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* steps = FrameSteps::Install(no_slot);
     const char* effects = Graphics::InstallEffects(no_slot);
     const char* shadows = Graphics::InstallShadows(no_slot);
+    const char* matching = Online::InstallMatching(no_slot);
+    const char* sign = Online::SetSignTimeout();
     std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s, fixed steps at the held "
-                "frame rate %s, live SSAO/AA/motion blur switches %s, shadow distance %s%s\n", jobs, respawn, guard, steps,
-                effects, shadows,
+                "frame rate %s, live SSAO/AA/motion blur switches %s, shadow distance %s, Matching Regions %s, sign timeout %s%s\n",
+                jobs, respawn, guard, steps, effects, shadows, matching, sign,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
