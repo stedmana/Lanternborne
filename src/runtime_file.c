@@ -37,13 +37,20 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file. */
-typedef struct { int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
+/* pins: operations using the descriptor right now (pin/unpin). A close marks the file closing (new operations
+ * see EBADF) and waits for the pins to go before it closes the host descriptor and frees the slot: a close racing
+ * a read can no longer close, or let an open reuse, the host descriptor the read is using. */
+typedef struct {
+    int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp;
+    unsigned pins; int closing;
+} File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t unpinned=PTHREAD_COND_INITIALIZER; /* a closing file's last pin went (with lock) */
 
 static int save_path(const char *p) { return p && !strncmp(p,"/savedata",9); }
 static int temp_name(const char *name) {
@@ -215,8 +222,25 @@ static void convert_stat(const struct stat *s,GuestStat *g) {
     g->birthtime=g->ctime;
 }
 static File *get(int fd) {
-    if (fd<3 || fd>=MAX_FILES || !files[fd].used) return NULL;
+    if (fd<3 || fd>=MAX_FILES || !files[fd].used || files[fd].closing) return NULL;
     return &files[fd];
+}
+/* A guest descriptor held for one operation: file NULL for stdio (0-2, host = fd) and for a bad descriptor
+ * (host -1). The File stays valid, and its host descriptor open, until unpin. */
+typedef struct { File *file; int host; } Pinned;
+static Pinned pin(int fd) {
+    if (fd>=0 && fd<3) return (Pinned){NULL,fd};
+    pthread_mutex_lock(&lock);
+    File *f=get(fd);
+    if (f) ++f->pins;
+    pthread_mutex_unlock(&lock);
+    return f ? (Pinned){f,f->host} : (Pinned){NULL,-1};
+}
+static void unpin(Pinned p) {
+    if (!p.file) return;
+    pthread_mutex_lock(&lock);
+    if (!--p.file->pins && p.file->closing) pthread_cond_broadcast(&unpinned);
+    pthread_mutex_unlock(&lock);
 }
 /* BB_AUDIO_TRACE=1: sound file opens and failed reads (missing game sounds). */
 static int audio_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_AUDIO_TRACE"); v=e && e[0]=='1'; } return v; }
@@ -366,6 +390,8 @@ static int64_t do_close(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+    f->closing=1; /* new operations get EBADF; the slot stays taken until the last pin goes */
+    while (f->pins) pthread_cond_wait(&unpinned,&lock);
     File closed=*f;
     *f=(File){0};
     pthread_mutex_unlock(&lock);
@@ -378,18 +404,15 @@ static int64_t do_close(int fd) {
     free(closed.commit); free(closed.temp);
     return result;
 }
-static int host_fd(int fd) {
-    if (fd>=0 && fd<3) return fd;
-    File *f=get(fd);
-    return f ? f->host : -1;
-}
-static int host_fd_written(int fd) {
-    if (fd>=0 && fd<3) return fd;
-    File *f=get(fd);
-    if (!f) return -1;
-    if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
-    f->dirty=1;
-    return f->host;
+/* pin for a write: a save file's copy is committed at close only once written. */
+static Pinned pin_written(int fd) {
+    Pinned p=pin(fd);
+    File *f=p.file;
+    if (f) {
+        if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
+        f->dirty=1;
+    }
+    return p;
 }
 /* The GPU side is told of the write first (runtime_memory_note_write: its tracking unprotects the
  * range). Pages protected again meanwhile would make the kernel's copy fail with EFAULT instead
@@ -468,7 +491,8 @@ static void note_read(int fd,int h,const void *buffer,uint64_t size,int64_t offs
     errno=err;
 }
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
-    int h=host_fd(fd);
+    const Pinned p=pin(fd);
+    const int h=p.host;
     if (h<0) { errno=EBADF; note_read(fd,-1,buffer,size,0,0,-1); return -EBADF; }
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size); /* no granule promotion freezes the pages meanwhile */
@@ -476,13 +500,17 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     ssize_t n=read_retrying(h,buffer,size,0,0);
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,0,0,n);
     runtime_memory_io_end(guard);
+    const int err=errno;
+    unpin(p);
+    errno=err;
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd(fd);
+    const Pinned p=pin(fd);
+    const int h=p.host;
     if (h<0) { errno=EBADF; note_read(fd,-1,buffer,size,offset,1,-1); return -EBADF; }
     runtime_memory_note_write((uintptr_t)buffer,size);
     void *guard=runtime_memory_io_begin((uintptr_t)buffer,size);
@@ -490,6 +518,9 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     ssize_t n=read_retrying(h,buffer,size,offset,1);
     if (n<0 || (n>0 && (uint64_t)n<size)) note_read(fd,h,buffer,size,offset,1,n);
     runtime_memory_io_end(guard);
+    const int err=errno;
+    unpin(p);
+    errno=err;
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     if (n>0) runtime_memory_note_write((uintptr_t)buffer,(uint64_t)n); /* and once the data is there */
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -561,43 +592,52 @@ size_t runtime_panic_text(char *out,size_t size) {
     return n;
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
     touch_for_read(buffer,size);
     if (fd==1 || fd==2) panic_note_output((const char *)buffer,size);
-    ssize_t n=write(h,buffer,size);
-    if (n<0) return -errno;
-    __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
-    return n;
+    ssize_t n=write(p.host,buffer,size);
+    const int64_t result=n<0 ? -errno : n;
+    unpin(p);
+    if (n>=0) __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
+    return result;
 }
 static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
     touch_for_read(buffer,size);
-    ssize_t n=pwrite(h,buffer,size,offset);
-    return n<0 ? -errno : n;
+    ssize_t n=pwrite(p.host,buffer,size,offset);
+    const int64_t result=n<0 ? -errno : n;
+    unpin(p);
+    return result;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
-    if (save_trace()) { File *t=get(fd); if (t && save_path(t->path)) printf("Save trace: lseek(fd %d, %lld, %d)\n",fd,(long long)offset,whence); }
-    File *f=get(fd);
-    if (!f) return -EBADF;
-    if (whence<0 || whence>2) return -EINVAL;
-    if (f->dir) {
+    const Pinned p=pin(fd);
+    File *f=p.file;
+    if (!f) return -EBADF; /* stdio too, as before */
+    if (save_trace() && save_path(f->path)) printf("Save trace: lseek(fd %d, %lld, %d)\n",fd,(long long)offset,whence);
+    int64_t result;
+    if (whence<0 || whence>2) result=-EINVAL;
+    else if (f->dir) {
         /* Directory offsets are entry indices for getdirentries. */
-        if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
-        return -EINVAL;
+        if (whence==0 && offset>=0) { f->position=(size_t)offset; result=offset; }
+        else result=-EINVAL;
+    } else {
+        off_t r=lseek(f->host,offset,whence);
+        result=r<0 ? -errno : r;
     }
-    off_t r=lseek(f->host,offset,whence);
-    return r<0 ? -errno : r;
+    unpin(p);
+    return result;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
-    if (save_trace()) { File *t=get(fd); if (t && save_path(t->path)) printf("Save trace: fstat(fd %d)\n",fd); }
-    int h=host_fd(fd);
-    if (h<0) return -EBADF;
-    if (!out) return -EFAULT;
+    const Pinned p=pin(fd);
+    if (p.host<0) return -EBADF;
+    if (save_trace() && p.file && save_path(p.file->path)) printf("Save trace: fstat(fd %d)\n",fd);
     struct stat s;
-    if (fstat(h,&s)) return -errno;
-    convert_stat(&s,out); return 0;
+    int64_t result=!out ? -EFAULT : fstat(p.host,&s) ? -errno : 0;
+    unpin(p);
+    if (!result) convert_stat(&s,out);
+    return result;
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
     char path[1024]; struct stat s;
@@ -661,9 +701,11 @@ static int64_t do_rename(const char *from,const char *to) {
     return r;
 }
 static int64_t do_ftruncate(int fd,int64_t length) {
-    int h=host_fd_written(fd);
-    if (h<0) return -EBADF;
-    return ftruncate(h,length) ? -errno : 0;
+    const Pinned p=pin_written(fd);
+    if (p.host<0) return -EBADF;
+    const int64_t result=ftruncate(p.host,length) ? -errno : 0;
+    unpin(p);
+    return result;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
@@ -674,7 +716,13 @@ static int64_t do_truncate(const char *guest,int64_t length) {
     if (save_trace() && save_path(guest)) printf("Save trace: truncate(%s, %lld)\n",guest,(long long)length);
     return truncate(path,length) ? -errno : 0;
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t do_fsync(int fd) {
+    const Pinned p=pin(fd);
+    if (p.host<0) return -EBADF;
+    const int64_t result=fsync(p.host) ? -errno : 0;
+    unpin(p);
+    return result;
+}
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
