@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -66,9 +67,20 @@ public:
     void Suspend(bool inside_render_pass) override;
     void Resume(bool inside_render_pass) override;
 
+    /// Lantern Engine F65 (BB_OCCLUSION_STEADY=1, off): the render pass about to begin draws a
+    /// reduced scene of this size (Shader::PushData::scene_size, 0: native). Its segments' samples
+    /// are scaled to the native scene (occlusion_resolve.comp). Recording thread.
+    void SetPassScale(u32 packed_scene_size);
+    /// BB_OCCLUSION_STEADY=1: counts scaled to the native scene, and each query's samples the
+    /// largest of its last 5 measurements (occlusion_resolve.comp). Needs the begin/end layout
+    /// (BB_OCCLUSION_INTERVALS on).
+    static bool Steady();
+
 private:
     static constexpr u32 NumSlots = 4096;
     static constexpr u32 ResetBatch = 512;
+    static constexpr u32 HistoryEntries = 4096; ///< occlusion_resolve.comp HistorySize
+    static constexpr u32 HistoryEntrySize = 32; ///< tag, next, 5 samples (std430)
 
     struct Pending {
         u64 address; ///< device address of the first counter
@@ -76,6 +88,7 @@ private:
         u64 upto; ///< segments ended before the event
         VAddr guest_address = 0; ///< statistics (written_at)
         u64 id = 0;              ///< the event's number (BB_OCCLUSION_READ_TRACE)
+        bool end = false;        ///< Steady: closes a query whose begin is 8 bytes before
     };
     /// An event on a page watched for the game's first access (BB_OCCLUSION_READ_TRACE).
     struct Watched {
@@ -95,6 +108,8 @@ private:
     bool Counting() const;
     /// An event opens (its begin counters) or closes (the end counters 8 bytes on) a query.
     void NoteInterval(VAddr address);
+    /// The event at `address` would close an open query (NoteInterval's layout).
+    bool ClosesQuery(VAddr address) const;
     /// Outside a render pass: the ended segments added up, the pending events written.
     void Resolve();
     /// Outside a render pass: query slots reset ahead of the segments that will use them.
@@ -107,6 +122,10 @@ private:
     vk::UniqueQueryPool pool;
     std::unique_ptr<VideoCore::Buffer> results; ///< segment results copied for the resolve
     std::unique_ptr<VideoCore::Buffer> total;   ///< the running sample count (64-bit)
+    std::unique_ptr<VideoCore::Buffer> history; ///< Steady: each query's last measurements
+    bool history_cleared = false;
+    std::array<u32, NumSlots> segment_scale{}; ///< Steady: 16.16 native scale of each slot's segment
+    std::atomic<u32> pass_scale{1u << 16};     ///< of the render pass begun last (SetPassScale)
     vk::UniqueDescriptorSetLayout set_layout;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniquePipeline pipeline;

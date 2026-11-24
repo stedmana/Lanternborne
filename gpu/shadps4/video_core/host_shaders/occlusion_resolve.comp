@@ -5,29 +5,54 @@
 // blocks write theirs: one 64-bit counter per block, 16 bytes apart, the first with the total,
 // the others zero, all with the valid bit (63). The game takes end minus begin over the blocks:
 // the samples between its two events. 64-bit values are (low, high) dword pairs.
+//
+// Lantern Engine F65 (occlusion_model.h: ScaleToNative, SteadyCount), BB_OCCLUSION_STEADY=1:
+// - scale (push.mode bit 0): each segment's samples are scaled to the native 1920x1080 scene
+//   (16.16 factor per segment, from its render pass's reduced scene size; rounded up, never below
+//   the raw count, so zero stays zero and anything seen stays seen);
+// - steady (bit 1): at a query's end event (Event.pairs bit 31) the samples since its begin are the
+//   largest of its last 5 measurements (a direct-mapped history by end address; a new or evicted
+//   query starts at 1 sample each, so it reads visible until it was measured 5 times). An object
+//   that a jittered, reduced scene shows in one frame and not the next stays visible.
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
 layout(local_size_x = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Counters {
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer Counters {
     uvec2 counters[];
 };
 
 struct Event {
     uvec2 address; // device address of the first block's counter
-    uint pairs;    // depth blocks
+    uint pairs;    // depth blocks; bit 31: the end of a query whose begin is 8 bytes before
     uint upto;     // segments (from the first of this resolve) before the event
+};
+
+const uint EndFlag = 0x80000000u;
+const uint ModeScale = 1u;
+const uint ModeSteady = 2u;
+const uint HistorySize = 4096u; // entries (vk_occlusion.h OcclusionQueries::HistoryEntries)
+const uint Window = 5u;
+
+struct History {
+    uvec2 tag;          // end counter's device address (0: empty)
+    uint next;          // the slot the next measurement goes to
+    uint samples[Window];
 };
 
 layout(std430, binding = 0) readonly buffer Results { uvec2 results[]; };
 layout(std430, binding = 1) buffer Total { uvec2 total; };
 layout(std430, binding = 2) readonly buffer Events { Event events[]; };
+layout(std430, binding = 3) readonly buffer Scales { uint scales[]; }; // per segment, 16.16
+layout(std430, binding = 4) buffer Histories { History histories[]; };
 
 layout(push_constant) uniform Push {
     uint count;  // segments to add
     uint events; // events to write
+    uint mode;   // ModeScale | ModeSteady
+    uint pad;
 } push;
 
 uvec2 Add(uvec2 a, uvec2 b) {
@@ -36,23 +61,83 @@ uvec2 Add(uvec2 a, uvec2 b) {
     return uvec2(low, a.y + b.y + carry);
 }
 
+uvec2 Sub(uvec2 a, uvec2 b) {
+    uint borrow;
+    const uint low = usubBorrow(a.x, b.x, borrow);
+    return uvec2(low, a.y - b.y - borrow);
+}
+
+// A segment's samples, scaled to the native scene when asked: ceil(raw * scale / 65536).
+uvec2 Segment(uint segment) {
+    const uvec2 raw = results[segment];
+    if ((push.mode & ModeScale) == 0u) {
+        return raw;
+    }
+    const uint scale = scales[segment];
+    if (scale <= 65536u || raw.y != 0u) {
+        return raw; // native (or more samples than a scene has: as counted)
+    }
+    uint high, low;
+    umulExtended(raw.x, scale, high, low);
+    uint carry;
+    low = uaddCarry(low, 0xFFFFu, carry);
+    high += carry;
+    return uvec2((low >> 16) | (high << 16), high >> 16);
+}
+
+// The largest of a query's last Window measurements, this one included.
+uint Steady(uvec2 tag, uint samples) {
+    const uint index = ((tag.x >> 3) ^ (tag.y * 0x9E3779B1u)) % HistorySize;
+    if (histories[index].tag != tag) {
+        histories[index].tag = tag;
+        histories[index].next = 0u;
+        for (uint i = 0u; i < Window; ++i) {
+            histories[index].samples[i] = 1u; // unseen: visible until measured Window times
+        }
+    }
+    const uint next = histories[index].next % Window;
+    histories[index].samples[next] = samples;
+    histories[index].next = (next + 1u) % Window;
+    uint largest = 0u;
+    for (uint i = 0u; i < Window; ++i) {
+        largest = max(largest, histories[index].samples[i]);
+    }
+    return largest;
+}
+
 void main() {
     uvec2 sum = total;
     uint segment = 0;
+    const uint valid = 0x80000000u;
     for (uint e = 0; e < push.events; ++e) {
         const Event event = events[e];
         for (; segment < event.upto && segment < push.count; ++segment) {
-            sum = Add(sum, results[segment]);
+            sum = Add(sum, Segment(segment));
         }
         Counters guest = Counters(event.address);
-        const uint valid = 0x80000000u;
-        guest.counters[0] = uvec2(sum.x, (sum.y & 0x7fffffffu) | valid);
-        for (uint i = 1; i < event.pairs; ++i) {
+        uvec2 value = sum;
+        if ((push.mode & ModeSteady) != 0u && (event.pairs & EndFlag) != 0u) {
+            // The begin counter this resolve or an earlier one wrote, 8 bytes before (in the same
+            // buffer: OcclusionQueries::Event obtained both).
+            Counters begin_counter = Counters(Sub(event.address, uvec2(8u, 0u)));
+            const uvec2 begin = begin_counter.counters[0];
+            const uvec2 begin_total = uvec2(begin.x, begin.y & 0x7fffffffu);
+            if ((begin.y & valid) != 0u) {
+                const uvec2 passed = Sub(sum, begin_total);
+                const bool fits = passed.y == 0u && (sum.y > begin_total.y ||
+                                                     (sum.y == begin_total.y && sum.x >= begin_total.x));
+                const uint samples = fits ? passed.x : 0xFFFFFFFFu;
+                value = Add(begin_total, uvec2(Steady(event.address, samples), 0u));
+            }
+        }
+        guest.counters[0] = uvec2(value.x, (value.y & 0x7fffffffu) | valid);
+        const uint pairs = event.pairs & ~EndFlag;
+        for (uint i = 1; i < pairs; ++i) {
             guest.counters[i * 2] = uvec2(0u, valid);
         }
     }
     for (; segment < push.count; ++segment) {
-        sum = Add(sum, results[segment]);
+        sum = Add(sum, Segment(segment));
     }
     total = sum;
 }

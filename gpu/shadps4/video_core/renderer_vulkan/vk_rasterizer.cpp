@@ -1999,6 +1999,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (occlusion) {
+        occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
+    }
     scheduler.BeginRendering(state);
     // bbport: the push constants after the pass has begun: what starting it records may be a
     // compute dispatch (occlusion results, GPU profiler marks) with push constants of its own,
@@ -2161,6 +2164,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (occlusion) {
+        occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
+    }
     scheduler.BeginRendering(state);
     // bbport: after the pass has begun (as in Draw).
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
