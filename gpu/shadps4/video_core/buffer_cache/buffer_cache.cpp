@@ -3306,7 +3306,8 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     //                    (dynamic marks, GPU writes over armed blocks, images becoming GPU-written);
     //                    not for texel buffers (any image or metadata there counts: evaluated);
     //   Mapping / Cross  the mapping table (phys and mapping bounds; the granule size is fixed);
-    //   Dynamic          the mapping table (marks are dropped only when the mapping changes).
+    //   Dynamic          the mapping table (marks are dropped when the mapping changes) and
+    //                    BbUma::Dynamic::RetryEpoch (a retry dropped them, BB_UMA_DYNAMIC_RETRY).
     // GPU data, image and backoff refusals and promotions are not remembered (evaluated each time).
     enum class Verdict : u8 { None, Direct, Mapping, Cross, Dynamic };
     struct Memo {
@@ -3323,6 +3324,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     // Read before anything is evaluated: a change during the evaluation leaves the memo stale.
     const u64 generation = __atomic_load_n(generation_ptr, __ATOMIC_ACQUIRE);
     const u64 epoch = BbUma::verdict_epoch.load(std::memory_order_acquire);
+    const u64 retry_epoch = BbUma::Dynamic::RetryEpoch();
     const bool memo_usable = (generation & 1) == 0; // odd: the table is being changed
     Memo& memo = memos[((device_addr >> 4) ^ (u64(size) * 0x9E3779B1u) ^ (is_texel_buffer ? 1 : 0)) %
                        memos.size()];
@@ -3348,8 +3350,12 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
             by_class(1);
             return std::nullopt;
         case Verdict::Dynamic:
+            if (memo.epoch != retry_epoch) {
+                break; // a retry may have dropped the marks: evaluated again
+            }
             counters.refused_dynamic.fetch_add(1, std::memory_order_relaxed);
             by_class(2);
+            BbUma::Dynamic::NoteWanted(device_addr, size);
             return std::nullopt;
         case Verdict::Direct:
             // A granule being demoted refuses (UmaUse): evaluated again below (it may be another
@@ -3367,7 +3373,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     const auto remember = [&](Verdict verdict, std::pair<const Buffer*, u64> source = {},
                               const BbGuestMemory::Chunk* chunk = nullptr) {
         if (memo_usable && !(verdict == Verdict::Direct && is_texel_buffer)) {
-            memo = {device_addr, size, is_texel_buffer, verdict, generation, epoch, source, chunk};
+            memo = {device_addr, size,   is_texel_buffer,
+                    verdict,     generation, verdict == Verdict::Dynamic ? retry_epoch : epoch,
+                    source,      chunk};
         }
     };
     // One direct mapping and one granule: the granule's buffer holds the whole range.
@@ -3393,6 +3401,7 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::UmaDirect(VAddr device
     if (BbUma::Dynamic::Any(device_addr, size)) {
         counters.refused_dynamic.fetch_add(1, std::memory_order_relaxed);
         by_class(2);
+        BbUma::Dynamic::NoteWanted(device_addr, size);
         remember(Verdict::Dynamic);
         return std::nullopt;
     }
@@ -3749,6 +3758,32 @@ void BufferCache::UmaDemoterLoop(std::stop_token stop) {
             std::fflush(stdout);
         }
         const u32 now = std::max<u32>(BbStats::coarse_second.load(std::memory_order_relaxed), 1);
+        // 0. Dynamic regions due for a retry (BB_UMA_DYNAMIC_RETRY): bound in place again, their
+        // trap armed again by the next binding. Not one with a trap bit left on a page this
+        // manager held when it became dynamic (its release lifts it; retried after that).
+        if (BbUma::Dynamic::ProcessRetries(
+                [](void*, u64 region) {
+                    const VAddr base = VAddr(region) << BbUma::Dynamic::RegionShift;
+                    for (VAddr p = base; p < base + BbUma::Dynamic::RegionBytes; p += 4096) {
+                        if (BbLayer::WriteTraps::Reasons(p) & BbLayer::WriteTraps::UmaWatch) {
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+                nullptr) != 0) {
+            const u64 retries = counters.dynamic_retries.load(std::memory_order_relaxed);
+            if ((retries & (retries - 1)) == 0) {
+                std::printf("UMA: %llu dynamic regions retried in place (BB_UMA_DYNAMIC_RETRY=%u s, "
+                            "%u MiB/s), %llu written again soon after (wait doubled), %llu not "
+                            "tracked\n",
+                            (unsigned long long)retries, BbUma::Dynamic::RetrySeconds(),
+                            BbUma::Dynamic::RetryMiBPerSecond(),
+                            (unsigned long long)counters.dynamic_retry_strikes.load(),
+                            (unsigned long long)counters.dynamic_retry_untracked.load());
+                std::fflush(stdout);
+            }
+        }
         // 1. Granules marked: demoted once the GPU is past their last binding in place.
         Vulkan::Semaphore& work = *scheduler.GetWorkSemaphore();
         if (!pending.empty()) {

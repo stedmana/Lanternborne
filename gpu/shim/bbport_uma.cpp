@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #endif
 #include "bbport_guest_memory.h"
+#include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
 extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
@@ -328,7 +329,177 @@ static_assert(RegionBlocks == 32, "a region is half a bitmap word");
 u64 RegionShiftInWord(u64 region) {
     return (region & 1) * 32;
 }
+
+// ---- retry state per region (BB_UMA_DYNAMIC_RETRY) ----
+// A fixed open-addressed table, lock-free (MarkRegion runs in the fault handler: no lock, no
+// allocation). Entries are never removed (a region of guest VA keeps its slot; the game's mappings
+// come back at the same addresses); 16384 slots cover 32 GiB of distinct regions. Past that, new
+// regions are not tracked: they stay dynamic, as before.
+constexpr u32 RetrySlots = 16384;
+constexpr u32 MaxStrikes = 5; // 32x
+struct RetryEntry {
+    std::atomic<u32> key{0};     ///< region + 1 (0: free)
+    std::atomic<u32> since{0};   ///< coarse second it became dynamic (0: not dynamic by us)
+    std::atomic<u32> retried{0}; ///< coarse second of the last retry (0: none since the last mark)
+    std::atomic<u32> wanted{0};  ///< coarse second a binding was last refused over it
+    std::atomic<u32> strikes{0}; ///< written again soon after a retry: the wait is 2^strikes longer
+};
+RetryEntry retry_table[RetrySlots];
+std::atomic<u64> retry_epoch{0};
+std::atomic<u32> retry_cursor{0};
+
+u32 Now() {
+    return std::max<u32>(BbStats::coarse_second.load(std::memory_order_relaxed), 1);
+}
+
+u32 SlotOf(u64 region) {
+    u64 h = region * 0x9E3779B97F4A7C15ull;
+    return static_cast<u32>(h >> 50) % RetrySlots;
+}
+
+/// The region's entry, made when `create`; nullptr when absent (or the table is full).
+RetryEntry* FindEntry(u64 region, bool create) {
+    if (region >= 0xffffffffull) {
+        return nullptr;
+    }
+    const u32 key = static_cast<u32>(region + 1);
+    u32 slot = SlotOf(region);
+    for (u32 probe = 0; probe < 64; ++probe, slot = (slot + 1) % RetrySlots) {
+        RetryEntry& entry = retry_table[slot];
+        u32 seen = entry.key.load(std::memory_order_acquire);
+        if (seen == key) {
+            return &entry;
+        }
+        if (seen != 0) {
+            continue;
+        }
+        if (!create) {
+            return nullptr;
+        }
+        if (entry.key.compare_exchange_strong(seen, key, std::memory_order_acq_rel) || seen == key) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+/// A region became dynamic (fresh marks). Signal-safe.
+void NoteMarked(u64 region) {
+    if (RetrySeconds() == 0) {
+        return;
+    }
+    RetryEntry* entry = FindEntry(region, true);
+    if (!entry) {
+        counters.dynamic_retry_untracked.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const u32 now = Now();
+    const u32 retried = entry->retried.exchange(0, std::memory_order_acq_rel);
+    if (retried != 0) {
+        // Back from a retry: written again within four waits -> twice the wait; later -> from
+        // the start (it was not per-frame data after all, only filled again).
+        const u32 strikes = entry->strikes.load(std::memory_order_relaxed);
+        const u64 wait = u64{RetrySeconds()} << strikes;
+        if (now - retried < 4 * wait) {
+            entry->strikes.store(std::min(strikes + 1, MaxStrikes), std::memory_order_relaxed);
+            counters.dynamic_retry_strikes.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            entry->strikes.store(0, std::memory_order_relaxed);
+        }
+    }
+    entry->since.store(now, std::memory_order_release);
+}
 } // namespace
+
+u32 RetrySeconds() {
+    // No function-local static: the first call may come from the fault handler (NoteMarked).
+    static std::atomic<int> cached{-1};
+    int seconds = cached.load(std::memory_order_relaxed);
+    if (seconds < 0) {
+        const char* env = std::getenv("BB_UMA_DYNAMIC_RETRY");
+        seconds = env && *env
+                      ? static_cast<int>(std::min<unsigned long>(std::strtoul(env, nullptr, 10), 3600))
+                      : 10;
+        cached.store(seconds, std::memory_order_relaxed);
+    }
+    return static_cast<u32>(seconds);
+}
+
+u32 RetryMiBPerSecond() {
+    static const u32 mib = [] {
+        const char* env = std::getenv("BB_UMA_DYNAMIC_RETRY_MB");
+        const unsigned long value = env && *env ? std::strtoul(env, nullptr, 10) : 8;
+        return static_cast<u32>(std::clamp<unsigned long>(value, RegionBytes / MiB, 1024));
+    }();
+    return mib;
+}
+
+u64 RetryEpoch() {
+    return retry_epoch.load(std::memory_order_acquire);
+}
+
+void NoteWanted(u64 address, u64 size) {
+    if (RetrySeconds() == 0 || size == 0) {
+        return;
+    }
+    const u32 now = Now();
+    const u64 first = address >> RegionShift, last = (address + size - 1) >> RegionShift;
+    for (u64 region = first; region <= last && region - first < 4; ++region) {
+        if (RetryEntry* entry = FindEntry(region, false);
+            entry && entry->wanted.load(std::memory_order_relaxed) != now) {
+            entry->wanted.store(now, std::memory_order_relaxed);
+        }
+    }
+}
+
+u32 ProcessRetries(bool (*clearable)(void* context, u64 region), void* context) {
+    const u32 base = RetrySeconds();
+    std::atomic<u64>* table = Table(false);
+    if (base == 0 || !table || !Maps::ArmingAllowed()) {
+        return 0; // past the mapping cap a retried region could not be armed anyway
+    }
+    const u32 now = Now();
+    u32 budget = std::max<u32>(RetryMiBPerSecond() / static_cast<u32>(RegionBytes / MiB), 1);
+    u32 done = 0;
+    // A rotating start: every slot gets its turn when the budget runs out early.
+    const u32 start = retry_cursor.load(std::memory_order_relaxed);
+    u32 i = 0;
+    for (; i < RetrySlots && budget != 0; ++i) {
+        RetryEntry& entry = retry_table[(start + i) % RetrySlots];
+        const u32 key = entry.key.load(std::memory_order_acquire);
+        const u32 since = entry.since.load(std::memory_order_acquire);
+        if (key == 0 || since == 0 || entry.retried.load(std::memory_order_relaxed) != 0) {
+            continue;
+        }
+        const u64 region = u64{key} - 1;
+        const u32 strikes = entry.strikes.load(std::memory_order_relaxed);
+        const u32 wanted = entry.wanted.load(std::memory_order_relaxed);
+        if (now - since < (u64{base} << strikes) || wanted == 0 || now - wanted > 2) {
+            continue; // not due, or nothing binds it now (a copy costs nothing then)
+        }
+        if (RegionDynamic(region) == 0) {
+            entry.since.store(0, std::memory_order_relaxed); // the mapping changed (Forget)
+            continue;
+        }
+        if (clearable && !clearable(context, region)) {
+            continue;
+        }
+        // Forget the dynamic marks; armed marks (a verify mismatch leaves them) keep their trap.
+        const u64 block = region * RegionBlocks;
+        const u64 mask = u64{0xffffffffu} << RegionShiftInWord(region);
+        entry.since.store(0, std::memory_order_relaxed);
+        entry.retried.store(now, std::memory_order_release);
+        DynamicWord(table, block)->fetch_and(~mask, std::memory_order_acq_rel);
+        counters.dynamic_retries.fetch_add(1, std::memory_order_relaxed);
+        --budget;
+        ++done;
+    }
+    retry_cursor.store((start + i) % RetrySlots, std::memory_order_relaxed);
+    if (done != 0) {
+        retry_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return done;
+}
 
 u32 RegionArmed(u64 region) {
     std::atomic<u64>* table = Table(false);
@@ -387,6 +558,7 @@ Marked MarkRegion(u64 region) {
     counters.dynamic_blocks.fetch_add(static_cast<u64>(std::popcount(fresh)),
                                       std::memory_order_relaxed);
     counters.dynamic_regions.fetch_add(1, std::memory_order_relaxed);
+    NoteMarked(region);
     NoteVerdictChange();
     return marked;
 }
@@ -415,6 +587,7 @@ void MarkRange(u64 address, u64 size) {
                                               std::memory_order_relaxed);
             counters.dynamic_regions.fetch_add(1, std::memory_order_relaxed);
             counters.dynamic_verify.fetch_add(1, std::memory_order_relaxed);
+            NoteMarked(region);
         }
     }
     if (any) {
