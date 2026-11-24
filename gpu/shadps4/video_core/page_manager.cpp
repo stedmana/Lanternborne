@@ -117,6 +117,12 @@ u64 NoteFaultSite(void* context, VAddr address) {
     const u64* g = regs.gpr;
     current_fault_rip = 0;
     const u64 rip = in_guest == GUEST_CPU_IN_GUEST ? regs.rip : u64(guest_cpu_host_pc(context));
+    // bbport (Lantern Engine, S1-F68): the fault-site table (its caller read is 1-2
+    // process_vm_readv syscalls on every fault) only with diagnostics on (BB_FRAME_STATS=1). The
+    // rip itself is returned either way: ExtendWriteFault needs it.
+    if (!BbStats::enabled) {
+        return rip;
+    }
     const bool guest_code = rip >= GuestImage && rip < GuestImageEnd;
     u64 caller = 0;
     if (in_guest == GUEST_CPU_IN_HOST_CALL) {
@@ -711,9 +717,16 @@ struct PageManager::Impl {
         };
 
         // Iterate requested pages
+        // bbport (Lantern Engine, S1-F68; BB_TRACK_MAPPED_CHECK=1 restores it): the check behind
+        // this warning asked the rasterizer's mapped ranges (a shared lock and an interval
+        // lookup) on every protection change; it only ever logged.
+        static const bool check_mapped = [] {
+            const char* env = std::getenv("BB_TRACK_MAPPED_CHECK");
+            return env && env[0] == '1';
+        }();
         const u64 aligned_addr = page << PM_PAGE_BITS;
         const u64 aligned_end = page_end << PM_PAGE_BITS;
-        if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
+        if (check_mapped && !rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
             LOG_WARNING(Render,
                         "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
                         aligned_addr, aligned_end);
