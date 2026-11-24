@@ -8,8 +8,34 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 typedef struct { int type; } GuestAttr;
-typedef struct { pthread_mutex_t native; } GuestMutex;
+/* type: the PS4 mutex type (1 errorcheck, 2 recursive, 3 normal, 4 adaptive). For recursive mutexes the runtime
+ * also keeps the owner (host tid) and the hold depth, written only by the thread holding `native`: a condition
+ * wait on a recursive mutex held N deep must release all N levels (host pthread_cond_wait releases one, so the
+ * waiter would sleep holding the mutex and its signaller could never take it) and take all N back after. */
+typedef struct { pthread_mutex_t native; int type; pid_t owner; uint32_t depth; } GuestMutex;
+enum { MUTEX_RECURSIVE = 2 };
+static pid_t self_tid(void) {
+    static __thread pid_t tid;
+    if (!tid) tid = (pid_t)syscall(SYS_gettid);
+    return tid;
+}
+/* After a successful host lock (lock, trylock, timedlock) of `m` by this thread. */
+static void note_locked(GuestMutex *m) {
+    if (m->type != MUTEX_RECURSIVE) return;
+    const pid_t self = self_tid();
+    /* owner is self only if this thread already held it: a full release clears it before unlocking. */
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) ++m->depth;
+    else { __atomic_store_n(&m->owner, self, __ATOMIC_RELAXED); m->depth = 1; }
+}
+/* Before this thread unlocks `m` once. A recursive mutex this thread does not hold is left alone: the host
+ * unlock fails with EPERM. */
+static void note_unlocking(GuestMutex *m) {
+    if (m->type != MUTEX_RECURSIVE || __atomic_load_n(&m->owner, __ATOMIC_RELAXED) != self_tid()) return;
+    if (!--m->depth) __atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
+}
 /* Lock statistics. Every guest thread locks many times per frame, so the per-operation counters are kept only
  * while the wait profiler is on (BB_WAIT_PROFILE=1): one counter written by every thread bounces its cache
  * line between the CPU clusters (and plain ++ from many threads lost counts anyway). Creations are rare and
@@ -64,6 +90,7 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
+    mutex->type = type; mutex->owner = 0; mutex->depth = 0;
     *out = mutex; __atomic_fetch_add(&created, 1, __ATOMIC_RELAXED); return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
@@ -94,19 +121,20 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
         if (profile) runtime_wait_note(1, runtime_wait_clock() - start);
     }
     e = orbis_error(r);
-    if (!e) COUNT_OP(locks);
+    if (!e) { note_locked(*mutex); COUNT_OP(locks); }
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) COUNT_OP(locks);
+    if (!e) { note_locked(*mutex); COUNT_OP(locks); }
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
+    note_unlocking(*mutex);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (!e) COUNT_OP(unlocks);
     return e;
@@ -132,7 +160,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) COUNT_OP(locks);
+    if (!e) { note_locked(*mutex); COUNT_OP(locks); }
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
@@ -186,6 +214,25 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     if (old) { pthread_cond_destroy(&old->native); free(old); }
     return 0;
 }
+/* The host wait (end NULL: no timeout). A recursive mutex is released fully for the wait (all but one level
+ * here, the last by the host wait, atomically with the wait) and taken back to the same depth after; the host
+ * wait returns holding one level in every case (also on timeout or error), so the depth is always restored.
+ * Other types go straight to the host wait. */
+static int host_cond_wait(GuestCond *c, GuestMutex *m, const struct timespec *end) {
+    if (m->type != MUTEX_RECURSIVE)
+        return end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
+    const pid_t self = self_tid();
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) != self) return EPERM;
+    const uint32_t depth = m->depth;
+    /* Cleared while this thread still holds `native`: the next owner sets them after taking it. */
+    __atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED); m->depth = 0;
+    for (uint32_t i = 1; i < depth; ++i) pthread_mutex_unlock(&m->native);
+    const int e = end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
+    /* Held once again; the extra levels are re-entries of this thread's own recursive lock (no blocking). */
+    for (uint32_t i = 1; i < depth; ++i) pthread_mutex_lock(&m->native);
+    __atomic_store_n(&m->owner, self, __ATOMIC_RELAXED); m->depth = depth;
+    return e;
+}
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
@@ -194,7 +241,7 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     COUNT_OP(waits);
     const int profile = runtime_wait_profiling();
     const uint64_t start = profile ? runtime_wait_clock() : 0;
-    const int e2 = pthread_cond_wait(&c->native, &(*mutex)->native);
+    const int e2 = host_cond_wait(c, *mutex, NULL);
     if (profile) runtime_wait_note(0, runtime_wait_clock() - start);
     return orbis_error(e2);
 }
@@ -206,7 +253,7 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     COUNT_OP(waits);
     const int profile = runtime_wait_profiling();
     const uint64_t start = profile ? runtime_wait_clock() : 0;
-    const int e2 = pthread_cond_timedwait(&c->native, &(*mutex)->native, end);
+    const int e2 = host_cond_wait(c, *mutex, end);
     if (profile) runtime_wait_note(0, runtime_wait_clock() - start);
     return timed_error(e2);
 }
