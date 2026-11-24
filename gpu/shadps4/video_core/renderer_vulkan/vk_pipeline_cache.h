@@ -191,6 +191,12 @@ public:
         return profile;
     }
 
+    /// bbport (Lantern S1-F45): motion pipelines are selected only while object motion is on
+    /// (their set 1 is then bound by ObjectMotion::BindAddresses).
+    void SetObjectMotionEnabled(bool enabled) {
+        object_motion_enabled = enabled;
+    }
+
     /// bbport: makes what the GPU wrote to [address, address + size) visible to the CPU (the
     /// rasterizer's: drain, finish, read back). Called on the GPU command thread for a program
     /// that is not whole in the CPU's view (a copy into place by the GPU).
@@ -271,6 +277,7 @@ private:
     /// mip level, whose count needs the draw's descriptor.
     std::array<Shader::Backend::Bindings, MaxShaderStages> warmup_start{}, warmup_count{};
     bool warmup_mip_bindings = false;
+    bool object_motion_enabled = false;
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
 

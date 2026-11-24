@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/motion_history.h"
 
 #include "common/types.h"
+#include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
 
@@ -25,6 +26,10 @@ class ObjectMotion {
 public:
     ObjectMotion(const Instance& instance, Scheduler& scheduler);
     ~ObjectMotion();
+    /// bbport (Lantern S1-F45): set 1 of a motion pipeline's layout: the address table UBO.
+    static vk::UniqueDescriptorSetLayout CreateAddressLayout(vk::Device device);
+    /// Binds the address table (set 1) for a motion pipeline's draw. Requires Enabled().
+    void BindAddresses(vk::PipelineLayout layout);
 
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
@@ -103,6 +108,7 @@ private:
     // element 0 all zero (motion off).
     static constexpr u32 FrameSlots = 4;
     static constexpr u32 ParamsPerFrame = 8192;
+    static_assert(1 + FrameSlots * ParamsPerFrame == Shader::MotionVectors::ParamsCapacity);
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
     static constexpr u32 PositionsPerFrame = 4u << 20;
     Motion::History history{PositionsPerFrame};
@@ -113,6 +119,12 @@ private:
     u32* params_mapped{};
     vk::Buffer positions_buffer{};
     VmaAllocation positions_allocation{};
+    // Address table (MotionVectors::Addresses), immutable for the session.
+    vk::Buffer address_buffer{};
+    VmaAllocation address_allocation{};
+    vk::UniqueDescriptorSetLayout address_layout;
+    vk::UniqueDescriptorPool address_pool;
+    vk::DescriptorSet address_set;
 
     u64 frame = 0;
     u32 params_used = 0;

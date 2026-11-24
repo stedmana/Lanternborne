@@ -34,6 +34,11 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 12u;
 static constexpr u32 ShaderMetaVersion = 8u; // bbport: ImageResource::needs_native; 8: serdes writer no longer pads records (Lantern port)
 static constexpr u32 PipelineKeyVersion = 5u; // bbport: Info layout (ImageResource::needs_native)
+// bbport (Lantern S1-F45): the binary version of a motion vertex shader's record. Those read the
+// object-motion addresses from set 1 (MotionVectors::Addresses) instead of SPIR-V constants, so
+// they load in a later process. Older motion records (process-local addresses, stored with
+// ShaderBinaryVersion) are refused by the version, without rebuilding the rest of the cache.
+static constexpr u32 MotionShaderBinaryVersion = ShaderBinaryVersion | 0x10000u;
 } // namespace Serialization
 
 namespace Vulkan {
@@ -88,7 +93,10 @@ void RegisterShaderMeta(const Shader::Info& info,
     Serialization::Writer meta{ar};
 
     meta.Write(Serialization::ShaderMetaVersion);
-    meta.Write(Serialization::ShaderBinaryVersion);
+    const bool vertex_motion =
+        info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors;
+    meta.Write(vertex_motion ? Serialization::MotionShaderBinaryVersion
+                             : Serialization::ShaderBinaryVersion);
 
     meta.Write(perm_hash);
     meta.Write(perm_idx);
@@ -123,7 +131,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     u32 binary_version{};
     meta.Read(binary_version);
-    if (binary_version != Serialization::ShaderBinaryVersion) {
+    if (binary_version != Serialization::ShaderBinaryVersion &&
+        binary_version != Serialization::MotionShaderBinaryVersion) {
         return false;
     }
 
@@ -145,9 +154,13 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         return false;
     }
 
-    // Motion vertex shaders embed session-local buffer device addresses. They must be
-    // recompiled for the current allocation, never loaded from a previous process.
-    if (info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors) {
+    // bbport (Lantern S1-F45): motion vertex shaders load their addresses from set 1 and are
+    // cacheable; one stored before that (ShaderBinaryVersion) embeds a previous process's
+    // addresses and is compiled again.
+    const bool vertex_motion =
+        info.hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors;
+    if (binary_version != (vertex_motion ? Serialization::MotionShaderBinaryVersion
+                                         : Serialization::ShaderBinaryVersion)) {
         return false;
     }
 
@@ -270,6 +283,10 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     sel.fetch_shader.reset(); // bbport: set by its stages only (LoadShaderMeta)
     sel.graphics_key.Deserialize(ar);
+    if (sel.graphics_key.motion_vectors &&
+        !instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics) {
+        return false;
+    }
 
     GraphicsPipeline::SerializationSupport sdata{};
     if (!sdata.Deserialize(ar)) {
@@ -323,6 +340,21 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     // nothing (validation: Input-07904).
     if (!instance.IsVertexInputDynamicState() && sel.fetch_shader &&
         !sel.fetch_shader->attributes.empty() && sdata.vertex_attributes.empty()) {
+        return false;
+    }
+    // bbport (Lantern S1-F05, motion part): a fragment shader that reads the motion varyings
+    // needs a vertex shader that writes them, and a vertex shader that writes them needs the
+    // motion key (its set 1 is in that key's layout only).
+    const auto& fs_runtime = sel.runtime_infos[u32(Shader::SwStage::Fragment)];
+    const auto& vs_runtime = sel.runtime_infos[u32(Shader::SwStage::Vertex)];
+    const bool vs_motion = sel.graphics_key.stage_hashes[u32(Shader::SwStage::Vertex)] &&
+                           vs_runtime.hw_stage == Shader::HwStage::Vertex &&
+                           vs_runtime.hw.vs.motion_vectors;
+    if (sel.graphics_key.stage_hashes[u32(Shader::SwStage::Fragment)] &&
+        fs_runtime.hw.fs.motion_vectors && !vs_motion) {
+        return false;
+    }
+    if (vs_motion && !sel.graphics_key.motion_vectors) {
         return false;
     }
 
@@ -431,6 +463,11 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
         }
         // Never retain a pointer to the temporary Program in a cached StageSpecialization.
         spec.info = &it_pgm.value()->info;
+    }
+    // bbport (Lantern): the loaded stage's runtime info (LoadGraphicsPipeline's motion checks and
+    // the pipeline built from the selection), not the one of the last selection.
+    if (stage < MaxShaderStages) {
+        sel.runtime_infos[stage] = spec.runtime_info;
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 

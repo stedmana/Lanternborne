@@ -71,8 +71,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
-    // Object motion first: it fixes the buffer addresses the motion shader variants embed.
+    // Object motion first: motion pipelines are selected only while it is on (set 1, Lantern
+    // S1-F45).
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);
+    pipeline_cache.SetObjectMotionEnabled(object_motion->Enabled());
     camera_motion = std::make_unique<CameraMotion>(instance, scheduler, texture_cache, runtime);
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
@@ -2003,6 +2005,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         BB_SECTION(PipelineBind);
         pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                                 {buffer_infos.data(), buffer_infos.size()});
+        if (pipeline->GetGraphicsKey().motion_vectors) {
+            object_motion->BindAddresses(pipeline->GetLayout()); // set 1 (Lantern S1-F45)
+        }
     }
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -2156,6 +2161,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     // bbport: after the pass has begun (as in Draw).
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});
+    if (pipeline->GetGraphicsKey().motion_vectors) {
+        object_motion->BindAddresses(pipeline->GetLayout()); // set 1 (Lantern S1-F45)
+    }
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));

@@ -86,9 +86,20 @@ struct MotionVectors {
     static constexpr u32 PreviousLocation = 31; ///< varying: previous clip position, z = valid
     static constexpr u32 Output = 7;            ///< color attachment index
     /// Per-draw parameters (u32x4: store base, load base, vertices per instance, flags) and
-    /// the position array (vec4 per vertex; element 0 is scratch), fixed for the session.
-    static inline u64 params_address = 0;
-    static inline u64 positions_address = 0;
+    /// the position array (vec4 per vertex; element 0 is scratch). bbport (Lantern S2-F11):
+    /// their addresses come from a renderer-owned UBO (set 1, binding 0), not SPIR-V constants,
+    /// so motion vertex shaders are the same in every process and can be cached. Set 0 stays
+    /// the guest resources; the push data layout does not change.
+    static constexpr u32 DescriptorSet = 1;
+    static constexpr u32 AddressBinding = 0;
+    /// Parameter entries (ObjectMotion: 1 + FrameSlots * ParamsPerFrame); a larger index
+    /// reads entry 0 (all zero: motion off).
+    static constexpr u32 ParamsCapacity = 1 + 4 * 8192;
+    struct Addresses {
+        u64 params;
+        u64 positions;
+    };
+    static_assert(sizeof(Addresses) == 16);
     static constexpr u32 FlagStore = 1;
     static constexpr u32 FlagLoad = 2;
 };
