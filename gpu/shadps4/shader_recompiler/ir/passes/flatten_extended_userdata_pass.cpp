@@ -161,6 +161,11 @@ enum SrtOp : u32 {
 constexpr u32 OpZeroed = 0x80000000u;
 constexpr u32 SrtMagic = 0x42545253u; // "SRTB"
 constexpr u32 MaxDepth = 64, MaxValues = 32;
+/// bbport: a table pointer below 64 KiB is null (no guest memory is mapped there). The PS4's GPU
+/// reads zeros there, so that table and every table below it read as zeros, without a fault:
+/// each faulting read was a SIGSEGV plus a restart of the whole walk (Ebrietas' particle draws
+/// have null tables throughout; Lantern Engine measured 90 to 25 FPS from the faults on Windows).
+constexpr uintptr_t NullTableLimit = 0x10000;
 } // namespace
 
 namespace Shader {
@@ -233,7 +238,7 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
         case OpPushDyn: {
             const u32 offset = ((word & ~OpZeroed) == OpPushImm ? code[pc++] : values[--count]) << 2;
             u64 next = 0;
-            if (!zeroed) {
+            if (!zeroed && reinterpret_cast<uintptr_t>(pointer) >= NullTableLimit) {
                 faulted = op;
                 std::memcpy(&next, pointer + offset, sizeof(next));
             }
@@ -249,7 +254,7 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const bool imm = (word & ~OpZeroed) == OpCopyImm;
             const u32 offset = (imm ? code[pc++] : values[--count]) << 2;
             u32 value = 0;
-            if (!zeroed) {
+            if (!zeroed && reinterpret_cast<uintptr_t>(pointer) >= NullTableLimit) {
                 faulted = op;
                 std::memcpy(&value, pointer + offset, sizeof(value));
             }
