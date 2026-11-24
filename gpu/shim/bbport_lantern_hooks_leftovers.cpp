@@ -19,6 +19,12 @@
 //   adaptive mutex's Lock/TryLock/Unlock (whose word the held check reads) against Lantern's 1.09 hashes (Append's two
 //   TLS reads masked, as Lantern does). At run time a pool is adopted only when its allocator is the general one with
 //   the 1.09 vtable, alloc, free and queue-lock vtable (Lantern's Adopt).
+// - Higher sun shadow atlases (Lantern graphics.cpp InstallDirectionalShadowResolution, start/game_heaps.h; hooks-visual
+//   ported only the lower tier): sun_shadow_resolution / BB_SUN_SHADOW_RES 1 or 2 give a 4096 or 8192 sun atlas (four
+//   2048 / 4096 cascades) at the value slot 0xeac238 plus the size table (rodata 0x48a9668), and the graphics private
+//   heap (the heap table at 0x4736dd8) grows by Lantern's extra (60 / 252 MiB) on top of whatever the GX range or a heap
+//   part made it, only when the heaps then fit the direct memory (BB_DMEM_MB). -1 and 0 stay
+//   bbport_lantern_hooks_visual.cpp's (which leaves the site alone at 1 and 2). Off by default (0).
 #include "bbport_lantern_hooks_leftovers.h"
 #include "bbport_hook_sites.h"
 #include "../../src/guest_cpu.h"
@@ -372,6 +378,117 @@ const char* Install(int& no_slot) {
     return result;
 }
 } // namespace NodeCache
+
+// ---- Higher sun shadow atlases (Lantern Engine graphics.cpp InstallDirectionalShadowResolution, start/game_heaps.h) ----
+namespace SunTiers {
+/// The sun atlas size: mov eax, 2048 (the default); cmp rcx, 3; ja; lea rax, [table]; mov eax, [rax + rcx * 4]
+/// (bbport_lantern_hooks_visual.cpp's Shadows::SunDefault: the same site, which that file leaves alone at 1 and 2).
+constexpr u64 SunDefault = 0xeac238;
+constexpr std::array<u8, 21> SunSelect = {0xb8, 0x00, 0x08, 0x00, 0x00, 0x48, 0x83, 0xf9, 0x03, 0x77, 0x0a,
+                                          0x48, 0x8d, 0x05, 0x1e, 0xd4, 0x9f, 0x03, 0x8b, 0x04, 0x88};
+constexpr u64 SunTable = 0x48a9668;
+constexpr std::array<u32, 4> SunSizes = {2048, 1024, 2048, 4096};
+/// The heap table (game_heaps.h): the graphics private heap and heap B, 64-bit sizes (the GX range of
+/// bbport_lantern_hooks_engine.cpp may have grown the first already: it runs before this file).
+constexpr u64 HeapTable = 0x4736dd8;
+constexpr u64 PrivatePs4 = 0x8ef00000, PrivateBPs4 = 0x37600000;
+constexpr u64 HeapsStart = 0x42c00000, HeapsAfterB = 0x16100000;
+constexpr u64 Mib = u64(1) << 20;
+constexpr u64 PoolPs4Mib = 5056; ///< run-bionic.sh's direct memory at the game's own heap sizes
+
+u32 atlas = 0; ///< the chosen side, 0: the game's
+
+/// Lantern's SunShadowExtraBytes: the larger atlas (4 bytes a texel) against the game's smallest (1024), in whole MiB.
+constexpr u64 ExtraBytes(u64 side) {
+    return ((side * side - u64(1024) * 1024) * 4 + Mib - 1) / Mib * Mib;
+}
+static_assert(ExtraBytes(4096) == 60 * Mib && ExtraBytes(8192) == 252 * Mib);
+
+/// Instead of `mov eax, 2048`: the chosen atlas, then the compare (the table holds it too).
+std::uint32_t SunSlot(void*, GuestRegsEx* r) {
+    r->gpr[GUEST_RAX] = atlas;
+    r->rip = image_base + SunDefault + 5;
+    return GUEST_HOOK_JUMP;
+}
+
+/// sun_shadow_resolution (bbport.ini, BB_CONFIG) or BB_SUN_SHADOW_RES, as bbport_lantern_hooks_visual.cpp reads it: the
+/// tier, 0 when unset or not a number. Only 1 and 2 are this file's (-1 and 0 are that file's).
+long Tier() {
+    if (const char* v = std::getenv("BB_SUN_SHADOW_RES")) {
+        char* end = nullptr;
+        const long tier = std::strtol(v, &end, 10);
+        return end == v ? 0 : tier;
+    }
+    const char* config = std::getenv("BB_CONFIG");
+    FILE* file = std::fopen(config && config[0] ? config : "bbport.ini", "r");
+    if (!file) return 0;
+    long tier = 0;
+    char line[512];
+    while (std::fgets(line, sizeof(line), file)) {
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        static constexpr char Key[] = "sun_shadow_resolution";
+        if (std::strncmp(p, Key, sizeof(Key) - 1) != 0) continue;
+        p += sizeof(Key) - 1;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '=') continue;
+        ++p;
+        char* end = nullptr;
+        const long value = std::strtol(p, &end, 10);
+        tier = end == p ? 0 : value; // the last line wins, as in that file
+    }
+    std::fclose(file);
+    return tier;
+}
+
+const char* Install(int& no_slot) {
+    static char text[200];
+    const long tier = Dump ? 1 : Tier();
+    if (tier < 1) return "the game's (sun_shadow_resolution 1 or 2 asks for 4096 or 8192)";
+    const u64 side = tier >= 2 ? 8192 : 4096;
+    if (!Matches(SunDefault, SunSelect.data(), SunSelect.size()) ||
+        !Matches(SunTable, reinterpret_cast<const u8*>(SunSizes.data()), sizeof(SunSizes))) {
+        return "the game's (its code is not 1.09's)";
+    }
+    // The graphics private heap grows by the atlas's extra (Lantern Plan: the private heap, whichever base), when the
+    // heap table is the PS4's or a larger one (a heap patch part, the GX range), and the heaps then fit the direct
+    // memory (BB_DMEM_MB, as the GX range checks).
+    const u64 heap_private = Load<u64>(image_base + HeapTable), heap_b = Load<u64>(image_base + HeapTable + 8);
+    if (heap_private < PrivatePs4 || heap_private >= (u64(1) << 34) || heap_b < PrivateBPs4 || heap_b >= (u64(1) << 34)) {
+        return "the game's (the heap table is neither the PS4's nor a known larger one)";
+    }
+    const u64 new_private = heap_private + ExtraBytes(side);
+    const char* dmem_env = std::getenv("BB_DMEM_MB");
+    const u64 dmem_mib = dmem_env && dmem_env[0] ? std::strtoull(dmem_env, nullptr, 10) : PoolPs4Mib;
+    const u64 need = HeapsStart + new_private + heap_b + HeapsAfterB;
+    if (!Dump && (dmem_mib == 0 || need > dmem_mib * Mib)) {
+        std::snprintf(text, sizeof(text), "the game's (a %llu atlas needs %llu of %llu MiB direct memory)",
+                      static_cast<unsigned long long>(side), static_cast<unsigned long long>(need / Mib),
+                      static_cast<unsigned long long>(dmem_mib));
+        return text;
+    }
+    atlas = u32(side);
+    if (!Matches(SunDefault, SunSelect.data(), 5)) return "the game's (its code is not 1.09's)";
+    if (!BbHookSites::Available(image_base + SunDefault)) {
+        ++no_slot;
+        return "inactive (no hook slot)";
+    }
+    if (!BbHookSites::Slot(image_base + SunDefault, image_base, 5, SunSlot, nullptr, {image_base + SunDefault + 5})) {
+        return "not installed";
+    }
+#ifndef BB_HOOK_SITE_DUMP
+    // Data words (rodata: the loader sets the image's protection after bbgpu_patch_image); the catalog generator writes
+    // nothing. Every quality of the size table the same, and the larger heap.
+    for (std::size_t i = 0; i < SunSizes.size(); ++i) Store<u32>(image_base + SunTable + 4 * i, atlas);
+    Store<u64>(image_base + HeapTable, new_private);
+#endif
+    std::snprintf(text, sizeof(text), "%llu (four %llu cascades; graphics heap %llu MiB, %llu of %llu MiB direct memory)",
+                  static_cast<unsigned long long>(side), static_cast<unsigned long long>(side / 2),
+                  static_cast<unsigned long long>(new_private / Mib), static_cast<unsigned long long>(need / Mib),
+                  static_cast<unsigned long long>(dmem_mib));
+    return text;
+}
+} // namespace SunTiers
 } // namespace
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
@@ -380,7 +497,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     if (size < 0x5600000) return;
     int no_slot = 0;
     const char* nodes = NodeCache::Install(no_slot);
-    std::printf("Lantern leftovers: job node cache %s%s\n", nodes,
+    const char* sun = SunTiers::Install(no_slot);
+    std::printf("Lantern leftovers: job node cache %s; sun shadow atlas %s%s\n", nodes, sun,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternLeftovers

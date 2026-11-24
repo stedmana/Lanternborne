@@ -8,6 +8,8 @@
 // Switches (environment variables, read once at load; see bbport_lantern_hooks_leftovers.cpp):
 //   BB_JOB_NODE_CACHE  =1: each work pool of the job system keeps up to 1024 of its list nodes (Lantern's node cache,
 //                      the second half of S3-8; off)
+//   BB_SUN_SHADOW_RES  (or sun_shadow_resolution in bbport.ini) 1 / 2: a 4096 / 8192 sun shadow atlas, with the graphics
+//                      heap grown to hold it (off: 0, the game's 2048; -1 is bbport_lantern_hooks_visual.cpp's 1024)
 #pragma once
 
 #include <cstdint>
