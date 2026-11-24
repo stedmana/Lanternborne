@@ -23,6 +23,17 @@ inline bool NativeViewport(float width, float height) {
            std::abs(std::abs(height) - 1080.0f) < 0.5f;
 }
 
+// Lantern Engine: a scene rendered at the UI viewport's size (a scaled scene of exactly
+// 1920x1080, as Performance at 4K or 2x output on a phone): the game's full-screen post passes
+// then have a UI movie's viewport too, so a native viewport no longer tells a UI draw apart. (The
+// UI composition started on such a pass, into a post-process target before the game's frame: the
+// menus' icon sheet showed over the screen.) The game's targets are aligned a few pixels larger
+// than the scene.
+inline bool SceneHasUiViewportSize(uint32_t scene_width, uint32_t scene_height) {
+    return std::abs(float(scene_width) - 1920.0f) < 8.0f &&
+           std::abs(float(scene_height) - 1080.0f) < 8.0f;
+}
+
 // Scaleform draws, including the first stencil/movie pass. A native-size viewport
 // alone also matches every fullscreen post pass when guest targets stay at 1080p.
 constexpr bool MovieShader(uint64_t hash) {
