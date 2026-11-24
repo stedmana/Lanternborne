@@ -443,8 +443,10 @@ public:
     }
 
     /// Returns the maximum number of push descriptors.
+    /// bbport: 0 when BB_PUSH_DESCRIPTORS turns them off (the stock Adreno driver), so the main
+    /// pipelines take their descriptor-set path (DescriptorHeap).
     u32 MaxPushDescriptors() const {
-        return push_descriptor_props.maxPushDescriptors;
+        return push_descriptors_off ? 0u : push_descriptor_props.maxPushDescriptors;
     }
 
     /// Returns the maximum size of a single VkDeviceMemory
@@ -590,6 +592,7 @@ private:
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock_features;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR compute_shader_derivatives_features;
     vk::DriverIdKHR driver_id;
+    bool push_descriptors_off{}; // bbport: BB_PUSH_DESCRIPTORS (bbport_push_desc_fallback.cpp)
     vk::UniqueDebugUtilsMessengerEXT debug_callback{};
     std::string vendor_name;
     VmaAllocator allocator{};

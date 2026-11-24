@@ -394,6 +394,7 @@ BB_PREUPLOAD	string	native,shell
 BB_PREUPLOAD_MB	int	native
 BB_PRODUCER_CHECK	bool	native
 BB_PROXY_POINT_NATIVE	bool	native
+BB_PUSH_DESCRIPTORS	string	native
 BB_RCAS	string	native
 BB_RCAS_ATTENUATION	string	native
 BB_REACTIVE	string	native

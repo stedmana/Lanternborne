@@ -1768,6 +1768,15 @@ public final class MainActivity extends Activity {
         first.setSpan(new android.text.style.ForegroundColorSpan(0xff8e9097),automatic.length()+1,first.length(),0);
         names[0]=first;
         names[1]="Phone's own driver";
+        if (gpu!=null && (GpuFamily.GEN8.equals(gpu.family) || GpuFamily.MAIN.equals(gpu.family))) {
+            // The stock Adreno driver corrupts memory with push descriptors: the game works around it
+            // (BB_PUSH_DESCRIPTORS, analysis memhunt), but Turnip stays the tested choice.
+            String own="Phone's own driver", note="Stock Adreno driver has a known bug the game works around. Not recommended.";
+            android.text.SpannableString second=new android.text.SpannableString(own+"\n"+note);
+            second.setSpan(new android.text.style.RelativeSizeSpan(0.8f),own.length()+1,second.length(),0);
+            second.setSpan(new android.text.style.ForegroundColorSpan(0xff8e9097),own.length()+1,second.length(),0);
+            names[1]=second;
+        }
         int checked=setting.equals("auto") ? 0 : current==null ? 1 : 0;
         for (int i=0;i<list.size();++i) {
             names[i+2]=list.get(i).title();
