@@ -96,11 +96,13 @@ void runtime_file_unmount(const char *guest) {
     }
     pthread_mutex_unlock(&lock);
 }
+static int brazilian(void);
 static char user_root[512]="user";
 const char *runtime_file_user_dir(void) { return user_root; }
 void runtime_file_configure(const char *app0,const char *user) {
     char path[600];
     snprintf(user_root,sizeof(user_root),"%s",user);
+    if (brazilian()) puts("Runtime: Brazilian Portuguese requested (game text and voices redirected to porbr/ptb where present)");
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
     const char *writable[]={"temp0","download0","data"};
@@ -112,6 +114,57 @@ void runtime_file_configure(const char *app0,const char *user) {
         runtime_file_mount(guest,path);
     }
 }
+/* The host path of a full guest path by the longest matching mount; 0 or ENOENT/ENAMETOOLONG. */
+static int translate_mounted(const char *full,char *out,size_t size) {
+    pthread_mutex_lock(&lock);
+    size_t best=0; const Mount *m=NULL;
+    for (size_t i=0;i<mount_count;++i) {
+        size_t n=strlen(mounts[i].guest);
+        if (!strncmp(full,mounts[i].guest,n) && (full[n]=='/' || !full[n]) && n>best) { best=n; m=&mounts[i]; }
+    }
+    int result=0;
+    if (!m) result=ENOENT;
+    else if ((size_t)snprintf(out,size,"%s%s",m->host,full+best)>=size) result=ENAMETOOLONG;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+/* Brazilian Portuguese (BB_LANGUAGE=17; technique of Lantern Engine's file.c): the game can fall back to another
+ * language despite system language 17, so its text (dvdroot_ps4/msg|menu/<language>/) and voice banks
+ * (dvdroot_ps4/sound/<name>_<voice>.fsb) are redirected to the Brazilian ones (porbr, ptb) when those exist. The
+ * guest path is rewritten, not the host path, so mounts (mods) still apply. 1 and `localized` set when the path
+ * has a Brazilian counterpart. */
+static int brazilian(void) {
+    static int value=-1;
+    int v=__atomic_load_n(&value,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("BB_LANGUAGE"); v=e && !strcmp(e,"17"); __atomic_store_n(&value,v,__ATOMIC_RELAXED); }
+    return v;
+}
+static int brazilian_path(const char *full,char *localized,size_t size) {
+    const char *relative=!strncmp(full,"/app0/",6) ? full+6 : !strncmp(full,"/hostapp/",9) ? full+9 : NULL;
+    if (!relative || strncmp(relative,"dvdroot_ps4/",12) || strlen(full)>=size) return 0;
+    const char *part=relative+12;
+    const char *folder=!strncmp(part,"msg/",4) ? part+4 : !strncmp(part,"menu/",5) ? part+5 : NULL;
+    if (folder) {
+        static const char *const languages[]={"engus","enggb","rusru","jpnjp","frafr","spaes","spaar","deude","itait","porpt"};
+        for (size_t i=0;i<sizeof(languages)/sizeof(*languages);++i) {
+            if (strncmp(folder,languages[i],5) || folder[5]!='/') continue;
+            strcpy(localized,full);
+            memcpy(localized+(folder-full),"porbr",5);
+            return 1;
+        }
+    } else if (!strncmp(part,"sound/",6)) {
+        const char *suffix=strrchr(part+6,'_');
+        static const char *const voices[]={"eng","ded","esa","ese","frf","iti","jaj"};
+        if (!suffix || strlen(suffix)!=8 || strcmp(suffix+4,".fsb")) return 0;
+        for (size_t i=0;i<sizeof(voices)/sizeof(*voices);++i) {
+            if (strncmp(suffix+1,voices[i],3)) continue;
+            strcpy(localized,full);
+            memcpy(localized+(suffix+1-full),"ptb",3);
+            return 1;
+        }
+    }
+    return 0;
+}
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
     if (!guest || !*guest) return ENOENT;
@@ -120,16 +173,15 @@ static int translate(const char *guest,char *out,size_t size) {
     else snprintf(buffer,sizeof(buffer),"%s",guest);
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
-    pthread_mutex_lock(&lock);
-    size_t best=0; const Mount *m=NULL;
-    for (size_t i=0;i<mount_count;++i) {
-        size_t n=strlen(mounts[i].guest);
-        if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
+    int result=-1;
+    if (brazilian()) {
+        char localized[1024], host[1024];
+        struct stat st;
+        if (brazilian_path(buffer,localized,sizeof(localized)) && !translate_mounted(localized,host,sizeof(host)) &&
+            !stat(host,&st) && S_ISREG(st.st_mode))
+            result=(size_t)snprintf(out,size,"%s",host)>=size ? ENAMETOOLONG : 0;
     }
-    int result=0;
-    if (!m) result=ENOENT;
-    else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
-    pthread_mutex_unlock(&lock);
+    if (result<0) result=translate_mounted(buffer,out,size);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     /* BB_FILE_TRACE=1: every guest path the game opens, stats or checks (mods, missing files). */
     static int trace=-1;
