@@ -547,13 +547,21 @@ struct ShaderSettings {
     /// in bits 8-15 of the first setting's word, so the record keeps its size and a cache made
     /// with the lifter off (zero there) is still the same; a change of mode rebuilds the cache.
     static constexpr u32 LifterShift = 8;
-    static constexpr u32 LifterMask = 0xffu << LifterShift;
+    /// bbport: the lifter's revision in bits 16-23, set only while the lifter is on, so a cache
+    /// made with it off stays the same. 1: hardware vertex shaders lifted with the UI edge
+    /// stretch (earlier they were left to the recompiler on outputs other than 16:9).
+    static constexpr u32 LifterRevision = 1;
+    static constexpr u32 LifterRevisionShift = 16;
+    static constexpr u32 LifterMask = 0xffffu << LifterShift;
 
     static ShaderSettings Current() {
         ShaderSettings settings;
         settings.words[0] = 0x31534342u; // "BCS1"
         settings.words[1] = u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) |
-                            (u32(Lifter::GetMode()) << LifterShift);
+                            (u32(Lifter::GetMode()) << LifterShift) |
+                            (Lifter::GetMode() != Lifter::Mode::Off
+                                 ? LifterRevision << LifterRevisionShift
+                                 : 0u);
         return settings;
     }
     /// The first setting that differs, or null.

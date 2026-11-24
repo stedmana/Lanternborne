@@ -898,6 +898,59 @@ void Lift_::Epilogue() {
             EmitVoid(O(spv::Op::OpStore), {var_position, ComponentsF({ndc_x, ndc_y, z, w})});
         }
     }
+    // bbport: last, after the depth conversion, as in the recompiler's EmitEpilogue.
+    if (in.ui_edge_stretch && !in.clip_disable && (in.stage == Stage::Vertex || in.stage == Stage::Domain)) {
+        UiEdgeStretch();
+    }
+}
+
+// bbport: Android's EmitUiEdgeStretch (emit_spirv_special.cpp), instruction for instruction.
+// With motion_param (push member 11) set, a vertex in a corner of the game's 16:9 screen or past
+// it goes to that corner of the output, and in the lower screen a vertex on a side edge goes to
+// that side. motion_param is 0 outside the UI's draws, so the rest of the game is unchanged.
+// Plain float operations (no NoContraction), as the recompiler emits them.
+void Lift_::UiEdgeStretch() {
+    if (!var_position) {
+        Fail("UI edge stretch without a position");
+    }
+    const auto f = [&](u16 op, u32 a, u32 b) { return Emit(op, t_f32, Ty::F32, {a, b}); };
+    const auto b = [&](u16 op, u32 a, u32 c) { return Emit(op, t_bool, Ty::Bool, {a, c}); };
+    const auto u = [&](u16 op, u32 a, u32 c) { return Emit(op, t_u32, Ty::U32, {a, c}); };
+    const auto sel = [&](u32 cond, u32 a, u32 c) { return Emit(O(spv::Op::OpSelect), t_f32, Ty::F32, {cond, a, c}); };
+    const auto absf = [&](u32 v) { return Ext(GLSLstd450FAbs, t_f32, Ty::F32, {v}); };
+    const auto to_f = [&](u32 v) { return Emit(O(spv::Op::OpConvertUToF), t_f32, Ty::F32, {v}); };
+    const u32 param = PushU32(11, -1);
+    const u32 on = b(O(spv::Op::OpINotEqual), param, CU(0));
+    const u32 ex = f(O(spv::Op::OpFMul), to_f(u(O(spv::Op::OpShiftRightLogical), param, CU(16))), CF(1.0f / 65535.0f));
+    const u32 ey = f(O(spv::Op::OpFMul),
+                     to_f(u(O(spv::Op::OpShiftRightLogical), u(O(spv::Op::OpBitwiseAnd), param, CU(65534)), CU(1))),
+                     CF(1.0f / 32767.0f));
+    const u32 y_down = b(O(spv::Op::OpINotEqual), u(O(spv::Op::OpBitwiseAnd), param, CU(1)), CU(0));
+    const u32 position = Emit(O(spv::Op::OpLoad), t_v4f, Ty::V4F, {var_position});
+    const u32 x = Extract(t_f32, Ty::F32, position, 0);
+    const u32 y = Extract(t_f32, Ty::F32, position, 1);
+    const u32 w = absf(Extract(t_f32, Ty::F32, position, 3));
+    const auto out = [&](u32 v, u32 edge) {
+        return b(O(spv::Op::OpFOrdGreaterThanEqual), absf(v),
+                 f(O(spv::Op::OpFMul), w, f(O(spv::Op::OpFSub), edge, CF(0.002f))));
+    };
+    const auto at = [&](u32 v, u32 edge) {
+        return b(O(spv::Op::OpLogicalAnd), out(v, edge),
+                 b(O(spv::Op::OpFOrdLessThanEqual), absf(v),
+                   f(O(spv::Op::OpFMul), w, f(O(spv::Op::OpFAdd), edge, CF(0.004f)))));
+    };
+    const u32 towards_bottom = sel(y_down, y, Emit(O(spv::Op::OpFNegate), t_f32, Ty::F32, {y}));
+    const u32 lower = b(O(spv::Op::OpFOrdGreaterThan), towards_bottom, f(O(spv::Op::OpFMul), w, CF(0.4f)));
+    const u32 corner = b(O(spv::Op::OpLogicalAnd), out(x, ex), out(y, ey));
+    const u32 snap_x = b(O(spv::Op::OpLogicalAnd), on,
+                         b(O(spv::Op::OpLogicalOr), corner, b(O(spv::Op::OpLogicalAnd), lower, at(x, ex))));
+    const u32 snap_y = b(O(spv::Op::OpLogicalAnd), on, corner);
+    const auto snap = [&](u32 v, u32 when) {
+        return sel(when, f(O(spv::Op::OpFDiv), f(O(spv::Op::OpFMul), v, w), absf(v)), v);
+    };
+    const u32 with_x = Emit(O(spv::Op::OpCompositeInsert), t_v4f, Ty::V4F, {snap(x, snap_x), position, 0}, 4);
+    const u32 with_y = Emit(O(spv::Op::OpCompositeInsert), t_v4f, Ty::V4F, {snap(y, snap_y), with_x, 1}, 4);
+    EmitVoid(O(spv::Op::OpStore), {var_position, with_y});
 }
 
 void Lift_::MotionBlock(bool outputs) {

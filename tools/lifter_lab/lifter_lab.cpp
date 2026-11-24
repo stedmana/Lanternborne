@@ -5,7 +5,7 @@
 // spirv-val. Discover mode assigns its own resource slots, so this proves coverage and valid
 // SPIR-V, not equal behaviour with the recompiler (that needs captured runtime states).
 //
-//   lifter_lab <out dir> [--profile turnip|turnip-ubo|turnip-bary] < frames
+//   lifter_lab <out dir> [--profile turnip|turnip-ubo|turnip-bary|turnip-stretch] < frames
 
 #include <chrono>
 #include <cstdio>
@@ -81,7 +81,7 @@ Options AdrenoOptions(const std::string& profile) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: lifter_lab <out dir> [--profile turnip|turnip-ubo|turnip-bary] < frames\n");
+        std::fprintf(stderr, "usage: lifter_lab <out dir> [--profile turnip|turnip-ubo|turnip-bary|turnip-stretch] < frames\n");
         return 2;
     }
     const fs::path out_dir = argv[1];
@@ -118,6 +118,8 @@ int main(int argc, char** argv) {
         in.hash = hash;
         in.stage = StageOf(kind, code);
         in.opt = AdrenoOptions(profile);
+        // Android's UI edge stretch (an output other than 16:9) on every hardware vertex shader.
+        in.ui_edge_stretch = profile == "turnip-stretch" && (in.stage == Stage::Vertex || in.stage == Stage::Domain);
         in.num_user_sgprs = 16;
         in.num_input_vgprs = 3;
         for (u32 reg = 0; reg < 16; ++reg) {
