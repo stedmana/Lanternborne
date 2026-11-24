@@ -63,7 +63,7 @@ ContactShadow::~ContactShadow() = default;
 void ContactShadow::Declined(const char* why) {
     static std::atomic<u32> printed{0};
     if (printed.fetch_add(1, std::memory_order_relaxed) < 8) {
-        std::printf("Contact shadows: shadow-resolve draw left to the game (%s)\n", why);
+        std::printf("Sun shadow effects: draw left to the game (%s)\n", why);
         std::fflush(stdout);
     }
 }

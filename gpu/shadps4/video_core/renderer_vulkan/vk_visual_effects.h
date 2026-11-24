@@ -35,6 +35,12 @@ struct Switches {
     bool ssgi = false;
     /// BB_FX_SSGI_STRENGTH (0..12, default 6 as Lantern's graphics_gi_strength).
     float ssgi_strength = 6.0f;
+    /// BB_FX_SUN_SHAFTS=1 (S1-F88, sun part): volumetric sunlight ray-marched from the sun shadow
+    /// map at half resolution, added into the scene before the HDR post pass. Lamp fog is not
+    /// ported.
+    bool sun_shafts = false;
+    /// BB_FX_SUN_SHAFTS_INTENSITY (0..3, default 1, Lantern's graphics_volumetric_intensity).
+    float sun_shafts_intensity = 1.0f;
 };
 
 inline const Switches& Get() {
@@ -57,6 +63,11 @@ inline const Switches& Get() {
             const float k = std::strtof(value, nullptr);
             s.ssgi_strength = std::isfinite(k) ? std::clamp(k, 0.0f, 12.0f) : 6.0f;
         }
+        s.sun_shafts = on("BB_FX_SUN_SHAFTS");
+        if (const char* value = std::getenv("BB_FX_SUN_SHAFTS_INTENSITY")) {
+            const float k = std::strtof(value, nullptr);
+            s.sun_shafts_intensity = std::isfinite(k) ? std::clamp(k, 0.0f, 3.0f) : 1.0f;
+        }
         return s;
     }();
     return switches;
@@ -72,7 +83,7 @@ inline bool SunShadowPass() {
 /// hooks cost one predictable branch on a member bool per draw.
 inline bool AnyDrawHooks() {
     const auto& s = Get();
-    return s.gtao || SunShadowPass() || s.ssgi;
+    return s.gtao || SunShadowPass() || s.ssgi || s.sun_shafts;
 }
 
 } // namespace Vulkan::VisualEffects

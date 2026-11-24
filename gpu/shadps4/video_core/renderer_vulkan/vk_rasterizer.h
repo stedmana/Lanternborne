@@ -42,6 +42,7 @@ class GraphicsPipeline;
 class Runtime;
 class ContactShadow;
 class ScreenSpaceGI;
+class VolumetricLight;
 
 class Rasterizer {
 public:
@@ -555,6 +556,7 @@ private:
     const bool effects_wanted = VisualEffects::AnyDrawHooks();
     std::unique_ptr<ContactShadow> contact_shadow; // S1-F87, only with BB_FX_CONTACT_SHADOWS/PCSS
     std::unique_ptr<ScreenSpaceGI> ssgi;           // S1-F89, only with BB_FX_SSGI
+    std::unique_ptr<VolumetricLight> volumetric_light; // S1-F88 sun part, BB_FX_SUN_SHAFTS
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
 

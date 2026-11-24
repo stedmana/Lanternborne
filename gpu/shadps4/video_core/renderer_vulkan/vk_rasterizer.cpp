@@ -9,6 +9,7 @@
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "video_core/renderer_vulkan/vk_contact_shadow.h"
 #include "video_core/renderer_vulkan/vk_ssgi.h"
+#include "video_core/renderer_vulkan/vk_volumetric_light.h"
 #include "bbport_timeline.h"
 #include "bbport_sections.h"
 #include "game_profile.h"
@@ -92,6 +93,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (VisualEffects::Get().ssgi) { // bbport (Lantern S1-F89)
         ssgi = std::make_unique<ScreenSpaceGI>(instance, scheduler, texture_cache, runtime,
                                                *scene_targets, *camera_motion);
+    }
+    if (VisualEffects::Get().sun_shafts) { // bbport (Lantern S1-F88, sun part)
+        volumetric_light = std::make_unique<VolumetricLight>(instance, scheduler, texture_cache,
+                                                             runtime, *scene_targets);
     }
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
