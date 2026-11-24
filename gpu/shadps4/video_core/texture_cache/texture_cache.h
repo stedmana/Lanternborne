@@ -582,6 +582,10 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    /// Lantern Engine (S3-24): over the pressure mark, the collector stays pressured until the
+    /// usage is under 95 % of it (GcHysteresis), not only under it: no flapping at the mark.
+    bool gc_pressure_latched = false;
+    bool gc_hysteresis = false; ///< the marks in use come from a live budget (integrated, phones)
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;

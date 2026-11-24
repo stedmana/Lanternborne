@@ -333,6 +333,21 @@ namespace {
 /// VK_ERROR_DEVICE_LOST in a full-screen blit). The last-resort pass over the critical mark
 /// ignores the recent passes (out of memory otherwise) but still never frees an image the GPU
 /// has not finished with.
+/// Lantern Engine (S3-24, gc_marks.h): with the integrated marks of a live budget (70/85/95 %;
+/// phones: BbGcBudget), pressure ends under 95 % of the pressure mark, not at it, so a usage
+/// hovering at the mark does not switch the 5 s idle rule and the write-backs on and off every
+/// pass. BB_GC_HYSTERESIS=0: as before.
+static bool GcHysteresis() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_GC_HYSTERESIS");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+static u64 GcExitMark(u64 pressure) {
+    return pressure / 100 * 95;
+}
+
 u64 GcRecentFrames() {
     static const u64 frames = [] {
         const char* env = std::getenv("BB_GC_RECENT_FRAMES");
@@ -1785,6 +1800,7 @@ void TextureCache::GarbageCollectImages() {
                 trigger_gc_memory = budget / 10 * 7;
                 pressure_gc_memory = budget / 100 * 85;
                 critical_gc_memory = budget / 100 * 95;
+                gc_hysteresis = GcHysteresis();
             }
         }
     }
@@ -1817,8 +1833,14 @@ void TextureCache::GarbageCollectImages() {
         return;
     }
     if (total_used_memory < trigger_gc_memory) {
+        gc_pressure_latched = false;
         return;
     }
+    // Lantern Engine (S3-24): pressured from the pressure mark on; latched, until under 95 % of it.
+    const auto over_pressure = [&](bool latched) {
+        return total_used_memory >=
+               (gc_hysteresis && latched ? GcExitMark(pressure_gc_memory) : pressure_gc_memory);
+    };
     static const u64 base_idle_seconds = [] {
         const char* env = std::getenv("BB_GC_IDLE_SECONDS");
         return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 20, 1, 63);
@@ -1870,7 +1892,7 @@ void TextureCache::GarbageCollectImages() {
     // emergency: over the critical mark after evicting what was unused for a second.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
         last_resort = emergency;
-        pressured = total_used_memory >= pressure_gc_memory;
+        pressured = over_pressure(gc_pressure_latched);
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
         const u64 ticks_to_destroy = std::min<u64>(aggresive ? 160 : pressured ? 80 : 16, gc_tick);
         below_tick = gc_tick - ticks_to_destroy;
@@ -1968,7 +1990,7 @@ void TextureCache::GarbageCollectImages() {
                 aggresive = false;
                 return false;
             }
-            if (pressured && total_used_memory < pressure_gc_memory) {
+            if (pressured && !over_pressure(true)) {
                 num_deletions >>= 1;
                 pressured = false;
             }
@@ -1990,6 +2012,7 @@ void TextureCache::GarbageCollectImages() {
         configure(true, true);
         lru_cache.ForEachItemBelow(below_tick, clean_up);
     }
+    gc_pressure_latched = gc_hysteresis && over_pressure(gc_pressure_latched);
     // bbport: evictions under memory pressure, at most every 5 s (BB_FRAME_STATS or not).
     if (pressured || gc_downloads != 0 || gc_tiled_written != 0) {
         const auto now = std::chrono::steady_clock::now();
