@@ -142,6 +142,10 @@ final class SettingsDialog {
         String n=LANG_NAMES[indexOf(LANG_VALUES,id,0)];
         return n.startsWith("English") ? n : n.substring(n.lastIndexOf('(')+1,n.length()-1);
     }
+    /** shadow_distance: the sun shadows' cascade distances x this (bbport_lantern_hooks.cpp, a native hook slot of Lantern
+     *  Engine's; needs a libbbaot.so from a Rebuild Tool with that slot, else the game's). */
+    private static final String[] SHADOW_VALUES={"0.50","0.75","1.00","1.50"};
+    private static final String[] SHADOW_NAMES={"Short (faster)","Shorter","Game default","Longer"};
     private static final String[] LOD_VALUES={"-2","0","1","2"};
     private static final String[] LOD_NAMES={"Highest","Game default","Lower","Lowest"};
     /** texture_quality: big mipmapped textures leave out their top levels (half: one, quarter: two); auto (the default) is half on a
@@ -446,6 +450,11 @@ final class SettingsDialog {
         for (int i=0;i<LOD_VALUES.length;++i) if (LOD_VALUES[i].equals(get("model_lod","0"))) lod=i;
         final RadioGroup lods=choices(box,LOD_NAMES,lod);
 
+        heading(box,"Shadow distance");
+        int shadow=2;
+        for (int i=0;i<SHADOW_VALUES.length;++i) if (Math.abs(floatOr(get("shadow_distance","1"),1f)-Float.parseFloat(SHADOW_VALUES[i]))<0.01f) shadow=i;
+        final RadioGroup shadows=choices(box,SHADOW_NAMES,shadow);
+
         heading(box,"Texture quality");
         final RadioGroup textures=choices(box,TEXTURE_NAMES,indexOf(TEXTURE_VALUES,get("texture_quality","auto"),0));
         TextView textureNote=new TextView(activity); textureNote.setTextSize(13); textureNote.setAlpha(0.7f);
@@ -538,6 +547,7 @@ final class SettingsDialog {
                 changed.put("show_fps",fps.isChecked() ? "1" : "0");
                 for (int i=0;i<EFFECTS.length;++i) changed.put(EFFECTS[i][0],effects[i].isChecked() ? "1" : "0");
                 changed.put("model_lod",LOD_VALUES[Math.max(0,checkedIndex(lods))]);
+                changed.put("shadow_distance",SHADOW_VALUES[Math.max(0,checkedIndex(shadows))]);
                 changed.put("texture_quality",TEXTURE_VALUES[Math.max(0,checkedIndex(textures))]);
                 changed.put("anisotropy",ANISO_VALUES[Math.max(0,checkedIndex(aniso))]);
                 keepLooks(lookChosen[0],backChosen[0]);
@@ -563,6 +573,10 @@ final class SettingsDialog {
         catch (Exception ex) { android.util.Log.e("Bloodborne","looks: "+ex); }
     }
 
+    private static float floatOr(String text,float fallback) {
+        try { return Float.parseFloat(text); } catch (NumberFormatException e) { return fallback; }
+    }
+
     /** Saves the changed keys and restarts the game when any differs from the file. */
     private void apply(Map<String,String> changed) {
         boolean same=true;
@@ -570,7 +584,8 @@ final class SettingsDialog {
         // (language: 1, English US).
         for (Map.Entry<String,String> e:changed.entrySet()) {
             String old=values.get(e.getKey());
-            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1" : MISSING.get(e.getKey());
+            if (old==null) old=e.getKey().equals("speed_floor") ? "20" : e.getKey().equals("language") ? "1"
+                : e.getKey().equals("shadow_distance") ? "1.00" : MISSING.get(e.getKey());
             if (!e.getValue().equals(old)) same=false;
         }
         if (same) return;

@@ -78,6 +78,12 @@ struct Values {
     /// Applied at start (patches.py); the menu shows when a restart is needed.
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
+    /// The sun shadow cascades' distances x this (0.25 .. 2, 1 the game's; Lantern Engine graphics.cpp). Live, through a
+    /// native hook slot (bbport_lantern_hooks.cpp); bbport.ini shadow_distance, BB_SHADOW_DISTANCE.
+    std::atomic<float> shadow_distance{1.0f};
+    /// Set when the renderer hook slot is in (bbport_lantern_hooks.cpp): turning motion blur, SSAO or the game's AA off
+    /// applies at once (they are switched per view); turning one on that started off still needs a restart.
+    std::atomic<bool> live_effects{false};
     std::atomic<int> output_res{OutputDefault}; ///< index into OutputWidths
     /// Live resolution and preset changes (run.sh): 0 off by default (startup patch, fastest
     /// on the Steam Deck and older GPUs), -1 auto (strong discrete GPUs), 1 on. On restart.

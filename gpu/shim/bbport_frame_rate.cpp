@@ -287,6 +287,35 @@ void Tick(float dt) {
 }
 } // namespace Slope
 
+// ---- The held step rate (Lantern Engine frame_rate.cpp Tick: the rate its code-immediate steps follow) ----
+namespace Held {
+float ema = 0.0f;  ///< the measured rate, EMA 0.05 a frame
+float code = 0.0f; ///< the rate given out (whole FPS)
+int drift = 0;     ///< frames the wanted rate has been off by more than 10 %
+std::atomic<float> shown{0.0f};
+
+/// Once a frame (FrameStep), with the frame's step.
+void Tick(float dt) {
+    if (!(dt > 0.0f)) return;
+    const float top = float(MaxRate);
+    const float rate = std::clamp(1.0f / dt, 30.0f, top);
+    ema = ema > 0.0f ? ema + (rate - ema) * 0.05f : rate;
+    const float wanted = std::clamp(std::round(ema), 30.0f, top);
+    if (code <= 0.0f) code = wanted;
+    const bool up = wanted > code;
+    const bool stall = ema < 32.0f; // a 30 FPS stall (a load, a hitch) does not take the steps down
+    if (std::fabs(wanted - code) > code * 0.1f && (up || !stall)) {
+        if (++drift >= (up ? 30 : 120)) {
+            code = wanted;
+            drift = 0;
+        }
+    } else {
+        drift = 0;
+    }
+    shown.store(code, std::memory_order_relaxed);
+}
+} // namespace Held
+
 /// The pacer at the main loop's step (rdi: it): this frame's values. `frames` below is the frame's
 /// length in the game's 30 FPS frames: up to 30 * longest_frame (1.5 with a 20 FPS bound).
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
@@ -313,6 +342,7 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
     live->dt = dt;
     Slope::Tick(dt);
+    Held::Tick(dt);
     if (LanternPacingStats::Enabled()) {
         // Lantern Engine's pacing statistics: the step against its own average (an EMA here) and
         // against the display's refreshes.
@@ -924,5 +954,9 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
 
 bool Unlocked() {
     return unlocked.load(std::memory_order_relaxed);
+}
+
+float HeldStepRate() {
+    return unlocked.load(std::memory_order_relaxed) ? Held::shown.load(std::memory_order_relaxed) : 0.0f;
 }
 } // namespace BbFrameRate

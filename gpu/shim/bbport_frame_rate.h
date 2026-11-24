@@ -20,4 +20,9 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 /// game submits it (the game's own flip rate asks for 30 FPS), and the frame rate patches are not
 /// needed (bb-probe's --fallback-patches apply only when this is false).
 bool Unlocked();
+/// The frame rate the game holds, for code that steps by a whole rate rather than by the frame's time (Lantern Engine
+/// frame_rate.cpp: an EMA of 0.05 a frame of 1/step, rounded, moved up after 30 frames off by 10 %, down after 120, never
+/// down while the game stalls near 30 FPS; a live per-frame value shook the player on elevators). 0 before the first
+/// frame and while the hooks are off.
+float HeldStepRate();
 } // namespace BbFrameRate
