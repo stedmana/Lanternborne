@@ -28,6 +28,7 @@ uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) {
 int guest_cpu_has_hook_slot(uintptr_t) { return 1; }
 int guest_cpu_hook_slot(uintptr_t address, size_t, GuestHookEx fn, void* context) { g_slots[address] = {fn, context}; return 1; }
 int runtime_memory_is_mapped(uintptr_t, uint64_t) { return 0; }
+uint64_t runtime_experiment_bits = 0;  // bbport_toggles.h (src/runtime_memory.c in the game process): no experiment on
 }
 bool BbSubmitFxInitZero(std::uint64_t, std::uint32_t) { return false; }
 
