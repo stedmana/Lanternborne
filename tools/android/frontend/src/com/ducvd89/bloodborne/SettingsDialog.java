@@ -106,6 +106,8 @@ final class SettingsDialog {
         // Content made from your game files at start (ContentFixes; ported from Lantern Engine).
         {"effect_fix_ebrietas","Ebrietas effect fix","Fixes the trail of rocks that piles up in Ebrietas's attack (an effect file of "
             +"another area swapped in). Only with the 1.09 files: a mod that changes them takes their place.","1"},
+        {"jump_button","Jump on its own button","L3 jumps and the dodge button always dodges (the game's action script). "
+            +"Handy on the touch controls. A mod that changes the action script takes its place.","0"},
     };
     /** Cheats: code hooks of the game applied at start (build_patch_parts.py, run-bionic.sh). */
     private static final String[][] CHEATS={
@@ -146,7 +148,7 @@ final class SettingsDialog {
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
-        MISSING.put("effect_fix_ebrietas","1");
+        MISSING.put("effect_fix_ebrietas","1"); MISSING.put("jump_button","0");
     }
 
     private final Activity activity;

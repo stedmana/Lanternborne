@@ -55,11 +55,12 @@ public final class ContentFixesTest {
             yes(Arrays.equals(other, ContentFixes.binderFile(out, ContentFixes.EFFECT_NAME)));
             eq(0, (out.length - other.length) % 16);
         });
-        test("effect fix leaves other files alone", () -> {
+        test("effect fix and jump key leave other files alone", () -> {
             File root = temp(), game = new File(root, "game"), cache = new File(root, "cache");
             write(new File(game, ContentFixes.EFFECT_FIXES[0][0]), ContentFixes.dcxPack(bytes(500, 1)));
+            write(new File(game, ContentFixes.JUMP_SCRIPT), bytes(500, 2));
             ContentFixes.Options o = new ContentFixes.Options();
-            o.effectFix = true;
+            o.effectFix = true; o.jumpButton = true;
             List<String> log = new ArrayList<>();
             ContentFixes.Result r = ContentFixes.prepare(game, cache, o, log::add);
             eq(0, r.layers.size(), log.toString());

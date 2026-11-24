@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from Lantern Engine by Awaken (engine/start/assets.cpp: PrepareEffectFixes), changed for the
+// Ported from Lantern Engine by Awaken (engine/start/assets.cpp: PrepareEffectFixes, PrepareJumpKey), changed for the
 // Android app (Java, cached by file size and time).
 package com.ducvd89.bloodborne;
 
@@ -26,6 +26,7 @@ import java.util.zip.Inflater;
  *
  *  - Ebrietas effect fix: frpg_sfxbnd_m24_02 and m29a get the m36 effect f001454436.fxr as f001251720.fxr (the
  *    "rock pile-up" trail of Ebrietas's attack).
+ *  - Jump on its own button: c0000.hks, L3 jumps and the dodge button always dodges.
  *
  *  Each one is a folder with dvdroot_ps4 inside under `cache`, made once and kept while its inputs keep their size
  *  and time. No Android classes, so it is tested on a desktop JDK. */
@@ -35,9 +36,9 @@ final class ContentFixes {
     /** A content problem: the message is logged and that item stays off. */
     static final class FixError extends IOException { FixError(String message) { super(message); } }
 
-    /** What to make (bbport.ini: effect_fix_ebrietas). */
+    /** What to make (bbport.ini: effect_fix_ebrietas, jump_button). */
     static final class Options {
-        boolean effectFix = true;
+        boolean effectFix = true, jumpButton = false;
     }
     /** The layers to merge under the mods. */
     static final class Result {
@@ -50,7 +51,7 @@ final class ContentFixes {
     /** Makes (or finds made) every chosen item. Never throws: an item that cannot be made is logged and left out. */
     static Result prepare(File game, File cache, Options options, Consumer<String> log) {
         Result result = new Result();
-        File effects = new File(cache, "effect-fixes");
+        File effects = new File(cache, "effect-fixes"), jump = new File(cache, "jump-key");
         if (options.effectFix) {
             try {
                 List<String> notes = new ArrayList<>();
@@ -65,6 +66,18 @@ final class ContentFixes {
                 log.accept("Content: Ebrietas effect fix off: " + e.getMessage());
             }
         } else FsUtil.deleteTree(effects);
+        if (options.jumpButton) {
+            try {
+                String note = jumpKey(game, jump);
+                if (note == null) {
+                    result.layers.add(new ModLoader.Layer("Jump on its own button", jump));
+                    log.accept("Content: jump on its own button (L3) on");
+                } else log.accept("Content: jump on its own button off: " + note);
+            } catch (IOException | RuntimeException e) {
+                FsUtil.deleteTree(jump);
+                log.accept("Content: jump on its own button off: " + e.getMessage());
+            }
+        } else FsUtil.deleteTree(jump);
         return result;
     }
 
@@ -292,5 +305,38 @@ final class ContentFixes {
             ++fixed;
         }
         return fixed;
+    }
+
+    // ---- Jump on its own button ----
+
+    static final String JUMP_SCRIPT = "dvdroot_ps4/action/script/c0000.hks";
+    static final String JUMP_INPUT_SHA = "335a1af801d4f2108fc77d347593a2ca65a43f5dd6e23348f47d953606d34c59";
+    static final String JUMP_OUTPUT_SHA = "026275a6d3fef4830ee765698abb1658a747a0f5c9a0246ffe9ec8b28cef9bdf";
+    private static final int JUMP_SITE = 0x1e450, SPRINT_SITE = 0x1e48c;
+    private static final byte[] JUMP_OLD = {(byte)0xb6, 0x00, 0x4d, 0x02, (byte)0x98, 0x00, 0x4e, 0x14};
+    private static final byte[] JUMP_NEW = {0x32, 0x00, 0x1a, 0x02, 0x50, 0x05, 0x26, 0x02};
+    private static final byte[] SPRINT_OLD = {0x39, 0x00, 0x0b, 0x00};
+    private static final byte[] SPRINT_NEW = {0x38, (byte)0xff, (byte)0xff, 0x00};
+
+    /** Makes root/dvdroot_ps4/action/script/c0000.hks; null when it is there, else why not (the game's script is
+     *  another one: a mod changes it). */
+    static String jumpKey(File game, File root) throws IOException {
+        File input = gameFile(game, JUMP_SCRIPT), destination = new File(root, JUMP_SCRIPT);
+        if (!input.isFile()) { FsUtil.deleteTree(root); return "the action script is missing from the game"; }
+        byte[] script = Files.readAllBytes(input.toPath());
+        if (!sha256(script).equals(JUMP_INPUT_SHA)) {
+            FsUtil.deleteTree(root);
+            return "the action script is not the 1.09 file (a mod changes it): jump stays on the dodge button";
+        }
+        if (destination.isFile() && sha256(Files.readAllBytes(destination.toPath())).equals(JUMP_OUTPUT_SHA)) return null;
+        if (script.length < JUMP_SITE + JUMP_OLD.length || script.length < SPRINT_SITE + SPRINT_OLD.length
+            || !Arrays.equals(Arrays.copyOfRange(script, JUMP_SITE, JUMP_SITE + JUMP_OLD.length), JUMP_OLD)
+            || !Arrays.equals(Arrays.copyOfRange(script, SPRINT_SITE, SPRINT_SITE + SPRINT_OLD.length), SPRINT_OLD))
+            throw new FixError("Unexpected action script");
+        System.arraycopy(JUMP_NEW, 0, script, JUMP_SITE, JUMP_NEW.length);
+        System.arraycopy(SPRINT_NEW, 0, script, SPRINT_SITE, SPRINT_NEW.length);
+        if (!sha256(script).equals(JUMP_OUTPUT_SHA)) throw new FixError("The action script does not match the verified result");
+        writeFile(destination, script);
+        return null;
     }
 }

@@ -1882,10 +1882,12 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Later",null).setPositiveButton("Restart",(d,w) -> restartGame())
             .setOnDismissListener(d -> immersive()).show();
     }
-    /** The app's content switches from bbport.ini (ContentFixes): the Ebrietas effect fix (on by default). */
+    /** The app's content switches from bbport.ini (ContentFixes): the Ebrietas effect fix (on by default), jump on its own
+     *  button (off by default). */
     private ContentFixes.Options contentOptions() {
         ContentFixes.Options o=new ContentFixes.Options();
         o.effectFix=!"0".equals(setting("effect_fix_ebrietas"));
+        o.jumpButton="1".equals(setting("jump_button"));
         return o;
     }
     /** The last value of a bbport.ini setting (as run-bionic.sh reads it), or null. */
