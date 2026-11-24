@@ -1755,9 +1755,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     SubmitResult::EngineSink sink;
-    SubmitResult::Recovery recovery{oom_retry, static_cast<bool>(info.fence),
-                                    SubmitResult::EngineRetries(),
-                                    [this] { return RelieveSubmitMemory(); }};
+    auto relieve = [this] { return RelieveSubmitMemory(); };
+    SubmitResult::Recovery<decltype(relieve)> recovery{oom_retry, static_cast<bool>(info.fence),
+                                                       SubmitResult::EngineRetries(), relieve};
     const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
         info.before_submit, SubmitResult::Site::QueueSubmit,
         [&](SubmitResult::Attempt attempt) {
@@ -1847,9 +1847,9 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
         {
             std::scoped_lock lk{submit_mutex};
             SubmitResult::EngineSink sink;
-            SubmitResult::Recovery recovery{oom_retry, static_cast<bool>(info.fence),
-                                            SubmitResult::EngineRetries(),
-                                            [this] { return RelieveSubmitMemory(); }};
+            auto relieve = [this] { return RelieveSubmitMemory(); };
+            SubmitResult::Recovery<decltype(relieve)> recovery{
+                oom_retry, static_cast<bool>(info.fence), SubmitResult::EngineRetries(), relieve};
             const SubmitResult::Outcome outcome = SubmitResult::SubmitAfter(
                 info.before_submit, SubmitResult::Site::QueueSubmitAsync,
                 [&](SubmitResult::Attempt) {
