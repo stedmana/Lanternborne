@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
+#include "video_core/renderer_vulkan/vk_contact_shadow.h"
 #include "bbport_timeline.h"
 #include "bbport_sections.h"
 #include "game_profile.h"
@@ -83,6 +84,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
+    if (VisualEffects::SunShadowPass()) { // bbport (Lantern S1-F87)
+        contact_shadow = std::make_unique<ContactShadow>(instance, scheduler, texture_cache,
+                                                         runtime, *scene_targets, *camera_motion);
+    }
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
     }
@@ -776,6 +781,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
+    if (effects_wanted) [[unlikely]] {
+        EffectsBeforeTargets(pipeline); // bbport (Lantern S1-F87): passes queued by earlier draws
+    }
     if (regs.color_control.degamma_enable) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
     }

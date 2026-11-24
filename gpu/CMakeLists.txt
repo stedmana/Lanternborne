@@ -131,6 +131,9 @@ add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
 add_host_shader(gtao.frag gtao_frag)
 # bbport (Lantern Engine S1-F91): the game's motion blur with up to 16 adaptive samples.
 add_host_shader(native_motion_blur.frag native_motion_blur_frag MB_MAX_HALF_SAMPLES=8)
+# bbport (Lantern Engine S1-F87): contact shadows / PCSS, about half Lantern's taps and steps (Adreno).
+add_host_shader(contact_shadow.comp contact_shadow_comp BLOCKER_TAPS=16 FILTER_NEAR=8 FILTER_MID=12
+                FILTER_FAR=16 CONTACT_STEPS=12)
 foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
