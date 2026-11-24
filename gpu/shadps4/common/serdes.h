@@ -6,8 +6,12 @@
 #include "common/assert.h"
 #include "common/types.h"
 
+#include <concepts>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace Serialization {
@@ -50,10 +54,18 @@ struct Archive {
     }
 
     void Advance(size_t size) {
-        if (size > container.size() - offset) {
-            throw CorruptData{"Invalid or corrupted deserialization container/shader cache"};
-        }
+        Require(size);
         offset += size;
+    }
+
+    [[nodiscard]] size_t Remaining() const {
+        return container.size() - offset;
+    }
+
+    void Require(size_t size) const {
+        if (size > Remaining()) {
+            throw CorruptData("Truncated pipeline cache record");
+        }
     }
 
     std::vector<u8>&& TakeOff() {
@@ -66,10 +78,10 @@ struct Archive {
     }
 
     Archive() = default;
-    explicit Archive(std::vector<u8>&& v) : container{v} {}
+    explicit Archive(std::vector<u8>&& v) : container{std::move(v)} {}
 
 private:
-    u32 offset{};
+    size_t offset{};
     std::vector<u8> container{};
 
     friend struct Writer;
@@ -79,8 +91,11 @@ private:
 struct Writer {
     template <typename T>
     void Write(const T* ptr, size_t size) {
-        if (ar.offset + size >= ar.container.size()) {
-            ar.Grow(size);
+        // bbport: grown by what is missing only. Growing by `size` past room an earlier Grow left
+        // kept that room as zero bytes after the record (a vertex shader's, after its fetch shader
+        // data), which the reader took for one more part of it.
+        if (ar.offset + size > ar.container.size()) {
+            ar.Grow(ar.offset + size - ar.container.size());
         }
         std::memcpy(ar.CurrPtr(), reinterpret_cast<const void*>(ptr), size);
         ar.Advance(size);
@@ -114,9 +129,7 @@ struct Writer {
 struct Reader {
     template <typename T>
     void Read(T* ptr, size_t size) {
-        if (size > ar.container.size() - ar.offset) {
-            throw CorruptData{"Invalid or corrupted deserialization container/shader cache"};
-        }
+        ar.Require(size);
         std::memcpy(reinterpret_cast<void*>(ptr), ar.CurrPtr(), size);
         ar.Advance(size);
     }
@@ -131,10 +144,13 @@ struct Reader {
     void Read(auto& v) {
         size_t num_elements{};
         Read(num_elements);
-        if (num_elements > ar.container.size() - ar.offset) {
-            throw CorruptData{"Invalid or corrupted deserialization container/shader cache"};
+        // All containers in the pipeline format store fixed-size scalar/struct elements.
+        if (num_elements > ar.Remaining() / sizeof(typename std::decay_t<decltype(v)>::value_type) ||
+            num_elements > v.max_size()) {
+            throw CorruptData("Invalid pipeline cache element count");
         }
-        for (int i = 0; i < num_elements; ++i) {
+        v.clear();
+        for (size_t i = 0; i < num_elements; ++i) {
             v.emplace_back();
             Read(v.back());
         }
@@ -143,9 +159,7 @@ struct Reader {
     void Read(std::string& s) {
         size_t length{};
         Read(length);
-        if (length > ar.container.size() - ar.offset) {
-            throw CorruptData{"Invalid or corrupted deserialization container/shader cache"};
-        }
+        ar.Require(length);
         s.resize(length);
         Read(s.data(), length);
     }
