@@ -3771,7 +3771,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> binding_proxy_ok;
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
-                                !on_helper && scene_targets->Reduced();
+                                !on_helper && scene_targets->Reduced() &&
+                                !PointReadsNative(stage, prepared);
 
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
@@ -4124,6 +4125,33 @@ vk::Sampler Rasterizer::CachedSampler(const AmdGpu::Sampler& sharp, bool is_dept
     return handle;
 }
 
+// Lantern Engine F52: a pass at the native size (graphics after the upscaler has run, compute)
+// that reads a reduced scene proxy through a point-filtered sampler upscales it nearest-neighbour:
+// 17 such post-processing passes made effects and the moon's edge blocky at every reduced preset.
+// The stage reads the native images instead, resolved from the proxies with linear filtering
+// (SceneTargets::NativeAccess). Bilinear samplers keep reading the proxy. The sampler that reads
+// each image is not known here: any point sampler counts. Off by default on Android (each such
+// pass costs a resolve; unmeasured on a phone): BB_PROXY_POINT_NATIVE=1 turns it on.
+bool Rasterizer::PointReadsNative(const Shader::Info& stage, const PreparedStage* prepared) const {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_PROXY_POINT_NATIVE");
+        return env && env[0] == '1';
+    }();
+    if (!enabled || (stage.sw_stage != Shader::SwStage::Compute && upscaler->RasterScaling())) {
+        return false;
+    }
+    for (u32 i = 0; i < stage.samplers.size(); ++i) {
+        // A local set (BindTextures, unprepared stage) has image sharps only.
+        const auto sharp = prepared && prepared->sampler_sharps ? prepared->sampler_sharps[i]
+                                                                : stage.samplers[i].GetSharp(stage);
+        if (sharp.xy_mag_filter == AmdGpu::Filter::Point ||
+            sharp.xy_mag_filter == AmdGpu::Filter::AnisoPoint) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
@@ -4211,8 +4239,11 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
+    // Point-sampling stages in native passes read native images (PointReadsNative): sets of
+    // their own, whose native entries stand even for images with a current proxy.
+    const bool point_native = scene_targets->Reduced() && PointReadsNative(stage, prepared);
     u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
-                                   reinterpret_cast<u64>(&stage));
+                                   reinterpret_cast<u64>(&stage) ^ (point_native ? 2 : 0));
     key |= 1; // 0 marks an empty slot
     auto& set = texture_sets[key % texture_sets.size()];
     slot = &set;
@@ -4249,7 +4280,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             (entry.proxy ? !proxies_on ||
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,
                                                             entry.range.extent.levels)
-                         : image.scene_proxy && proxies_on) ||
+                         : image.scene_proxy && proxies_on && !point_native) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
