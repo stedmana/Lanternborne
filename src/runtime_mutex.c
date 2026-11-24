@@ -10,7 +10,12 @@
 #include <time.h>
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
+/* Lock statistics. Every guest thread locks many times per frame, so the per-operation counters are kept only
+ * while the wait profiler is on (BB_WAIT_PROFILE=1): one counter written by every thread bounces its cache
+ * line between the CPU clusters (and plain ++ from many threads lost counts anyway). Creations are rare and
+ * always counted. All are relaxed atomics. */
 static size_t created, locks, unlocks;
+#define COUNT_OP(counter) do { if (runtime_wait_profiling()) __atomic_fetch_add(&(counter), 1, __ATOMIC_RELAXED); } while (0)
 static int32_t orbis_error(int e) {
     if (!e) return 0;
     unsigned code;
@@ -59,7 +64,7 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
-    *out = mutex; ++created; return 0;
+    *out = mutex; __atomic_fetch_add(&created, 1, __ATOMIC_RELAXED); return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Statically initialized handles (0/1) are created once, even under contention. */
@@ -89,21 +94,21 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
         if (profile) runtime_wait_note(1, runtime_wait_clock() - start);
     }
     e = orbis_error(r);
-    if (!e) ++locks;
+    if (!e) COUNT_OP(locks);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e) COUNT_OP(locks);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
+    if (!e) COUNT_OP(unlocks);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
@@ -127,7 +132,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    if (!e) COUNT_OP(locks);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
@@ -141,7 +146,7 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
-    *out = c; ++conds; return 0;
+    *out = c; __atomic_fetch_add(&conds, 1, __ATOMIC_RELAXED); return 0;
 }
 /* Handles 0/1 are static initializers, 2 marks a destroyed cond (EINVAL, as on
  * FreeBSD). Each call reads the handle once: a guest thread may destroy the cond
@@ -186,7 +191,7 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
-    ++waits;
+    COUNT_OP(waits);
     const int profile = runtime_wait_profiling();
     const uint64_t start = profile ? runtime_wait_clock() : 0;
     const int e2 = pthread_cond_wait(&c->native, &(*mutex)->native);
@@ -198,7 +203,7 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    ++waits;
+    COUNT_OP(waits);
     const int profile = runtime_wait_profiling();
     const uint64_t start = profile ? runtime_wait_clock() : 0;
     const int e2 = pthread_cond_timedwait(&c->native, &(*mutex)->native, end);
@@ -214,13 +219,13 @@ static ABI int32_t cond_signal(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&c->native));
+    COUNT_OP(wakeups); return orbis_error(pthread_cond_signal(&c->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&c->native));
+    COUNT_OP(wakeups); return orbis_error(pthread_cond_broadcast(&c->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
@@ -279,8 +284,11 @@ uintptr_t runtime_mutex_resolve(const char *name) {
     return 0;
 }
 void runtime_mutex_report(void) {
-    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
+    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu%s\n", __atomic_load_n(&created, __ATOMIC_RELAXED),
+           __atomic_load_n(&locks, __ATOMIC_RELAXED), __atomic_load_n(&unlocks, __ATOMIC_RELAXED),
+           runtime_wait_profiling() ? "" : " (lock operations are counted with BB_WAIT_PROFILE=1)");
+    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", __atomic_load_n(&conds, __ATOMIC_RELAXED),
+           __atomic_load_n(&waits, __ATOMIC_RELAXED), __atomic_load_n(&wakeups, __ATOMIC_RELAXED));
 }
 #else
 static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
