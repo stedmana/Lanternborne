@@ -19,6 +19,10 @@
 
 #include <vk_mem_alloc.h>
 
+namespace BbVkSyncDiag {
+void Install();
+}
+
 namespace Vulkan {
 
 namespace {
@@ -748,6 +752,7 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    BbVkSyncDiag::Install(); // bbport: BB_DIAG_VKSYNC (off by default)
     if (Dlss* dlss = Dlss::Get()) {
         dlss->Initialize(*instance, physical_device, *device);
     }
