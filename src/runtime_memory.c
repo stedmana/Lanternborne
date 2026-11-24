@@ -43,7 +43,6 @@ static uint64_t pool_size_bytes(void) {
 #define PAGE UINT64_C(16384)
 #define USER_MIN UINT64_C(0x1000000000)
 #define USER_MAX UINT64_C(0xfc00000000)
-#define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
 #define ACCESS ((int32_t)UINT32_C(0x8002000d))
@@ -51,7 +50,7 @@ static uint64_t pool_size_bytes(void) {
 #define MAP_FIXED_FLAG 0x10
 #define MAP_NO_OVERWRITE 0x80
 enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE };
-typedef struct { uint64_t start, size; int type, used; } Block;
+typedef struct { uint64_t start, size; int type; } Block;
 typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; } Vma;
 typedef struct {
     uintptr_t start, end; uint64_t offset; int32_t protection, memory_type;
@@ -78,7 +77,9 @@ static void write_unlock(void) {
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
 static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
-static Block blocks[LIMIT];
+/* Allocated direct memory: blocks sorted by start, never overlapping (adjacent ones are not merged: each keeps
+ * its memory type). Read under the runtime lock, changed under it exclusively; grown on demand. */
+static Block *blocks; static size_t block_count, block_capacity;
 static Vma *vmas; static size_t vma_count, vma_capacity;
 static int pool_fd=-1;
 /* bbport: direct memory in GPU-visible system memory the GPU library allocates (dma-buf chunks,
@@ -456,20 +457,49 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
     *inout=mapped;
     return 0;
 }
+static size_t block_index(uint64_t phys) { /* first block with end > phys */
+    size_t lo=0, hi=block_count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (blocks[mid].start+blocks[mid].size<=phys) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static const Block *block_at(uint64_t phys) {
+    const size_t i=block_index(phys);
+    return i<block_count && blocks[i].start<=phys ? &blocks[i] : NULL;
+}
+static int block_reserve(size_t count) { /* exclusive lock held; 0 or -1 (out of memory) */
+    if (count<=block_capacity) return 0;
+    size_t capacity=block_capacity ? block_capacity*2 : 256;
+    while (capacity<count) capacity*=2;
+    Block *next=realloc(blocks,capacity*sizeof(*next));
+    if (!next) return -1;
+    blocks=next; block_capacity=capacity; return 0;
+}
+static void block_insert(size_t at, Block b) { /* capacity reserved */
+    memmove(blocks+at+1,blocks+at,(block_count-at)*sizeof(*blocks));
+    blocks[at]=b; ++block_count;
+}
+static void block_erase(size_t at) {
+    memmove(blocks+at,blocks+at+1,(block_count-at-1)*sizeof(*blocks)); --block_count;
+}
 static int block_type(uint64_t phys) {
-    for (int i=0;i<LIMIT;++i)
-        if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) return blocks[i].type;
-    return -1;
+    const Block *b=block_at(phys);
+    return b ? b->type : -1;
 }
 static int direct_range_allocated(uint64_t phys, uint64_t size) {
     for (uint64_t at=phys; at<phys+size;) {
-        int found=0;
-        for (int i=0;i<LIMIT;++i) if (blocks[i].used && at>=blocks[i].start && at-blocks[i].start<blocks[i].size) {
-            at=blocks[i].start+blocks[i].size; found=1; break;
-        }
-        if (!found) return 0;
+        const Block *b=block_at(at);
+        if (!b) return 0;
+        at=b->start+b->size;
     }
     return 1;
+}
+/* Failed allocations are reported, a few times only: a game that retries in a loop would flood the log. */
+static void allocation_failed(int64_t low, int64_t high, uint64_t size, uint64_t alignment, int32_t error) {
+    static unsigned reported;
+    if (__atomic_fetch_add(&reported,1,__ATOMIC_RELAXED)<3)
+        fprintf(stderr,"Runtime: direct allocation of %" PRIu64 " bytes (alignment %#" PRIx64 ") in [%#" PRIx64 ", %#" PRIx64
+                ") failed (error %#x, %zu blocks, %" PRIu64 " bytes live)\n", size, alignment, (uint64_t)low, (uint64_t)high,
+                (unsigned)error, block_count, live_bytes);
 }
 
 static ABI uint64_t direct_size(void) { return POOL_SIZE; }
@@ -481,26 +511,21 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
     uint64_t end = (uint64_t)high < POOL_SIZE ? (uint64_t)high : POOL_SIZE;
     if ((uint64_t)low >= end || size > end - (uint64_t)low) return NO_SPACE;
     write_lock();
-    if (pool()) { write_unlock(); return NO_MEMORY; }
+    if (pool() || block_reserve(block_count+1)) { allocation_failed(low,high,size,alignment,NO_MEMORY); write_unlock(); return NO_MEMORY; }
+    /* First fit from low: skip the blocks ending at or before the candidate; the next one either leaves room
+     * before it or moves the candidate past its end. */
     uint64_t start = align_up((uint64_t)low, alignment);
-    int slot = -1;
-    for (int i=0; i<LIMIT; ++i) if (!blocks[i].used) { slot=i; break; }
+    size_t i = block_index(start);
     for (;;) {
-        if (slot<0 || start > end || size > end-start) { write_unlock(); return NO_SPACE; }
-        int overlap = 0;
-        for (int i=0; i<LIMIT; ++i) {
-            Block b = blocks[i];
-            if (b.used && start < b.start+b.size && b.start < start+size) {
-                start = align_up(b.start+b.size, alignment); overlap = 1; break;
-            }
-        }
-        if (!overlap) break;
+        if (start > end || size > end-start) { allocation_failed(low,high,size,alignment,NO_SPACE); write_unlock(); return NO_SPACE; }
+        while (i<block_count && blocks[i].start+blocks[i].size<=start) ++i;
+        if (i==block_count || blocks[i].start>=start+size) break;
+        start = align_up(blocks[i].start+blocks[i].size, alignment);
     }
-    blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
+    block_insert(i,(Block){start, size, type}); *out = (int64_t)start;
     ensure_chunks(start,size);
     ++allocations; live_bytes += size;
     write_unlock();
-    printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
 }
 static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
@@ -557,6 +582,8 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (!size) return 0;
     write_lock();
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    /* Releasing the middle of a block splits it: one more block at most. */
+    if (block_reserve(block_count+1)) { write_unlock(); return NO_MEMORY; }
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
@@ -569,16 +596,16 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         }
         ++i;
     }
-    for (int i=0; i<LIMIT; ++i) {
-        Block *b=&blocks[i];
-        if (!b->used || b->start>=start+size || start>=b->start+b->size) continue;
-        uint64_t a=b->start>start ? b->start : start, e=b->start+b->size<start+size ? b->start+b->size : start+size;
-        Block left=*b, right=*b;
-        left.size=a-b->start; right.start=e; right.size=b->start+b->size-e;
-        b->used=0;
-        if (left.size) *b=left;
-        if (right.size) for (int j=0;j<LIMIT;++j) if (!blocks[j].used) { blocks[j]=right; break; }
+    for (size_t i=block_index(start); i<block_count && blocks[i].start<start+size;) {
+        const Block b=blocks[i];
+        uint64_t a=b.start>start ? b.start : start, e=b.start+b.size<start+size ? b.start+b.size : start+size;
+        Block left=b, right=b;
+        left.size=a-b.start; right.start=e; right.size=b.start+b.size-e;
         live_bytes-=e-a;
+        if (left.size && right.size) { blocks[i]=left; block_insert(i+1,right); i+=2; }
+        else if (left.size) { blocks[i]=left; ++i; }
+        else if (right.size) { blocks[i]=right; ++i; }
+        else block_erase(i);
     }
     if (atomic_load_explicit(&home_pages,memory_order_relaxed)) home_release(start,size); /* no rebuild: the data goes */
     zero_phys(start,size); /* zero on reuse */
@@ -699,10 +726,11 @@ static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInf
 }
 static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, void **end) {
     read_lock();
-    for (int i=0;i<LIMIT;++i) if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) {
-        if (type) *type=blocks[i].type;
-        if (start) *start=(void *)(uintptr_t)blocks[i].start;
-        if (end) *end=(void *)(uintptr_t)(blocks[i].start+blocks[i].size);
+    const Block *b=block_at(phys);
+    if (b) {
+        if (type) *type=b->type;
+        if (start) *start=(void *)(uintptr_t)b->start;
+        if (end) *end=(void *)(uintptr_t)(b->start+b->size);
         read_unlock(); return 0;
     }
     read_unlock();
@@ -2233,9 +2261,8 @@ static uint64_t copy_nonzero(unsigned char *dst, const unsigned char *src, uint6
     return kept;
 }
 static int range_any_allocated(uint64_t start, uint64_t end) { /* runtime lock held */
-    for (int i=0;i<LIMIT;++i)
-        if (blocks[i].used && blocks[i].start<end && start<blocks[i].start+blocks[i].size) return 1;
-    return 0;
+    const size_t i=block_index(start);
+    return i<block_count && blocks[i].start<end;
 }
 /* Every direct mapping of [gs,ge), executable ones too (runtime lock held); *too_many past UMA_COMPACT_ALIASES. */
 static int demote_aliases(uint64_t gs, uint64_t ge, Alias *out, int *too_many) {
@@ -2339,8 +2366,8 @@ size_t runtime_memory_granule_scan(uint8_t *out, size_t count) {
     memset(out,0,(size_t)n);
     read_lock();
     for (uint64_t g=0;g<n;++g) if (uma_fd(g)>=0) out[g]|=RUNTIME_GRANULE_SHARED;
-    for (int i=0;i<LIMIT;++i) {
-        if (!blocks[i].used || !blocks[i].size || blocks[i].start>=POOL_SIZE) continue;
+    for (size_t i=0;i<block_count;++i) {
+        if (!blocks[i].size || blocks[i].start>=POOL_SIZE) continue;
         const uint64_t last=(blocks[i].start+blocks[i].size-1)/granule_size;
         for (uint64_t g=blocks[i].start/granule_size;g<=last && g<n;++g) out[g]|=RUNTIME_GRANULE_ALLOCATED;
     }
