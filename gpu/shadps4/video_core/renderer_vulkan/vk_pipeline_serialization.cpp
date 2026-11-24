@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -612,6 +613,107 @@ void PipelineCache::WarmUp() {
     };
     u32 num_damaged{};
 
+    // bbport (Lantern S1-F04): a GPU driver that crashes building one cached pipeline would end
+    // every start the same way. The pipelines being built are written to warmup.running, one a
+    // line (the OS keeps the write when the process dies); the next start leaves those pipelines
+    // out and builds the others. BB_WARMUP_GUARD=0: not used.
+    std::unordered_set<std::string> crashed;
+    std::filesystem::path guard_path;
+    if (const auto folder = database.FolderPath(); !folder.empty()) {
+        const char* guard_env = std::getenv("BB_WARMUP_GUARD");
+        if (!(guard_env && guard_env[0] == '0')) {
+            guard_path = folder / "warmup.running";
+            if (std::ifstream last{guard_path}; last) {
+                for (std::string line; std::getline(last, line);) {
+                    while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) {
+                        line.pop_back();
+                    }
+                    if (!line.empty()) {
+                        crashed.insert(line);
+                    }
+                }
+            }
+            for (const auto& name : crashed) {
+                database.Remove(Storage::BlobType::PipelineKey, name);
+                std::printf("GPU cache: the game ended while cached pipeline %s was built at the last "
+                            "start (a GPU driver crash, or the app closed it); it is left out (it "
+                            "compiles again when a draw needs it)\n",
+                            name.c_str());
+            }
+        }
+    }
+    // A driver that crashes in the warm-up may do so on many cached pipelines (Lantern: an RX 9070
+    // XT ended each start in it, eight more pipelines left out each time): the warm-up then stays
+    // off with this driver and engine build, and the pipelines compile in play. Another driver or
+    // engine build tries it again. Android adaptation: the app ends the game with SIGKILL, also
+    // during a start's warm-up, which leaves warmup.running as a crash does; so the warm-up is
+    // turned off only after two starts in a row ended in it (warmup.off counts them), and a
+    // warm-up that completes clears the count.
+    std::filesystem::path off_path;
+    if (!guard_path.empty()) {
+        off_path = guard_path.parent_path() / "warmup.off";
+        const std::string off_id = "driver " + std::to_string(instance.GetDriverVersion()) + " (id " +
+                                   std::to_string(u32(instance.GetDriverID())) + "), engine built " +
+                                   __DATE__ + " " + __TIME__;
+        u32 strikes = 0;
+        if (std::ifstream last{off_path}; last) {
+            std::string line;
+            std::getline(last, line);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line == off_id && !(last >> strikes)) {
+                strikes = 0;
+            }
+        }
+        if (!crashed.empty()) {
+            ++strikes;
+            std::ofstream{off_path, std::ios::trunc} << off_id << '\n' << strikes << '\n';
+        } else if (strikes == 0) {
+            std::error_code ignored;
+            std::filesystem::remove(off_path, ignored);
+        }
+        if (strikes >= 2) {
+            std::error_code ignored;
+            std::filesystem::remove(guard_path, ignored);
+            {
+                std::scoped_lock lock{progress_mutex};
+                precache_progress.rejected = precache_progress.total;
+            }
+            std::printf("GPU cache: not built at the start: %u starts in a row ended in the start's "
+                        "warm-up (%s); pipelines compile in play until the driver or the engine "
+                        "changes (delete warmup.off in the cache folder to try again)\n",
+                        strikes, off_id.c_str());
+            std::fflush(stdout);
+            database.FinishPreload();
+            return;
+        }
+    }
+    std::mutex guard_mutex;
+    std::vector<std::string> building; // under guard_mutex once the driver's threads run
+    // Written over in place (spaces over what a longer list left; the reader skips blank lines).
+    std::fstream guard;
+    if (!guard_path.empty()) {
+        guard.open(guard_path, std::ios::out | std::ios::trunc);
+    }
+    size_t guard_size = 0;
+    const auto write_guard = [&] {
+        if (!guard.is_open()) {
+            return;
+        }
+        std::string text;
+        for (const auto& name : building) {
+            text += name;
+            text += '\n';
+        }
+        const size_t size = text.size();
+        text.resize(std::max(size, guard_size), ' ');
+        guard_size = size;
+        guard.seekp(0);
+        guard << text;
+        guard.flush();
+    };
+
     // bbport (Lantern S1-F03, docs/pipeline_compiles.md): how long the start waits for the cached
     // pipelines.
     const auto warmup_started = std::chrono::steady_clock::now();
@@ -629,6 +731,12 @@ void PipelineCache::WarmUp() {
         sel.infos.fill(nullptr);
         sel.modules.fill(nullptr);
         sel.fetch_shader.reset();
+        if (crashed.contains(name)) {
+            count(false);
+            continue;
+        }
+        building.assign(1, name);
+        write_guard();
         const size_t jobs_before = batch.jobs.size();
         // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
         // driver) used to stop the game at every start until the cache was deleted by hand
@@ -668,7 +776,17 @@ void PipelineCache::WarmUp() {
     std::atomic<u32> refused{0};
     const auto worker = [&] {
         for (size_t i; (i = next_job.fetch_add(1)) < batch.jobs.size();) {
+            {
+                std::scoped_lock lock{guard_mutex};
+                building.push_back(*job_names[i]);
+                write_guard();
+            }
             const bool created = batch.jobs[i]();
+            {
+                std::scoped_lock lock{guard_mutex};
+                building.erase(std::find(building.begin(), building.end(), *job_names[i]));
+                write_guard();
+            }
             if (!created) {
                 refused.fetch_add(1);
                 LOG_WARNING(Render, "Skipping pipeline {}: the driver refused it", *job_names[i]);
@@ -676,6 +794,8 @@ void PipelineCache::WarmUp() {
             count(created);
         }
     };
+    building.clear();
+    write_guard();
     std::vector<std::thread> pool;
     for (u32 t = 1; t < threads; ++t) {
         pool.emplace_back(worker);
@@ -686,6 +806,15 @@ void PipelineCache::WarmUp() {
     }
     // A pipeline the driver refuses is a damaged cache entry, as one whose record fails to load.
     num_damaged += refused.load();
+    if (guard.is_open()) {
+        guard.close();
+        std::error_code ignored;
+        std::filesystem::remove(guard_path, ignored);
+        // The warm-up completed: a start that ended in it before no longer counts.
+        if (!off_path.empty()) {
+            std::filesystem::remove(off_path, ignored);
+        }
+    }
 
     if (num_damaged) {
         // Nothing preloaded is trusted: modules of a damaged entry may sit in programs that later
