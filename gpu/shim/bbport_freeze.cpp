@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -200,6 +201,19 @@ void Report(const char* why) {
     std::fflush(stdout);
 }
 
+/// Milliseconds the process ran in the watch loop's last step (about 1 s): a longer gap means the
+/// whole process was stopped (the app SIGSTOPs the game while it is paused or in the background)
+/// or the phone slept; that time is not the game's, so the step counts as 0 and the waits start
+/// again at the resume (the freeze report fired right after a resume from the background).
+constexpr long long kStoppedGapMs = 3000;
+
+long long RanMs(long long& previous) {
+    const long long now = NowMs();
+    const long long gap = now - previous;
+    previous = now;
+    return gap > kStoppedGapMs || gap < 0 ? -1 : gap;
+}
+
 void Watch() {
     const char* env = std::getenv("BB_FREEZE_REPORT_S");
     const long long limit_ms = (env ? std::atoll(env) : 10) * 1000;
@@ -209,9 +223,21 @@ void Watch() {
     std::thread([limit_ms] {
         pthread_setname_np(pthread_self(), "bb:FreezeWatch");
         bool reported = false;
+        long long previous = NowMs();
+        long long seen_flip = last_flip_ms.load(std::memory_order_relaxed);
+        long long frozen = 0; ///< ms without a flip, stopped time left out
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            const long long frozen = NowMs() - last_flip_ms.load(std::memory_order_relaxed);
+            const long long ran = RanMs(previous);
+            const long long flip = last_flip_ms.load(std::memory_order_relaxed);
+            if (ran < 0) {
+                frozen = 0; // stopped or asleep: count again from the resume
+            } else if (flip != seen_flip) {
+                frozen = std::min(ran, std::max(0LL, previous - flip));
+            } else {
+                frozen += ran;
+            }
+            seen_flip = flip;
             if (frozen < limit_ms) {
                 reported = false;
             } else if (!reported) {
@@ -236,7 +262,13 @@ void Start() {
         }
         std::thread([limit_s] {
             pthread_setname_np(pthread_self(), "bb:FirstFrame");
-            std::this_thread::sleep_for(std::chrono::seconds(limit_s));
+            // limit_s of the process's own running time (a stop while paused or in the
+            // background during the start does not count; see RanMs).
+            long long previous = NowMs(), ran_ms = 0;
+            while (ran_ms < limit_s * 1000) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                ran_ms += std::max(0LL, RanMs(previous));
+            }
             const auto drawn = BbStats::draws.load(std::memory_order_relaxed);
             if (last_flip_ms.load(std::memory_order_relaxed) == 0 || drawn < 200) {
                 char why[128];
