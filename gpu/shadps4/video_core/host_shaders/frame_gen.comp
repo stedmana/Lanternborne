@@ -1,10 +1,15 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (Was GPL-2.0-or-later; GPL-3.0-or-later since it carries Lantern Engine's frame_gen_compose.comp
+// 3x3 test, S1-F64.)
 // bbport: FSR 3.1 frame generation (vk_temporal_upscaler.cpp, BB_FRAME_GEN=1).
 // CAPTURE: the finished display frame (read through a UNORM view: its sRGB-encoded bits, in
 // RGBA order whatever the display format's order) into the RGBA8 frame generation input.
 // COMPOSE (in place on the generated frame): where the UI changed the frame (the finished frame
 // differs from the upscaled scene before the UI), the current frame's pixels are kept: the UI is
 // not interpolated along the scene's motion. Elsewhere the generated pixels stay.
+// Lantern Engine F64 (neighbourhood != 0, BB_FRAME_GEN_UI_3X3=1): the test looks at the 3x3
+// neighbourhood, and the real frame is blended in over threshold .. 3x threshold, so the soft
+// edges and glow around text and gauges come whole from one frame.
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -17,7 +22,14 @@ layout(binding = 1, rgba8) uniform readonly image2D hudless_img;
 layout(binding = 2, rgba8) uniform readonly image2D final_img;
 layout(push_constant) uniform Push {
     float threshold;
+    uint neighbourhood;
 };
+
+float Difference(ivec2 pixel, ivec2 size) {
+    const ivec2 p = clamp(pixel, ivec2(0), size - 1);
+    const vec3 d = abs(imageLoad(final_img, p).rgb - imageLoad(hudless_img, p).rgb);
+    return max(d.r, max(d.g, d.b));
+}
 #endif
 
 void main() {
@@ -28,7 +40,25 @@ void main() {
     }
     imageStore(result_img, pixel, texelFetch(final_tex, pixel, 0));
 #else
-    if (any(greaterThanEqual(pixel, imageSize(generated_img)))) {
+    const ivec2 size = imageSize(generated_img);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    if (neighbourhood != 0u) {
+        // Only the final and HUD-less frames are read around the pixel: the in-place write of
+        // the generated frame touches this pixel alone.
+        float ui = 0.0;
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                ui = max(ui, Difference(pixel + ivec2(x, y), size));
+            }
+        }
+        const float weight = smoothstep(threshold, threshold * 3.0, ui);
+        if (weight > 0.0) {
+            const vec3 real = imageLoad(final_img, pixel).rgb;
+            const vec3 generated = imageLoad(generated_img, pixel).rgb;
+            imageStore(generated_img, pixel, vec4(mix(generated, real, weight), 1.0));
+        }
         return;
     }
     const vec4 final_color = imageLoad(final_img, pixel);

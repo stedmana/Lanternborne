@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (Was GPL-2.0-or-later; GPL-3.0-or-later since it carries Lantern Engine's occlusion_model.h
+// ScaleToNative, S1-F65.)
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/host_shaders/occlusion_resolve_comp.h"
+#include "video_core/renderer_vulkan/scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -23,7 +26,11 @@ namespace {
 struct Push {
     u32 count;
     u32 events;
+    u32 mode; ///< occlusion_resolve.comp: 1 scale to native, 2 steady
+    u32 pad;
 };
+
+constexpr u32 EndFlag = 0x80000000u; ///< EventEntry::pairs: closes a query (Steady)
 
 struct EventEntry {
     u32 address_lo;
@@ -60,7 +67,11 @@ OcclusionQueries::OcclusionQueries(const Instance& instance_, Scheduler& schedul
                                                   "Occlusion results");
     total = std::make_unique<VideoCore::Buffer>(instance, 0, 256, VideoCore::MemoryType::DeviceLocal,
                                                 "Occlusion total");
-    std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
+    history = std::make_unique<VideoCore::Buffer>(instance, 0, u64(HistoryEntries) * HistoryEntrySize,
+                                                  VideoCore::MemoryType::DeviceLocal,
+                                                  "Occlusion history");
+    segment_scale.fill(1u << 16);
+    std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
     for (u32 i = 0; i < bindings.size(); ++i) {
         bindings[i] = {.binding = i,
                        .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -84,8 +95,9 @@ OcclusionQueries::OcclusionQueries(const Instance& instance_, Scheduler& schedul
     const auto module = CompileSPV(OCCLUSION_RESOLVE_COMP, device);
     pipeline = CreateComputePipeline(device, module, *pipeline_layout);
     device.destroyShaderModule(module);
-    std::printf("GPU: the game's occlusion queries are Vulkan occlusion queries (%s counts)\n",
-                instance.IsOcclusionQueryPrecise() ? "exact" : "approximate");
+    std::printf("GPU: the game's occlusion queries are Vulkan occlusion queries (%s counts%s)\n",
+                instance.IsOcclusionQueryPrecise() ? "exact" : "approximate",
+                Steady() ? "; scaled to the native scene, steady over 5 measurements" : "");
 }
 
 OcclusionQueries::~OcclusionQueries() {
@@ -101,6 +113,8 @@ void OcclusionQueries::BeginSegment(bool inside_render_pass) {
         ResetAhead();
     }
     const u32 slot = static_cast<u32>(begun % NumSlots);
+    // Outside a render pass nothing is drawn: no scale.
+    segment_scale[slot] = inside_render_pass ? pass_scale.load(std::memory_order_relaxed) : 1u << 16;
     const bool precise = instance.IsOcclusionQueryPrecise();
     scheduler.Record([pool = *pool, slot, precise](vk::CommandBuffer cmdbuf) {
         cmdbuf.beginQuery(pool, slot,
@@ -146,8 +160,8 @@ void OcclusionQueries::Resolve() {
     entries.reserve(std::max<size_t>(pending.size(), 1));
     const u64 tick = scheduler.CurrentTick();
     for (const auto& event : pending) {
-        entries.push_back({u32(event.address), u32(event.address >> 32), event.pairs,
-                           u32(event.upto - resolved)});
+        entries.push_back({u32(event.address), u32(event.address >> 32),
+                           event.pairs | (event.end ? EndFlag : 0u), u32(event.upto - resolved)});
         if (BbStats::enabled && event.guest_address != 0) {
             written_at[event.guest_address] = tick;
         }
@@ -163,12 +177,33 @@ void OcclusionQueries::Resolve() {
     const u64 entries_size = entries.size() * sizeof(EventEntry);
     const u64 entries_offset =
         stream.Copy(entries.data(), entries_size, instance.StorageMinAlignment());
+    // Lantern Engine F65 (Steady): each segment's scale to the native scene, in segment order.
+    const bool steady = Steady();
+    std::vector<u32> scales;
+    if (steady) {
+        scales.reserve(std::max<u32>(count, 1));
+        for (u64 i = resolved; i < ended; ++i) {
+            scales.push_back(segment_scale[i % NumSlots]);
+        }
+    }
+    if (scales.empty()) {
+        scales.push_back(1u << 16); // a binding to bind
+    }
+    const u64 scales_size = scales.size() * sizeof(u32);
+    const u64 scales_offset =
+        stream.Copy(scales.data(), scales_size, instance.StorageMinAlignment());
     const bool clear_total = !total_cleared;
     total_cleared = true;
-    scheduler.Record([this, first, count, num_events, clear_total, stream = stream.Handle(),
-                      entries_offset, entries_size](vk::CommandBuffer cmdbuf) {
+    const bool clear_history = steady && !history_cleared;
+    history_cleared = history_cleared || steady;
+    scheduler.Record([this, first, count, num_events, clear_total, clear_history, steady,
+                      stream = stream.Handle(), entries_offset, entries_size, scales_offset,
+                      scales_size](vk::CommandBuffer cmdbuf) {
         if (clear_total) {
             cmdbuf.fillBuffer(total->Handle(), 0, 8, 0);
+        }
+        if (clear_history) {
+            cmdbuf.fillBuffer(history->Handle(), 0, VK_WHOLE_SIZE, 0);
         }
         const u32 head = std::min(count, NumSlots - first);
         if (head != 0) {
@@ -183,19 +218,21 @@ void OcclusionQueries::Resolve() {
                                             vk::QueryResultFlagBits::eWait);
         }
         FullBarrier(cmdbuf);
-        const std::array<vk::DescriptorBufferInfo, 3> infos{{
+        const std::array<vk::DescriptorBufferInfo, 5> infos{{
             {results->Handle(), 0, NumSlots * sizeof(u64)},
             {total->Handle(), 0, 8},
             {stream, entries_offset, entries_size},
+            {stream, scales_offset, scales_size},
+            {history->Handle(), 0, u64(HistoryEntries) * HistoryEntrySize},
         }};
-        std::array<vk::WriteDescriptorSet, 3> writes{};
+        std::array<vk::WriteDescriptorSet, 5> writes{};
         for (u32 i = 0; i < writes.size(); ++i) {
             writes[i] = {.dstBinding = i,
                          .descriptorCount = 1,
                          .descriptorType = vk::DescriptorType::eStorageBuffer,
                          .pBufferInfo = &infos[i]};
         }
-        const Push push{count, num_events};
+        const Push push{count, num_events, steady ? 3u : 0u, 0u};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipeline_layout, 0, writes);
         cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
@@ -261,6 +298,27 @@ bool OcclusionQueries::Counting() const {
     return !intervals || !open.empty();
 }
 
+bool OcclusionQueries::Steady() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_OCCLUSION_STEADY");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+void OcclusionQueries::SetPassScale(u32 packed_scene_size) {
+    // Lantern Engine occlusion_model.h ScaleToNative: native area / scene area, 16.16, >= 1.
+    const auto size = SceneResolution::Unpack(packed_scene_size);
+    constexpr u64 native = 1920ull * 1080ull;
+    const u64 area = u64(size.width) * size.height;
+    pass_scale.store(area == 0 || area >= native ? 1u << 16 : u32((native << 16) / area),
+                     std::memory_order_relaxed);
+}
+
+bool OcclusionQueries::ClosesQuery(VAddr address) const {
+    return intervals && address % 16 == 8 && std::ranges::find(open, address - 8) != open.end();
+}
+
 void OcclusionQueries::NoteInterval(VAddr address) {
     if (!intervals) {
         return;
@@ -310,8 +368,13 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
     // The counters, written by the GPU through their device address; in place (the CPU reads
     // them, a VRAM copy would show it stale ones).
     const u32 size = (pairs - 1) * 16 + 8;
+    // Steady (Lantern Engine F65): an end event's resolve reads the begin counter 8 bytes before,
+    // so one buffer has to cover both.
+    const bool closes = Steady() && ClosesQuery(address);
+    const VAddr first_address = closes ? address - 8 : address;
     buffer_cache.force_writes_in_place = true;
-    const auto [buffer, offset] = buffer_cache.ObtainBuffer(address, size, true);
+    const auto [buffer, offset] =
+        buffer_cache.ObtainBuffer(first_address, size + (closes ? 8 : 0), true);
     buffer_cache.force_writes_in_place = false;
     if (active) {
         EndSegment();
@@ -335,7 +398,8 @@ void OcclusionQueries::Event(VAddr address, u32 pairs) {
             ++(!valid ? queries_invalid : samples ? queries_passed : queries_hidden);
         }
     }
-    pending.push_back({buffer->BufferDeviceAddress() + offset, pairs, begun, address, events + 1});
+    pending.push_back({buffer->BufferDeviceAddress() + offset + (closes ? 8 : 0), pairs, begun,
+                       address, events + 1, closes});
     if (ReadTrace()) {
         WatchReads(address, events + 1);
     }

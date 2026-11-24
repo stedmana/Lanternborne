@@ -199,8 +199,11 @@ private:
     /// bbport: Snapdragon GSR 2 selected and not failed (vk_gsr2).
     [[nodiscard]] bool UseGsr2() const;
     /// Records GSR 2 into output_image (General); false (and FSR 3.1 takes over) if it cannot run.
+    /// Lantern Engine F61 (BB_UPSCALER_SLOW_GUARD=1, off): GSR 2 under 20 FPS (90% of frames of
+    /// 5 s at 50 ms or more) falls back to FSR 3.1, once per run.
+    bool Gsr2TooSlow(float frame_ms);
     bool RecordGsr2(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth, u32 w, u32 h,
-                    u32 ow, u32 oh);
+                    u32 ow, u32 oh, float frame_ms);
     void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth);
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1; for GSR 2, which has none, all of it): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
@@ -320,6 +323,9 @@ private:
     bool fsr4_failed = false;
     std::unique_ptr<GsrUpscaler> gsr2;
     bool gsr2_failed = false;
+    float slow_window_ms = 0.0f;   ///< Gsr2TooSlow's window
+    u32 slow_window_frames = 0, slow_frames = 0;
+    bool slow_guard_used = false;  ///< fell back once this run (a GSR 2 selected again stays)
     bool dlss_failed = false;
     VideoCore::UniqueImage motion_image;
     VideoCore::UniqueImage output_image;

@@ -28,6 +28,7 @@
 #include "video_core/host_shaders/fsr4_reactive_comp.h"
 #include "video_core/host_shaders/frame_gen_capture_comp.h"
 #include "video_core/host_shaders/frame_gen_compose_comp.h"
+#include "video_core/renderer_vulkan/frame_gen_overload.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
@@ -1372,7 +1373,7 @@ void TemporalUpscaler::Run() {
             RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
         }
     } else if (UseGsr2()) {
-        dispatched = RecordGsr2(cmdbuf, input_color_view, input_depth_view, w, h, ow, oh);
+        dispatched = RecordGsr2(cmdbuf, input_color_view, input_depth_view, w, h, ow, oh, frame_ms);
     } else if (UseDlss()) {
         dispatched = RecordDlss(
             cmdbuf,
@@ -1584,12 +1585,15 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 }
 
 float TemporalUpscaler::SceneMipBias() const {
-    if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
-    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips).
-    if (!UpscalerSkips::TemporalInputs(unresolved_frames)) return 0.0f;
+    // Lantern Engine: no negative bias while the upscaler is not running (UpscalerSkips), and
+    // F93: the player's own offset (bbport.ini mip_bias, BB_MIP_BIAS; 0 by default) on top of
+    // the render/output ratio. Android has no DLSS, so no extra DLSS mip level.
     const float render = float(BbSettings::Get().active_render_width.load());
     const float output = float(Scaled() ? target_width : 1920u);
-    return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
+    float offset = BbSettings::Get().mip_bias.load(std::memory_order_relaxed);
+    offset = std::isfinite(offset) ? std::clamp(offset, BbSettings::MipBiasMin, BbSettings::MipBiasMax) : 0.0f;
+    return UpscalerSkips::SceneBias(Active(), BbSettings::Get().upscaler == BbSettings::UpscalerTaa,
+                                    unresolved_frames, render, output, false, offset);
 }
 
 bool TemporalUpscaler::Scaled() const {
@@ -2017,7 +2021,7 @@ void TemporalUpscaler::RunScaled() {
             // The game's tonemapped frame as it is, like FSR 3.1 gets it (GSR 2 is made for
             // display-referred color too); the blit below writes it to the UI image.
             fsr4_linear_frame = false;
-            ok4 = RecordGsr2(cmdbuf, color_view, depth_view, w, h, ow, oh);
+            ok4 = RecordGsr2(cmdbuf, color_view, depth_view, w, h, ow, oh, frame_ms);
         } else if (UseDlss()) {
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
@@ -2497,8 +2501,35 @@ bool TemporalUpscaler::UseGsr2() const {
     return BbSettings::IsGsr2(BbSettings::Get().upscaler) && !gsr2_failed;
 }
 
+// Lantern Engine F61 (Fsr4TooSlow), for GSR 2 on Android: a provider under 20 FPS for 5 s (90% of
+// the frames at 50 ms or more) is given up, once per run. The whole frame time is measured,
+// not the upscaler's own, so a CPU-bound phone would trip it too: off by default
+// (BB_UPSCALER_SLOW_GUARD=1 turns it on).
+bool TemporalUpscaler::Gsr2TooSlow(float frame_ms) {
+    static const bool guard = [] {
+        const char* env = std::getenv("BB_UPSCALER_SLOW_GUARD");
+        return env && env[0] == '1';
+    }();
+    if (!guard || reset || slow_guard_used) {
+        slow_window_ms = 0.0f;
+        slow_window_frames = slow_frames = 0;
+        return false;
+    }
+    slow_window_ms += frame_ms;
+    ++slow_window_frames;
+    slow_frames += frame_ms >= 50.0f ? 1 : 0;
+    if (slow_window_ms < 5000.0f) {
+        return false;
+    }
+    const bool slow = slow_frames * 10 >= slow_window_frames * 9;
+    slow_window_ms = 0.0f;
+    slow_window_frames = slow_frames = 0;
+    slow_guard_used |= slow;
+    return slow;
+}
+
 bool TemporalUpscaler::RecordGsr2(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth,
-                                  u32 w, u32 h, u32 ow, u32 oh) {
+                                  u32 w, u32 h, u32 ow, u32 oh, float frame_ms) {
     if (!gsr2) {
         gsr2 = std::make_unique<GsrUpscaler>(instance, scheduler);
     }
@@ -2523,6 +2554,12 @@ bool TemporalUpscaler::RecordGsr2(vk::CommandBuffer cmdbuf, vk::ImageView color,
         std::printf("Upscaler: GSR 2 failed; falling back to FSR 3.1\n");
         BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
         gsr2_failed = true; // EnsureResources creates the FSR 3 context next frame
+        reset = true;
+    } else if (Gsr2TooSlow(frame_ms)) {
+        std::printf("Upscaler: GSR 2 too slow (under 20 FPS for 5 s); falling back to FSR 3.1 "
+                    "(once per run: selecting GSR 2 again keeps it)\n");
+        BbSettings::Get().upscaler = BbSettings::UpscalerFsr3;
+        gsr2_failed = true; // as a failure: EnsureResources creates the FSR 3 context next frame
         reset = true;
     }
     return ok;
@@ -2699,7 +2736,7 @@ bool TemporalUpscaler::EnsureFrameGeneration(u32 w, u32 h, u32 ow, u32 oh) {
         fg_capture_pipeline = compute(FRAME_GEN_CAPTURE_COMP, *fg_capture_pipeline_layout);
         layout({vk::DescriptorType::eStorageImage, vk::DescriptorType::eStorageImage,
                 vk::DescriptorType::eStorageImage},
-               sizeof(float), fg_compose_desc_layout, fg_compose_pipeline_layout);
+               2 * sizeof(u32), fg_compose_desc_layout, fg_compose_pipeline_layout);
         fg_compose_pipeline = compute(FRAME_GEN_COMPOSE_COMP, *fg_compose_pipeline_layout);
     }
     fg_width = ow;
@@ -2717,6 +2754,12 @@ bool TemporalUpscaler::EnsureFrameGeneration(u32 w, u32 h, u32 ow, u32 oh) {
 void TemporalUpscaler::CaptureFrameGenerationInputs(vk::Image depth_image, u32 w, u32 h, u32 ow,
                                                     u32 oh, float frame_ms) {
     if (fg_disabled || fg_failed.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Lantern Engine F64: paused while presenting cannot keep up (frame_gen_overload.h); no
+    // inputs, so no generated frame. It starts over with a reset afterwards.
+    if (FrameGenOverload::Paused()) {
+        fg_reset = true;
         return;
     }
     if (!EnsureFrameGeneration(w, h, ow, oh)) {
@@ -2942,15 +2985,24 @@ bool TemporalUpscaler::RecordFrameGeneration(const Display& display, Display& ge
                 {.dstBinding = 2, .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &fin},
             }};
-            static const float threshold = [] {
+            // {threshold, neighbourhood}: Lantern Engine F64's 3x3 UI test with a soft blend,
+            // BB_FRAME_GEN_UI_3X3=1 (off: the per-pixel test as before).
+            struct ComposePush {
+                float threshold;
+                u32 neighbourhood;
+            };
+            static const ComposePush push = [] {
                 const char* env = std::getenv("BB_FRAME_GEN_UI_THRESHOLD");
-                return env ? float(std::atof(env)) : 24.0f / 255.0f;
+                const char* wide = std::getenv("BB_FRAME_GEN_UI_3X3");
+                return ComposePush{env ? float(std::atof(env)) : 24.0f / 255.0f,
+                                   wide && wide[0] == '1' ? 1u : 0u};
             }();
+            static_assert(sizeof(ComposePush) == 2 * sizeof(u32));
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fg_compose_pipeline);
             cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fg_compose_pipeline_layout,
                                      0, writes);
             cmd.pushConstants(*fg_compose_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                              sizeof(threshold), &threshold);
+                              sizeof(push), &push);
             cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
         }
         cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &everything});

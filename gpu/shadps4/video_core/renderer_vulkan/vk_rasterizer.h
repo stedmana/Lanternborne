@@ -427,6 +427,9 @@ private:
     void ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const;
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
+    /// Lantern Engine F52 (BB_PROXY_POINT_NATIVE=1): a native-size stage that point-samples reads
+    /// native images, not reduced scene proxies.
+    bool PointReadsNative(const Shader::Info& stage, const PreparedStage* prepared) const;
     /// bbport (SamplerMemo, Lantern Engine): TextureCache::GetSampler hashed, locked and looked
     /// the sampler up for every sampler of every draw. Direct-mapped by the S# (after
     /// ForceAnisotropy), the depth flag and the extra bias: what GetSampler returned for them,
