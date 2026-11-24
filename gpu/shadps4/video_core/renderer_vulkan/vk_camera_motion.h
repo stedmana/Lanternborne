@@ -51,9 +51,20 @@ public:
     [[nodiscard]] bool Ready() const noexcept {
         return current.valid && previous.valid && depth_id;
     }
+    /// Lantern Engine: the last frame drew more than one G-buffer pass: a menu's 3D preview
+    /// (character creation's ChrMake_BG renders two to four), not the world alone. Not a planar
+    /// reflection: water and puddles (the sewers, Gascoigne's arena) draw the world once more from
+    /// the camera mirrored in the water's plane, the same x and z at another height; those frames
+    /// are the world and stay upscaled.
+    [[nodiscard]] bool PreviewFrame() const noexcept {
+        return last_frame_gbuffer_passes > 1 && !last_frame_reflection;
+    }
     [[nodiscard]] VideoCore::ImageId Depth() const noexcept {
         return depth_id;
     }
+    /// Lantern Engine: the last G-buffer pass's depth is not the frame's size: an earlier pass of
+    /// this frame whose depth is (and its camera) is used instead. False when none matches.
+    bool RepickDepth(u32 width, u32 height);
     /// The render size in the scene constants (the game's viewport; its targets may be
     /// allocated larger, e.g. 1916x1080 for a 1916x1078 scene), or zero before the first camera.
     [[nodiscard]] std::array<u32, 2> RenderSize() const noexcept {
@@ -135,7 +146,18 @@ private:
     bool pass_has_camera = false;
     bool committed = false;
     u32 frame_gbuffer_passes = 0;
+    u32 last_frame_gbuffer_passes = 0;
     std::array<std::array<float, 3>, 4> pass_positions{};
+    bool last_frame_reflection = false;
+    /// The frame's passes are the world and its mirror image (pass_positions).
+    [[nodiscard]] bool MirroredPasses() const noexcept;
+    struct EarlierPass {
+        VideoCore::ImageId depth{};
+        Camera camera{};
+        bool has_camera = false;
+    };
+    std::array<EarlierPass, 4> earlier_passes{};
+    u32 earlier_count = 0;
     void CommitFrameCamera();
     std::array<float, 2> jitter{}, previous_jitter{};
     std::array<u32, 2> render_size{};

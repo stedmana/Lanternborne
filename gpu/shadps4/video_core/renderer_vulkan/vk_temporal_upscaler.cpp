@@ -521,7 +521,11 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
         return;
     }
     done_this_frame = true;
-    if (!scene_color || !camera_motion.Ready() || !Active()) {
+    // Lantern Engine: a frame with several G-buffer passes (not a water reflection) is a menu's
+    // 3D preview (character creation): its "scene" is one of the previews, and accumulating it
+    // into the history held the hunter's old hair and parts on screen after changes. Not
+    // anti-aliased; the history starts again after it.
+    if (!scene_color || !camera_motion.Ready() || !Active() || camera_motion.PreviewFrame()) {
         reset = true;
         return;
     }
@@ -1851,9 +1855,15 @@ void TemporalUpscaler::RunScaled() {
                        [label] { return std::string{label}; });
     }
     auto& color = texture_cache.GetImage(ldr_target);
-    auto& depth = texture_cache.GetImage(camera_motion.Depth());
     // The scene fills the top-left w x h of its targets (iw x ih, aligned by the game).
     const u32 iw = color.info.size.width, ih = color.info.size.height;
+    // Lantern Engine: motion vectors use the G-buffer pass whose depth matches the frame size
+    // (a water reflection's pass may come last).
+    if (const auto& last = texture_cache.GetImage(camera_motion.Depth());
+        last.info.size.width != iw || last.info.size.height != ih) {
+        camera_motion.RepickDepth(iw, ih);
+    }
+    auto& depth = texture_cache.GetImage(camera_motion.Depth());
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
     if (depth.info.size.width != iw || depth.info.size.height != ih || w > ow || h > oh) {

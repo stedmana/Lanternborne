@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "bbport_toggles.h"
 
@@ -18,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
@@ -395,12 +397,69 @@ void CameraMotion::OnConstants(const float* data) {
 void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y_sign) {
     if (depth != depth_id) {
         // Another depth target: another G-buffer pass, with its own camera.
+        if (depth_id) {
+            // Lantern Engine: kept for RepickDepth.
+            if (earlier_count == earlier_passes.size()) {
+                std::move(earlier_passes.begin() + 1, earlier_passes.end(), earlier_passes.begin());
+                --earlier_count;
+            }
+            earlier_passes[earlier_count++] = {depth_id, pass_camera, pass_has_camera};
+        }
         depth_id = depth;
         pass_has_camera = false;
         ++frame_gbuffer_passes;
     }
     gbuffer_x_sign = x_sign;
     gbuffer_y_sign = y_sign;
+}
+
+bool CameraMotion::RepickDepth(u32 width, u32 height) {
+    if (committed || !earlier_count || PreviewFrame()) {
+        return false;
+    }
+    std::array<Vulkan::UpscalerSkips::PassDepth, 4> sizes{};
+    for (u32 i = 0; i < earlier_count; ++i) {
+        const auto& image = texture_cache.GetImage(earlier_passes[i].depth);
+        sizes[i] = {image.info.size.width, image.info.size.height,
+                    earlier_passes[i].has_camera && earlier_passes[i].camera.valid};
+    }
+    const int picked = Vulkan::UpscalerSkips::PickDepth(sizes.data(), earlier_count, width, height);
+    if (picked < 0) {
+        return false;
+    }
+    const auto& pass = earlier_passes[picked];
+    static bool told = false;
+    if (!told) {
+        told = true;
+        const auto& last = texture_cache.GetImage(depth_id);
+        std::printf("Camera motion: the last G-buffer depth is %ux%u, the frame %ux%u: an earlier "
+                    "pass's depth and camera are used\n",
+                    last.info.size.width, last.info.size.height, width, height);
+    }
+    depth_id = pass.depth;
+    pass_camera = pass.camera;
+    pass_has_camera = true;
+    return true;
+}
+
+bool CameraMotion::MirroredPasses() const noexcept {
+    // BB_REFLECTION_PASSES=0: every frame with several passes is a preview.
+    static const bool on = [] {
+        const char* env = std::getenv("BB_REFLECTION_PASSES");
+        return !(env && env[0] == '0');
+    }();
+    if (!on) return false;
+    const u32 n = std::min<u32>(frame_gbuffer_passes, u32(pass_positions.size()));
+    const auto& first = pass_positions[0];
+    for (u32 i = 1; i < n; ++i) {
+        const auto& p = pass_positions[i];
+        // NaN (a pass without a camera) fails every comparison: a preview.
+        if (!(std::abs(p[0] - first[0]) < 0.05f && std::abs(p[2] - first[2]) < 0.05f &&
+              std::abs(p[1] - first[1]) > 0.01f)) {
+            return false;
+        }
+    }
+    return n > 1;
 }
 
 void CameraMotion::CommitFrameCamera() {
@@ -433,7 +492,12 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     frame_has_camera = false;
     pass_has_camera = false;
     committed = false;
+    last_frame_gbuffer_passes = frame_gbuffer_passes;
+    last_frame_reflection = frame_gbuffer_passes > 1 && MirroredPasses();
+    // A pass whose camera is not seen next frame must not keep this frame's position.
+    for (auto& position : pass_positions) position.fill(std::numeric_limits<float>::quiet_NaN());
     frame_gbuffer_passes = 0;
+    earlier_count = 0;
     depth_id = {};
 }
 
