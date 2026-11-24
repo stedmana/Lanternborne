@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -45,6 +46,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+/// The runtime (src/runtime_memory.c): whether a guest range is mapped (the loading screen's heap reads).
+extern "C" int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 
 namespace BbFrameRate {
 namespace {
@@ -99,9 +103,12 @@ std::int64_t step_carry = 0;  ///< what the steps owe the real time, within one 
 /// no frame limit, or BB_FRAME_START_PACING=0); the game's measured frame time stands then.
 /// Lantern writes the game timer's stamp so that the game measures this step; here the step is
 /// what FrameStep gives the game (and what it writes back to the measured frame time).
-float PaceFrameStart() {
+float PaceFrameStart(bool loading_paced) {
     LanternFrameClock::Grid grid;
-    if (!frame_start || !LanternFrameClock::Live().load(std::memory_order_relaxed) || !LanternFrameClock::Current(grid)) {
+    // Not while the loading screen's own pace holds the game (Lantern: PacesTarget, the pacer's target
+    // is not the frame limit's).
+    if (!frame_start || loading_paced || !LanternFrameClock::Live().load(std::memory_order_relaxed) ||
+        !LanternFrameClock::Current(grid)) {
         last_start = 0;
         return -1.0f;
     }
@@ -115,15 +122,112 @@ float PaceFrameStart() {
     return float(double(step) / 1e9);
 }
 
+// ---- Loading screens (Lantern Engine, engine/loading.cpp): detection by data reads only, and fast loading ----
+// Fast loading: during a load (not a cutscene) the pacer's frame time target is 1/30 s (the value the
+// pacer's mode slot writes to [pacer + 0x18], PacerModeSlot / the stub: live->shortest), so loading
+// screens run at 30 FPS instead of the limit: less GPU work and heat, more CPU for the streaming.
+// Lantern rewrote the pacer's four target immediates; here no code is written.
+namespace Loading {
+constexpr u64 LoadAsked = 0x556286b;        ///< byte: a load was asked for
+constexpr u64 NowLoadingHelper = 0x553e8b8; ///< pointer: NowLoading helper, +0x50/+0x51 the world is shown
+constexpr u64 WorldShownA = 0x50, WorldShownB = 0x51;
+constexpr u64 Remo = 0x5540058, RemoManager = 8, RemoPlaying = 0x168; ///< the cutscene ("remo") manager's state
+/// A load longer than this stops being paced (a safety net should the flags ever stay set in play).
+constexpr auto LongestPaced = std::chrono::seconds(120);
+using Clock = std::chrono::steady_clock;
+
+bool on = false;       ///< detection installed (PatchImage)
+bool fast = false;     ///< fast loading allowed (BB_FAST_LOADING, on)
+float target = Frame30;
+float game_shortest = ShortestFrame; ///< the pacer's target outside loads
+bool up = false, paced = false, world_seen = false, timed_out = false;
+Clock::time_point started, began;
+std::uint64_t frames = 0;
+
+/// A guest heap read, only when the address is mapped.
+template <typename T>
+bool Peek(u64 at, T& out) {
+    if (!at || !runtime_memory_is_mapped(static_cast<uintptr_t>(at), sizeof(T))) return false;
+    std::memcpy(&out, reinterpret_cast<const void*>(at), sizeof(T));
+    return true;
+}
+u64 ImageWord(u64 offset) {
+    u64 v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(image_base + offset), sizeof(v));
+    return v;
+}
+bool CutscenePlaying() {
+    u64 manager = 0;
+    std::uint32_t state = 0;
+    return Peek(ImageWord(Remo) + RemoManager, manager) && manager && Peek(manager + RemoPlaying, state) && (state & 1);
+}
+
+void Install(std::uint64_t image_size) {
+    game_shortest = live->shortest; // FrameStep's shortest step, whatever the loading pace does to the pacer's
+    on = image_size >= Remo + 8 && image_size >= LoadAsked + 1 && image_size >= NowLoadingHelper + 8;
+    if (!on) return;
+    started = Clock::now();
+    if (const char* ms = std::getenv("BB_LOADING_PACE_MS"); ms && std::atof(ms) > 0) {
+        target = std::clamp(float(std::atof(ms) / 1000.0), ShortestFrame, 0.1f);
+    }
+    const char* env = std::getenv("BB_FAST_LOADING");
+    fast = !(env && env[0] == '0') && target > game_shortest;
+    std::printf("Loading: detection on; fast loading %s\n",
+                fast ? (target == Frame30 ? "on (loading screens at 30 FPS; BB_FAST_LOADING=0 turns it off)"
+                                          : "on (loading screens paced by BB_LOADING_PACE_MS)")
+                     : "off");
+}
+
+/// Once a frame (FrameStep). True while the loading pace holds the game.
+bool Tick() {
+    if (!on) return false;
+    const auto* image = reinterpret_cast<const u8*>(image_base);
+    const bool asked = image[LoadAsked] != 0;
+    const u64 helper = ImageWord(NowLoadingHelper);
+    u8 shown_a = 0, shown_b = 0;
+    const bool world = helper && ((Peek(helper + WorldShownA, shown_a) && shown_a) || (Peek(helper + WorldShownB, shown_b) && shown_b));
+    const bool loading = asked && !world;
+    const auto now = Clock::now();
+    ++frames;
+    if (loading && !up) {
+        began = now;
+        frames = 0;
+        timed_out = false;
+        std::printf("Loading: begins\n");
+    } else if (!loading && up) {
+        const double seconds = std::chrono::duration<double>(now - began).count();
+        std::printf("Loading: %.2f s, %llu frames (%.1f ms each)%s\n", seconds, static_cast<unsigned long long>(frames),
+                    frames ? seconds * 1000.0 / double(frames) : 0.0, CutscenePlaying() ? ", a cutscene follows" : "");
+    }
+    up = loading;
+    if (loading && !timed_out && now - began > LongestPaced) {
+        timed_out = true;
+        if (fast) std::printf("Loading: over %lld s: no longer paced at the loading pace\n", (long long)LongestPaced.count());
+    }
+    const bool pace = fast && loading && !timed_out && !CutscenePlaying();
+    if (pace != paced) {
+        paced = pace;
+        live->shortest = pace ? target : game_shortest;
+    }
+    if (world && !world_seen) {
+        world_seen = true;
+        std::printf("Loading: the first in-game frame, %.1f s after the game started\n",
+                    std::chrono::duration<double>(now - started).count());
+    }
+    return paced;
+}
+} // namespace Loading
+
 /// The pacer at the main loop's step (rdi: it): this frame's values. `frames` below is the frame's
 /// length in the game's 30 FPS frames: up to 30 * longest_frame (1.5 with a 20 FPS bound).
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
+    const bool loading_paced = Loading::Tick();
     float measured = *reinterpret_cast<const float*>(pacer + 0x264);
-    if (const float paced = PaceFrameStart(); paced > 0.0f) {
+    if (const float paced = PaceFrameStart(loading_paced); paced > 0.0f) {
         measured = paced;
         std::memcpy(reinterpret_cast<void*>(pacer + 0x264), &measured, sizeof(measured));
     }
-    float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, live->shortest, longest_frame);
+    float dt = std::clamp(std::isfinite(measured) ? measured : Frame30, Loading::game_shortest, longest_frame);
     // BB_FRAME_DT_SMOOTH=a (diagnostics, 0 < a < 1): the step follows the measured frame time by
     // that fraction a frame, so frame-to-frame jitter of the measurement does not reach the
     // simulation (time stays right on average).
@@ -135,7 +239,7 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
     if (smooth > 0.0f) {
         static float smoothed = 0.0f;
         smoothed = smoothed > 0.0f ? smoothed + smooth * (dt - smoothed) : dt;
-        dt = std::clamp(smoothed, live->shortest, longest_frame);
+        dt = std::clamp(smoothed, Loading::game_shortest, longest_frame);
     }
     const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
     live->dt = dt;
@@ -728,6 +832,8 @@ void PatchImage(unsigned char* image, std::uint64_t image_size) {
     std::printf("Frame rate: frame-start pacing %s\n",
                 LanternFrameClock::Enabled() ? "on (with a frame limit; BB_FRAME_START_PACING=0 turns it off)"
                                              : "off (BB_FRAME_START_PACING=0)");
+    // Lantern Engine's loading screen detection and fast loading (data reads, the pacer's target).
+    Loading::Install(image_size);
     // The cloth's stiffness factor (a slot, slot mode only): per second instead of per frame.
     const char* cloth_why = "per frame (no native hook slots)";
     if (slot_mode && !(slot_test & 32)) cloth_hooked = HookClothStiffness(cloth_why);
