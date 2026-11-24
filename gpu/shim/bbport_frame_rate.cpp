@@ -959,4 +959,11 @@ bool Unlocked() {
 float HeldStepRate() {
     return unlocked.load(std::memory_order_relaxed) ? Held::shown.load(std::memory_order_relaxed) : 0.0f;
 }
+
+float StepTime() {
+    if (!unlocked.load(std::memory_order_relaxed) || !live) return 0.0f;
+    float dt;
+    __atomic_load(&live->dt, &dt, __ATOMIC_RELAXED); // written by FrameStep on the main thread
+    return dt;
+}
 } // namespace BbFrameRate
