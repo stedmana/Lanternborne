@@ -144,6 +144,52 @@ void SceneTargets::CleanupStaleEntries() {
                     entries.size());
     }
 }
+bool SceneTargets::NativeStale(const VideoCore::Image& image) const {
+    if (!image.scene_proxy) return false;
+    const u32 levels = std::min(16u, image.info.resources.levels);
+    for (u32 level = 0; level < levels; ++level) {
+        const auto it = entries.find(Key(image.image_uid, level));
+        if (it != entries.end() && it->second->state.dirty) return true;
+    }
+    return false;
+}
+void SceneTargets::DropForgotten() {
+    const auto uids = releases.Take();
+    if (uids.empty()) {
+        return;
+    }
+    std::vector<std::unique_ptr<Entry>> doomed;
+    for (const u64 uid : uids) {
+        if (!tracked.erase(uid)) {
+            continue;
+        }
+        TakeProxies(entries, uid, 16, Key, doomed);
+    }
+    if (doomed.empty()) {
+        return;
+    }
+    for (auto& slot : recent) {
+        for (const auto& entry : doomed) {
+            if (slot.second == entry.get()) {
+                slot = {};
+            }
+        }
+    }
+    for (const auto& entry : doomed) {
+        released_bytes += entry->image.size_bytes;
+    }
+    released_proxies += doomed.size();
+    ++generation; // views of the dropped proxies may be memoized (texture sets)
+    // Not scheduler.Finish(): command buffers recorded so far may still use them.
+    auto holder = std::make_shared<std::vector<std::unique_ptr<Entry>>>(std::move(doomed));
+    scheduler.DeferOperation([holder] {});
+    if (released_proxies - release_report_proxies >= 256) {
+        release_report_proxies = released_proxies;
+        std::printf("Scene resolution: %llu proxies of freed images released (%llu MiB), %zu live\n",
+                    static_cast<unsigned long long>(released_proxies),
+                    static_cast<unsigned long long>(released_bytes >> 20), entries.size());
+    }
+}
 void SceneTargets::ResolveAll() {
     for (auto& [key, entry] : entries) {
         if (entry->state.dirty) {
@@ -436,6 +482,7 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     return result;
 }
 SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+    DropForgotten();
     auto& original = *lookup(id, 0);
     const u64 key = Key(original.image_uid, level);
     // A draw has up to six targets, mostly the same as the previous draw's.
