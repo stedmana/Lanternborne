@@ -85,7 +85,10 @@ public:
 
     /// Records the motion vector pass (Scheduler::Record): `depth_view` (depth aspect, General
     /// layout) into `motion_view` (RG16F storage, General), pixels, previous minus current.
-    void RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width, u32 height);
+    /// Lantern Engine: with `color_view` (RGBA16F storage, General) the pass also replaces
+    /// NaN/Inf scene pixels with zero.
+    void RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width, u32 height,
+                      vk::ImageView color_view = {});
 
     /// A bound constant buffer of 864 bytes: checks the scene constant signature.
     void OnConstants(const float* data);
@@ -119,6 +122,9 @@ private:
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;
+    vk::UniqueDescriptorSetLayout clean_desc_layout;
+    vk::UniquePipelineLayout clean_pipeline_layout;
+    vk::UniquePipeline clean_pipeline;
 
     ObjectMotion* object_motion = nullptr;
     Camera current, previous;

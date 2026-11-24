@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include "bbport_toggles.h"
 
 #include "video_core/host_shaders/camera_motion_comp.h"
+#include "video_core/host_shaders/camera_motion_clean_comp.h"
 #include "video_core/host_shaders/camera_motion_debug_comp.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
@@ -113,6 +115,31 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
         const auto motion_module = CompileSPV(CAMERA_MOTION_COMP, device);
         motion_pipeline = CreateComputePipeline(device, motion_module, *motion_pipeline_layout);
         device.destroyShaderModule(motion_module);
+        // Lantern Engine: the same pass that also scrubs NaN/Inf pixels from the scene colour
+        // (binding 3, RGBA16F storage, General).
+        const std::array<vk::DescriptorSetLayoutBinding, 4> clean_bindings = {{
+            motion_bindings[0],
+            motion_bindings[1],
+            motion_bindings[2],
+            {.binding = 3,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorCount = 1,
+             .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        }};
+        clean_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(clean_bindings.size()),
+            .pBindings = clean_bindings.data(),
+        }));
+        clean_pipeline_layout = Check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1,
+            .pSetLayouts = &*clean_desc_layout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        }));
+        const auto clean_module = CompileSPV(CAMERA_MOTION_CLEAN_COMP, device);
+        clean_pipeline = CreateComputePipeline(device, clean_module, *clean_pipeline_layout);
+        device.destroyShaderModule(clean_module);
     }
     if (!debug_overlay) {
         return;
@@ -205,7 +232,7 @@ vk::Image CameraMotion::ObjectMotionImage(u32 width, u32 height) const noexcept 
 }
 
 void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_view, u32 width,
-                                u32 height) {
+                                u32 height, vk::ImageView color_view) {
     CommitFrameCamera();
     bool object_valid = false;
     const vk::ImageView object_view = object_motion && object_motion->Enabled()
@@ -221,16 +248,20 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
     };
     // bbport: everything the pass reads is captured: it may be recorded on a recording thread
     // while this thread goes on with the next frame's camera.
-    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view, width, height,
-                      pipeline = *motion_pipeline,
-                      layout = *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
+    const bool clean = color_view && clean_pipeline;
+    scheduler.RecordCrumb({.name = "camera motion"}, [push, depth_view, motion_view, object_view,
+                      color_view, clean, width, height,
+                      pipeline = clean ? *clean_pipeline : *motion_pipeline,
+                      layout = clean ? *clean_pipeline_layout : *motion_pipeline_layout](vk::CommandBuffer cmdbuf) {
         const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo object_info{.imageView = object_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
-        const std::array<vk::WriteDescriptorSet, 3> writes = {{
+        const vk::DescriptorImageInfo color_info{.imageView = color_view,
+                                                 .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 4> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
@@ -243,11 +274,27 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &object_info},
+            {.dstBinding = 3,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &color_info},
         }};
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+        cmdbuf.pushDescriptorSetKHR(
+            vk::PipelineBindPoint::eCompute, layout, 0,
+            vk::ArrayProxy<const vk::WriteDescriptorSet>(clean ? 4u : 3u, writes.data()));
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmdbuf.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        if (clean) {
+            const vk::MemoryBarrier2 written{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask =
+                    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+        }
     });
 }
 
@@ -321,7 +368,13 @@ void CameraMotion::OnConstants(const float* data) {
                         pass_camera.proj[1] < 0.0f ? "-y" : "+y");
         }
     }
-    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f;
+    // Lantern Engine: a non-finite camera is invalid (its vectors would poison upscaler history).
+    const auto finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+    };
+    pass_camera.valid = pass_camera.proj[0] != 0.0f && pass_camera.proj[1] != 0.0f &&
+                        finite(pass_camera.proj) && finite(pass_camera.view) &&
+                        finite(pass_camera.inv_view);
     const std::array<u32, 2> size{u32(data[4]), u32(data[5])};
     if (size != render_size) {
         std::printf("Camera motion: scene render size %ux%u\n", size[0], size[1]);
