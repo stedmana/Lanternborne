@@ -14,6 +14,7 @@
 #include "bbport_free_check.h"
 #include "bbport_gc_budget.h"
 #include "bbport_guest_memory.h"
+#include "gx/gx_objects.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
@@ -1053,6 +1054,35 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
+    // bbport (Lantern Engine GX textures, BB_GX_TEXTURES=1, off by default): a request at a GX
+    // texture's address asks for the texture's every level and layer, from its description at
+    // its creator (gx/gx_objects.h), so one image holds the texture instead of one per range.
+    if (BbEngine::GxObjects::TexturesOwned() && desc.type <= BindingType::DepthTarget &&
+        info.num_samples == 1 && info.pixel_format != vk::Format::eUndefined) {
+        BbEngine::GxObjects::TextureExtent whole;
+        const bool known = BbEngine::GxObjects::TextureAt(info.guest_address, &whole);
+        if (known && (whole.width != info.size.width || whole.height != info.size.height)) {
+            BbEngine::GxObjects::NoteWiden(BbEngine::GxObjects::WidenOtherSize);
+        } else if (known && whole.levels <= info.mips_layout.size() &&
+                   whole.levels >= info.resources.levels && whole.layers >= info.resources.layers &&
+                   (whole.levels > info.resources.levels || whole.layers > info.resources.layers)) {
+            ImageInfo wide = info;
+            wide.resources.levels = whole.levels;
+            wide.resources.layers = whole.layers;
+            wide.UpdateSize();
+            const u32 before = info.mips_layout[0].size / std::max<u32>(info.resources.layers, 1);
+            const u32 after = wide.mips_layout[0].size / std::max<u32>(wide.resources.layers, 1);
+            if (before != after || wide.mips_layout[0].pitch != info.mips_layout[0].pitch) {
+                BbEngine::GxObjects::NoteWiden(BbEngine::GxObjects::WidenOtherLayout);
+            } else if (wide.guest_size > whole.room) {
+                BbEngine::GxObjects::NoteWiden(BbEngine::GxObjects::WidenTooLarge);
+            } else {
+                desc.info = wide;
+                BbEngine::GxObjects::NoteWiden(BbEngine::GxObjects::Widened);
+            }
+        }
+    }
+
     std::scoped_lock lock{mutex};
 
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
@@ -1101,6 +1131,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             desc.view_info.range.base.layer += cached.view_slice;
         }
         AdjustView(image, desc.view_info);
+        if (BbEngine::GxObjects::On()) { // bbport: GX objects' statistics (BB_GX_OBJECTS)
+            BbEngine::GxObjects::NoteImage(info.guest_address, info.guest_size,
+                                           ImageUid(cached.image_id), info.size.width,
+                                           info.size.height, static_cast<u32>(info.pixel_format));
+        }
         return cached.image_id;
     }
 
@@ -1212,6 +1247,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         desc.view_info.range.base.layer += view_slice;
     }
     AdjustView(image, desc.view_info);
+    if (BbEngine::GxObjects::On()) { // bbport: GX objects' statistics (BB_GX_OBJECTS)
+        BbEngine::GxObjects::NoteImage(info.guest_address, info.guest_size, ImageUid(image_id),
+                                       info.size.width, info.size.height,
+                                       static_cast<u32>(info.pixel_format));
+    }
 
     cached = FindImageCacheEntry{
         .address = info.guest_address,

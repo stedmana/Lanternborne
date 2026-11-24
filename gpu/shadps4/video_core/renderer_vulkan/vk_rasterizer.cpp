@@ -17,6 +17,8 @@
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
 #include "bbport_uma.h"
+#include "gx/gx_objects.h"
+#include "gx/gx_trace.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/hash.h"
 #include "common/debug.h"
@@ -91,6 +93,19 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     GpuBusy::Init(instance, scheduler); // bottleneck meter (BB_FRAME_STATS)
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+        // bbport (Lantern Engine ring constants, S3-28): off by default on Android.
+        ring_constants = BbEngine::RingConstants::Start(
+            BbEngine::RingConstants::Parse(std::getenv("BB_RING_CONSTANTS")), false);
+        ring_counting = BbEngine::RingConstants::g_totals.counting.load(std::memory_order_relaxed);
+        ring_watch = ring_constants != BbEngine::RingConstants::Off || ring_counting;
+        if (ring_constants == BbEngine::RingConstants::Compare) {
+            ring_writes = std::make_unique<
+                BbEngine::RingConstants::QueuedWrites<BbEngine::RingConstants::kQueuedWrites>>();
+        }
+        if (ring_watch) {
+            std::printf("Ring constants: %s (BB_RING_CONSTANTS)\n",
+                        BbEngine::RingConstants::ModeName(ring_constants));
+        }
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
         Lantern::Meter::WatchPipe(&draw_pipe->busy_cycles); // bottleneck meter: stage B
         // bbport: stage B does not go idle with signals held back by a hoist window
@@ -975,9 +990,23 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
     return tid == liverpool->GetGpuCommandProcessorThreadId();
 }
 
-void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
+void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size, u8 writer) {
     if (!draw_pipe || !size) {
         return;
+    }
+    // bbport (Lantern Engine ring constants, compare mode): GPU writes into GX's upload ring
+    // are queued with their kind, to name the writer of a copy that differs.
+    if (ring_writes && !gx_ring.Known()) {
+        u64 bytes = 0;
+        BbEngine::GxObjects::UploadArena(&gx_ring.base, &bytes);
+        gx_ring.end = gx_ring.base + bytes;
+    }
+    if (ring_writes && gx_ring.Known() &&
+        BbEngine::RingConstants::Overlaps(address, size, gx_ring.base, gx_ring.end - gx_ring.base) &&
+        ring_writes->Push({address, size, draw_pipe->NextPacket(),
+                           static_cast<BbEngine::RingConstants::Writer>(writer)},
+                          [this](u64 packet) { return draw_pipe->ReachedPacket(packet); })) {
+        ring_tally.Add(BbEngine::RingConstants::QueueOverwritten);
     }
     // Numbered by packet (a position, the packet's start, counted as reached once the packet
     // before it had run, while this one was not recorded yet), in hashed granules: a lookup per
@@ -1095,6 +1124,72 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return packet != 0 && !draw_pipe->ReachedPacket(packet);
 }
 
+void Rasterizer::CompareRingCopy(VAddr address, u64 size) {
+    // bbport: Lantern Engine (vk_rasterizer.cpp CompareRingCopy, S3-28).
+    namespace Ring = BbEngine::RingConstants;
+    const u64 clamped = memory->ClampRangeSize(address, size);
+    const bool gpu_modified = buffer_cache.IsRegionGpuModified(address, clamped);
+    const bool pending = PendingWriteOverlaps(address, clamped);
+    u32 exact = 0;
+    if (pending && ring_writes) {
+        const auto reached = [this](u64 packet) { return draw_pipe->ReachedPacket(packet); };
+        ring_writes->DropReached(reached);
+        exact = ring_writes->ExactWriters(address, size, reached);
+    }
+    thread_local std::array<u8, VideoCore::BufferCache::STREAM_THRESHOLD> fast, general;
+    Ring::Copy(fast.data(), address, size);
+    memory->CopySparseMemory(address, general.data(), clamped);
+    const u64 at = Ring::FirstDiffering(fast.data(), general.data(), clamped);
+    const u8 reasons = Ring::Judge(clamped != size, gpu_modified, exact != 0, at != clamped);
+    ring_tally.NoteCheck(reasons, pending && !exact, exact);
+    if (reasons) {
+        Ring::Difference difference{address, size, clamped, draw_pipe->NextPacket(), at, reasons,
+                                    0, 0, exact};
+        if (at < clamped) {
+            difference.fast_byte = fast[at];
+            difference.general_byte = general[at];
+        }
+        Ring::RecordFirst(Ring::g_totals, difference);
+    }
+}
+
+void Rasterizer::PrintRingStats() {
+    // bbport: the ring constants' line (Lantern prints it in its frame report), every 10 s.
+    namespace Ring = BbEngine::RingConstants;
+    if (!ring_watch || (draw_pipe->packets & 1023) != 0) {
+        return;
+    }
+    static auto window = std::chrono::steady_clock::now();
+    static u64 last_frames = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    static u64 last_packets = draw_pipe->packets;
+    static Ring::Counts last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window < std::chrono::seconds(10)) {
+        return;
+    }
+    window = now;
+    const u64 frames = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    Ring::FrameInputs in;
+    in.frames = frames - last_frames;
+    in.draws = draw_pipe->packets - last_packets;
+    in.ring_known = gx_ring.Known();
+    last_frames = frames;
+    last_packets = draw_pipe->packets;
+    const Ring::Counts delta = Ring::Take(Ring::g_totals, last);
+    char line[1024];
+    Ring::Format(line, sizeof(line), ring_constants, ring_counting, delta, in);
+    if (const char* suspect = Ring::Suspect(ring_constants, ring_counting, delta)) {
+        std::printf("%s; suspect: %s\n", line, suspect);
+    } else {
+        std::printf("%s\n", line);
+    }
+    Ring::Difference first;
+    if (Ring::TakeFirst(Ring::g_totals, first)) {
+        Ring::FormatDifference(line, sizeof(line), first);
+        std::printf("%s\n", line);
+    }
+}
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -1146,6 +1241,45 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         const VAddr address = vsharp.base_address;
         if (address == 0 || vsharp.GetSize() == 0) {
             continue;
+        }
+        if (ring_watch) {
+            // bbport (Lantern Engine ring constants, S3-28): a small read-only binding inside GX's
+            // upload ring is copied as is (1), or both ways and compared (2). Android: not with
+            // BB_CONSTANTS_IN_PLACE (nothing is copied here) nor over a layer-mirrored block.
+            namespace Ring = BbEngine::RingConstants;
+            if (!gx_ring.Known()) {
+                u64 bytes = 0;
+                BbEngine::GxObjects::UploadArena(&gx_ring.base, &bytes);
+                gx_ring.end = gx_ring.base + bytes;
+            }
+            const u64 raw = vsharp.GetSize();
+            const bool plain = !desc.is_written && !hle_candidate && !constants_in_place &&
+                               !(gx_ring.Holds(address, raw) &&
+                                 VideoCore::BufferCache::LayerMirrored(address, raw));
+            const Ring::Route route =
+                Ring::Decide(ring_constants, ring_counting, plain, gx_ring, address, raw,
+                             VideoCore::BufferCache::STREAM_THRESHOLD);
+            ring_tally.Note(route);
+            const auto publish_due = [&] {
+                if (ring_tally.Due()) {
+                    Ring::Publish(ring_tally, Ring::g_totals, ring_constants);
+                }
+            };
+            if (route == Ring::Route::Fast) {
+                const auto offset = constant_ring->Allocate(raw, alignment);
+                if (offset) {
+                    Ring::Copy(constant_ring->Data(*offset), address, raw);
+                    constant_ring->Flush(*offset, raw);
+                    out.push_back({index, static_cast<u32>(raw), *offset, address});
+                    ring_tally.Add(Ring::Fast);
+                    publish_due();
+                    continue;
+                }
+                ring_tally.Add(Ring::RingFull);
+            } else if (route == Ring::Route::Checked) {
+                CompareRingCopy(address, raw);
+            }
+            publish_due();
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
         if (desc.is_written) {
@@ -1439,6 +1573,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start));
     PrintPipeStats();
+    PrintRingStats();
 }
 
 void Rasterizer::RetireSubmission() {
@@ -1775,6 +1910,35 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (!pipeline) {
         return;
+    }
+    // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
+    // slots (Liverpool checked the draw just before, on this thread).
+    if (BbEngine::GxTrace::On()) {
+        if (const void* sample = BbEngine::GxTrace::TakeSample()) {
+            for (const auto* stage : pipeline->GetStages()) {
+                if (!stage) {
+                    continue;
+                }
+                for (const auto& resource : stage->images) {
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceImage,
+                                                    &sharp, resource.is_r128 == false);
+                }
+                for (const auto& resource : stage->buffers) {
+                    if (resource.IsSpecial()) {
+                        continue;
+                    }
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceBuffer,
+                                                    &sharp, false);
+                }
+                for (const auto& resource : stage->samplers) {
+                    const auto sharp = resource.GetSharp(*stage);
+                    BbEngine::GxTrace::NoteResource(sample, BbEngine::GxTrace::ResourceSampler,
+                                                    &sharp, false);
+                }
+            }
+        }
     }
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
