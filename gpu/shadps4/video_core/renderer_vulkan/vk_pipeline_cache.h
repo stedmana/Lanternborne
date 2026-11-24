@@ -154,7 +154,9 @@ public:
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
+    /// `expected_hash`: the permutation hash the key names (bbport, Lantern S1-F05: a record
+    /// of another permutation or program is not loaded).
+    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage, u64 expected_hash);
 
     /// `indirect`: the draw's arguments are in memory (bbport: never skipped while compiling).
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {},
@@ -266,6 +268,11 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
+    /// bbport (Lantern S1-F05): the warm-up's loaded stages: where each one's bindings start (its
+    /// specialization) and how many it has; `warmup_mip_bindings`: one has an image bound per
+    /// mip level, whose count needs the draw's descriptor.
+    std::array<Shader::Backend::Bindings, MaxShaderStages> warmup_start{}, warmup_count{};
+    bool warmup_mip_bindings = false;
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
 

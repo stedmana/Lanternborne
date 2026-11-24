@@ -4,6 +4,7 @@
 #include <array>
 #include <mutex>
 #include <unordered_set>
+#include "common/hash.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -96,7 +97,7 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
 
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
                     std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
-                    Shader::StageSpecialization& spec, size_t& perm_idx) {
+                    Shader::StageSpecialization& spec, size_t& perm_idx, u64 expected_hash) {
     Serialization::Reader meta{ar};
 
     u32 meta_version{};
@@ -115,9 +116,17 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     meta.Read(perm_hash_ar);
     meta.Read(perm_idx);
 
-    spec.Deserialize(ar);
+    if (!spec.Deserialize(ar)) {
+        return false;
+    }
     // bbport: e.g. an SRT walker for another host (x86-64 code on arm64): recompiled instead.
     if (!info.Deserialize(ar)) {
+        return false;
+    }
+    // bbport (Lantern S1-F05): the record of the permutation the key names: a damaged index or
+    // a record of another program or permutation is not loaded.
+    if (perm_idx >= 4096 || perm_hash_ar != expected_hash ||
+        HashCombine(info.pgm_hash, perm_idx) != expected_hash) {
         return false;
     }
 
@@ -172,18 +181,23 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     Serialization::Archive meta_ar{std::move(meta_blob)};
 
-    if (!LoadPipelineStage(meta_ar, 0)) {
+    if (!LoadPipelineStage(meta_ar, 0, compute_key.value) ||
+        sel.infos[0]->hw_stage != Shader::HwStage::Compute) {
         return false;
     }
 
+    // bbport (Lantern S1-F05): two records of one key (their names differ) load it once.
+    if (compute_pipelines.contains(compute_key)) {
+        sel.infos.fill(nullptr);
+        sel.modules.fill(nullptr);
+        return true;
+    }
     // bbport: built before it is inserted: a pipeline the driver rejects while preloading throws
     // (Serialization::CorruptData) and leaves no empty entry behind.
     auto pipeline =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
                                           compute_key, *sel.infos[0], sel.modules[0], sdata, true);
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-    it.value() = std::move(pipeline);
+    compute_pipelines.emplace(compute_key, std::move(pipeline));
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -221,7 +235,18 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(&vertex_attributes, sizeof(vertex_attributes));
     sdata.Read(&vertex_bindings, sizeof(vertex_bindings));
     sdata.Read(&divisors, sizeof(divisors));
+    // bbport (Lantern S1-F05): the vectors' sizes and the multisample state's pointers are bytes
+    // of the file here: a damaged record must not index past the vectors or hand the driver a
+    // pointer of another process.
+    if (vertex_attributes.size() > vertex_attributes.capacity() ||
+        vertex_bindings.size() > vertex_bindings.capacity() ||
+        divisors.size() > divisors.capacity()) {
+        throw Serialization::CorruptData{"invalid cached vertex input count"};
+    }
     sdata.Read(multisampling);
+    if (multisampling.pNext || multisampling.pSampleMask) {
+        return false;
+    }
     sdata.Read(tcs);
     sdata.Read(tes);
     return true;
@@ -232,8 +257,15 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     sel.graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};
-    sdata.Deserialize(ar);
+    if (!sdata.Deserialize(ar)) {
+        return false;
+    }
 
+    warmup_mip_bindings = false;
+    // bbport (Lantern S1-F05): each stage's bindings start where the stages before it end (the
+    // fragment shader's first, as RefreshGraphicsStages compiles them and BuildDescSetLayout lays
+    // them out).
+    Shader::Backend::Bindings expected{};
     for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
         const auto& hash = sel.graphics_key.stage_hashes[stage_idx];
         if (!hash) {
@@ -249,17 +281,47 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
         Serialization::Archive meta_ar{std::move(meta_blob)};
 
-        if (!LoadPipelineStage(meta_ar, stage_idx)) {
+        if (!LoadPipelineStage(meta_ar, stage_idx, hash) ||
+            u32(sel.infos[stage_idx]->sw_stage) != u32(stage_idx)) {
             return false;
         }
+        // A key of a module compiled after another fragment shader (StageSpecialization ignored
+        // the start of stages without guest resources) has a layout its shaders do not match:
+        // invalid Vulkan (AMD's driver ended the process on it; Turnip may hang). Left out, it
+        // compiles again in play. So is one with an image bound per mip level: its binding count
+        // needs the draw's descriptor, which the warm-up does not have. The layout is built from
+        // the program's Info (the first permutation loaded): it must have the bindings of this
+        // permutation's own record.
+        const auto& layout_info = *sel.infos[stage_idx];
+        if (warmup_mip_bindings || warmup_start[stage_idx].unified != expected.unified ||
+            warmup_start[stage_idx].buffer != expected.buffer ||
+            layout_info.buffers.size() != warmup_count[stage_idx].buffer ||
+            layout_info.buffers.size() + layout_info.images.size() + layout_info.samplers.size() !=
+                warmup_count[stage_idx].unified) {
+            return false;
+        }
+        expected.unified += warmup_count[stage_idx].unified;
+        expected.buffer += warmup_count[stage_idx].buffer;
+    }
+    // Without dynamic vertex input the vertex input is baked into the pipeline from the record: a
+    // record made where it was dynamic has none, and the vertex shader's attributes would read
+    // nothing (validation: Input-07904).
+    if (!instance.IsVertexInputDynamicState() && sel.fetch_shader &&
+        !sel.fetch_shader->attributes.empty() && sdata.vertex_attributes.empty()) {
+        return false;
     }
 
+    // Two records of one key (their names differ) load it once.
+    if (graphics_pipelines.contains(sel.graphics_key)) {
+        sel.infos.fill(nullptr);
+        sel.modules.fill(nullptr);
+        sel.fetch_shader.reset();
+        return true;
+    }
     auto pipeline = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
-    ASSERT(is_new);
-    it.value() = std::move(pipeline);
+    graphics_pipelines.emplace(sel.graphics_key, std::move(pipeline));
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -268,12 +330,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     return true;
 }
 
-bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
+bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, u64 expected_hash) {
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, perm_idx, expected_hash)) {
         return false;
     }
 
@@ -288,6 +350,15 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             throw Serialization::CorruptData{"damaged SPIR-V in the shader cache"};
         }
         return false;
+    }
+    // bbport (Lantern S1-F05): no instruction may run past the end (a cut-short binary must not
+    // reach the driver).
+    for (size_t word = 5; word < spv.size();) {
+        const u32 count = spv[word] >> 16;
+        if (!count || count > spv.size() - word) {
+            throw Serialization::CorruptData{"truncated SPIR-V in the shader cache"};
+        }
+        word += count;
     }
 
     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
@@ -307,28 +378,44 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
         return created;
     };
 
+    // bbport (Lantern S1-F05): where this permutation's bindings start and how many it has, from
+    // its own record (LoadGraphicsPipeline checks them against the stages before it).
+    if (stage < MaxShaderStages) {
+        const auto& own = program->info;
+        warmup_start[stage] = spec.start;
+        warmup_count[stage] = {};
+        warmup_count[stage].buffer = u32(own.buffers.size());
+        warmup_count[stage].unified =
+            u32(own.buffers.size() + own.images.size() + own.samplers.size());
+        for (const auto& image : own.images) {
+            warmup_mip_bindings |=
+                image.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex;
+        }
+    }
+
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
         module = compile();
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-        if (it != it_pgm.value()->modules.end()) {
-            // A matching permutation is valid only at its original index. A different index means
-            // the store holds entries from more than one cache generation, so this pipeline is
-            // left to compile at runtime.
-            const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            if (perm_idx != idx) {
+        auto& modules = it_pgm.value()->modules;
+        if (perm_idx < modules.size() && modules[perm_idx].module) {
+            // bbport (Lantern S1-F05): the saved index is part of the pipeline key: the module
+            // there must be this specialization. Equal specializations at other indices are not
+            // conflicts (equality deliberately ignores some unused bindings).
+            if (!(modules[perm_idx].spec == spec)) {
                 LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
+                            "Cached permutation {} of {}_{:x} differs from the one loaded at that "
+                            "index, skipping preload",
+                            perm_idx, program->info.hw_stage, program->info.pgm_hash);
                 return false;
             }
-            module = it->module;
+            module = modules[perm_idx].module;
         } else {
             module = compile();
         }
+        // Never retain a pointer to the temporary Program in a cached StageSpecialization.
+        spec.info = &it_pgm.value()->info;
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
@@ -420,6 +507,10 @@ void PipelineCache::WarmUp() {
                     now != before ? ++precache_progress.loaded : ++precache_progress.rejected;
                 }
             } count{num_pipelines, loaded_before};
+            // bbport (Lantern S1-F05): no stage of a key rejected before is left in the selection.
+            sel.infos.fill(nullptr);
+            sel.modules.fill(nullptr);
+            sel.fetch_shader.reset();
             // bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the
             // driver) used to stop the game at every start until the cache was deleted by hand
             // (issues #28, #38, #39). It is counted here and the cache is rebuilt below.
