@@ -64,6 +64,8 @@ public final class MainActivity extends Activity {
      *  background or another window is on top, and continued (SIGCONT) when none of those holds. gamePid is the child's
      *  pid (0: no game); pauseLock guards these fields and `stopped` (signals are sent only on a change of it). */
     private static final int SIGSTOP=19, SIGCONT=18;
+    /** How long the game may take to save before it is stopped or ended (BbPresent.requestSave). */
+    private static final int SAVE_WAIT_MS=300;
     private final Object pauseLock=new Object();
     private int gamePid;
     private RumbleBridge rumble;
@@ -913,6 +915,9 @@ public final class MainActivity extends Activity {
     private void applyPause() {
         synchronized (pauseLock) {
             boolean hold=userPaused || backgrounded || notTop, stop=hold && gamePid>0 && !onlineGame;
+            // Into the background: the system may end the stopped game, so it saves its pipeline caches first
+            // (at most SAVE_WAIT_MS; Lantern Engine S1-F81). A player pause or a window on top stops it at once.
+            if (stop && !stopped && backgrounded) BbPresent.requestSave(SAVE_WAIT_MS);
             if (stop && !stopped) { pad.reset(); android.os.Process.sendSignal(gamePid,SIGSTOP); }
             else if (!stop && stopped) android.os.Process.sendSignal(gamePid,SIGCONT);
             stopped=stop;
@@ -2088,6 +2093,8 @@ public final class MainActivity extends Activity {
     private void stopGame() {
         Process p=game; game=null;
         releasePause(true);
+        // The game is killed next: it saves its pipeline caches first (a stopped one was just continued).
+        if (p!=null) BbPresent.requestSave(SAVE_WAIT_MS);
         playing=false; gameState(false,android.app.GameState.MODE_NONE);
         if (p!=null) { p.destroyForcibly(); try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
     }

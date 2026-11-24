@@ -302,6 +302,10 @@ if [ "$(setting vsync)" = 1 ]; then export BB_VSYNC=1; else export BB_VSYNC=0; f
 # Fast loading (fast_loading, on by default; from Lantern Engine): loading screens run at 30 FPS (less heat, more
 # CPU for the streaming); fast_loading=0 turns it off (BB_FAST_LOADING=0).
 [ "$(setting fast_loading)" = 0 ] && export BB_FAST_LOADING=0
+# Vblank lock (vblank_pacing=1, off by default; from Lantern Engine S4-3): the app sends the display's vsync times
+# (Choreographer, Android 10+) and with a frame limit that is a whole share of the refresh the flips are locked to its
+# vblanks. BB_VBLANK_PACING=1 in bionic-local.sh does the same.
+[ "$(setting vblank_pacing)" = 1 ] && export BB_VBLANK_PACING=1
 # Texture quality (texture_quality: full, half, quarter, auto; auto when missing): big mipmapped textures leave out
 # their top levels (half: one, quarter: two), which saves memory and bandwidth. Auto is half on a phone with 12 GB of
 # RAM or less, else full (libbbgpu resolves auto the same way when BB_TEXTURE_QUALITY is not set). BB_TEXTURE_QUALITY

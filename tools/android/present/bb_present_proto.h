@@ -59,6 +59,24 @@
  *
  * Version 3 added MODE. The app and the game must be the same version: HELLO with another one is
  * refused and logged on both sides.
+ *
+ * Optional parts (still version 3; Lantern Engine port, S1-F81 / S4-3). The game asks for them with more HELLO
+ * flags; the app answers the ones it knows (flags & BB_PRESENT_FLAGS_KNOWN), so an app without them answers
+ * without the bits and the game does not use them; a game without them never sets the bits and the app never
+ * sends their messages. Unknown message types are ignored on both sides, so a mixed pair keeps working.
+ *   BB_PRESENT_FLAG_SAVE   the game answers SAVE:
+ *     app  -> game SAVE    frame = request id (from 1). The app is about to stop the game (SIGSTOP, the app in
+ *                          the background) or end it: the game saves what it would lose (the pipeline caches'
+ *                          pending writes and the driver cache) off its render thread, then answers.
+ *     game -> app  SAVED   frame = the request id; flags (in `index`) = 1 when something was written. The app
+ *                          waits for it a bounded time (MainActivity: 300 ms) and stops the game either way;
+ *                          every write is a temporary file renamed into place, so a stop or a kill mid-save
+ *                          leaves the previous file.
+ *   BB_PRESENT_FLAG_VSYNC  the game wants the display's vsync times (BB_VBLANK_PACING=1):
+ *     app  -> game VSYNC   frame = the vsync time of one display refresh (CLOCK_MONOTONIC, ns; Choreographer).
+ *                          Sent only while frames are shown, at most a few refreshes past the newest FRAME (the
+ *                          game reads them when it waits for releases, so they never pile up) and never
+ *                          blocking (dropped when the socket is full).
  */
 #ifndef BB_PRESENT_PROTO_H
 #define BB_PRESENT_PROTO_H
@@ -75,8 +93,10 @@
 #define BB_PRESENT_MAX_BUFFERS 8u
 
 /* HELLO flags. */
-#define BB_PRESENT_FLAG_FIFO 0x1u /* show every frame for at least one refresh, in order (VSync) */
-#define BB_PRESENT_FLAGS_KNOWN BB_PRESENT_FLAG_FIFO
+#define BB_PRESENT_FLAG_FIFO 0x1u  /* show every frame for at least one refresh, in order (VSync) */
+#define BB_PRESENT_FLAG_SAVE 0x2u  /* HELLO only: the game answers SAVE with SAVED */
+#define BB_PRESENT_FLAG_VSYNC 0x4u /* HELLO only: the game wants VSYNC messages */
+#define BB_PRESENT_FLAGS_KNOWN (BB_PRESENT_FLAG_FIFO | BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC)
 
 enum bb_present_type {
     BB_PRESENT_HELLO = 1,
@@ -86,6 +106,9 @@ enum bb_present_type {
     BB_PRESENT_RESET = 5,
     BB_PRESENT_BYE = 6,
     BB_PRESENT_MODE = 7,
+    BB_PRESENT_SAVE = 8,  /* app -> game, with BB_PRESENT_FLAG_SAVE */
+    BB_PRESENT_SAVED = 9, /* game -> app, the answer to SAVE */
+    BB_PRESENT_VSYNC = 10, /* app -> game, with BB_PRESENT_FLAG_VSYNC */
 };
 
 typedef struct bb_present_msg {
@@ -101,7 +124,7 @@ typedef struct bb_present_msg {
     uint32_t height;
     uint32_t format;     /* AHARDWAREBUFFER_FORMAT_* */
     uint32_t count;      /* buffers in the set (HELLO, RESET) */
-    uint64_t frame;      /* frame counter, from 1 */
+    uint64_t frame;      /* frame counter, from 1 (SAVE/SAVED: request id; VSYNC: vsync time, ns) */
 } bb_present_msg;
 
 _Static_assert(sizeof(bb_present_msg) == 40, "bb_present_msg is part of the wire format");
@@ -141,6 +164,18 @@ static inline int bb_present_send(int sock, const bb_present_msg* msg, int fd) {
         ssize_t n = sendmsg(sock, &mh, MSG_NOSIGNAL);
         if (n == (ssize_t)sizeof *msg) return 0;
         if (n < 0 && errno == EINTR) continue;
+        return n < 0 ? -errno : -EMSGSIZE;
+    }
+}
+
+/* Sends one message without a descriptor and without waiting: 0 on success, -EAGAIN when the socket is full
+ * (the message is dropped), other -errno on failure. For messages that may be dropped (VSYNC). */
+static inline int bb_present_send_nowait(int sock, const bb_present_msg* msg) {
+    for (;;) {
+        ssize_t n = send(sock, msg, sizeof *msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == (ssize_t)sizeof *msg) return 0;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EWOULDBLOCK) return -EAGAIN;
         return n < 0 ? -errno : -EMSGSIZE;
     }
 }

@@ -45,9 +45,21 @@
  * applied transaction, so each context has one owner and nothing is shared or counted. Both carry the
  * session and the transaction id; a callback of an older session or transaction does not touch
  * S.inflight.
+ *
+ * Optional parts the game asks for in HELLO (bb_present_proto.h; Lantern Engine port):
+ *  - SAVE (BB_PRESENT_FLAG_SAVE): BbPresent.requestSave (MainActivity, before it stops or ends the game) sends
+ *    SAVE and waits for SAVED a bounded time on save_cond (the receive thread signals it; a closed connection
+ *    too). S.lock is released while it waits.
+ *  - VSYNC (BB_PRESENT_FLAG_VSYNC, the game's BB_VBLANK_PACING=1): a thread of its own with a looper takes
+ *    Choreographer frame callbacks (AChoreographer_postFrameCallback64, API 29, looked up at run time) while
+ *    such a connection lasts and sends each vsync time, never blocking, only while frames are shown and at most
+ *    VSYNC_AHEAD refreshes past the newest FRAME (the game reads them as it waits for releases: they never pile
+ *    up in the socket, so RELEASE, which is sent blocking, never waits behind them).
  */
+#include <android/choreographer.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
@@ -148,7 +160,21 @@ static struct {
     uint32_t count;
     AHardwareBuffer* bufs[BB_PRESENT_MAX_BUFFERS];
     atomic_ullong frames;
+    /* The optional parts the app agreed to in its HELLO answer (BB_PRESENT_FLAG_SAVE / _VSYNC); 0 without a
+     * connection. */
+    uint32_t peer_flags;
+    /* SAVE requests: the newest id sent and the newest id answered (process lifetime, never reset). */
+    uint64_t save_seq, saved_seq;
+    /* VSYNC messages sent since the newest FRAME. */
+    uint32_t vsync_since_frame;
 } S = {.lock = PTHREAD_MUTEX_INITIALIZER, .server_fd = -1, .conn_fd = -1, .last_set = -1, .wake_fd = -1};
+
+/* SAVED (or a closed connection) wakes BbPresent.requestSave. CLOCK_MONOTONIC; set up once in nativeStart. */
+static pthread_cond_t save_cond;
+static int save_cond_ready;
+
+/* VSYNC: sent only this many refreshes past the newest FRAME (see the top of the file). */
+#define VSYNC_AHEAD 4u
 
 /* ---- lock held for everything below unless noted ---- */
 
@@ -374,6 +400,7 @@ static void present_frame(const bb_present_msg* m, int acquire_fd) {
         return; /* a frame of a set we do not have: nothing to show, nothing to release */
     }
     atomic_fetch_add(&S.frames, 1);
+    S.vsync_since_frame = 0;
     if (!S.sc || !api.ok || S.hold) {
         /* No display now (surface lost, app paused, held): the frame is dropped; its own acquire fence
          * is the release (the game's writes are what the buffer still waits for). */
@@ -421,9 +448,91 @@ static void hold_pace(void) {
     last = now;
 }
 
+/* ---- VSYNC (lock not held unless noted) ---- */
+
+typedef void (*frame_callback64)(int64_t frame_time_nanos, void* data);
+static struct {
+    pthread_mutex_t start_lock;
+    int tried, ok;
+    _Atomic(ALooper*) looper;
+    void (*post64)(AChoreographer*, frame_callback64, void*);
+    AChoreographer* choreographer; /* the vsync thread's own */
+    int posted;                    /* a callback is pending (vsync thread only) */
+} V = {.start_lock = PTHREAD_MUTEX_INITIALIZER};
+
+/* Whether vsync times are wanted now: a connection that asked for them. Lock held. */
+static int vsync_wanted(void) {
+    return S.conn_fd >= 0 && (S.peer_flags & BB_PRESENT_FLAG_VSYNC);
+}
+
+static void on_vsync(int64_t frame_time_nanos, void* data) {
+    (void)data;
+    pthread_mutex_lock(&S.lock);
+    int wanted = vsync_wanted();
+    if (wanted && S.sc && api.ok && !S.hold && S.vsync_since_frame < VSYNC_AHEAD && frame_time_nanos > 0) {
+        bb_present_msg m = bb_present_make(BB_PRESENT_VSYNC);
+        m.frame = (uint64_t)frame_time_nanos; /* CLOCK_MONOTONIC, the game's steady_clock */
+        int r = bb_present_send_nowait(S.conn_fd, &m);
+        if (r == 0) S.vsync_since_frame++;
+        else if (r != -EAGAIN) LOGE("vsync send failed: %d", r);
+    }
+    pthread_mutex_unlock(&S.lock);
+    /* Follow every refresh while the connection wants them; the next HELLO asking for them starts it again. */
+    if (wanted) V.post64(V.choreographer, on_vsync, NULL);
+    else V.posted = 0;
+}
+
+static void* vsync_thread(void* unused) {
+    (void)unused;
+    ALooper* looper = ALooper_prepare(0);
+    V.choreographer = AChoreographer_getInstance();
+    atomic_store(&V.looper, looper);
+    for (;;) {
+        pthread_mutex_lock(&S.lock);
+        int wanted = vsync_wanted();
+        pthread_mutex_unlock(&S.lock);
+        if (wanted && !V.posted && V.choreographer) {
+            V.posted = 1;
+            V.post64(V.choreographer, on_vsync, NULL);
+        }
+        /* Runs the callbacks; returns after them or when vsync_kick wakes it (a connection asked for vsync times). */
+        ALooper_pollOnce(-1, NULL, NULL, NULL);
+    }
+    return NULL;
+}
+
+/* Starts the vsync thread once; 0 when vsync times cannot be had (Android 9: no postFrameCallback64). */
+static int vsync_start(void) {
+    pthread_mutex_lock(&V.start_lock);
+    if (!V.tried) {
+        V.tried = 1;
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        if (lib) *(void**)&V.post64 = dlsym(lib, "AChoreographer_postFrameCallback64"); /* API 29 */
+        pthread_t thread;
+        if (V.post64 && pthread_create(&thread, NULL, vsync_thread, NULL) == 0) {
+            pthread_detach(thread);
+            V.ok = 1;
+        } else {
+            LOGI("vsync times are not available (needs Android 10)");
+        }
+    }
+    int ok = V.ok;
+    pthread_mutex_unlock(&V.start_lock);
+    return ok;
+}
+
+/* Wakes the vsync thread to start its callbacks (if wanted). Any thread. Before the thread has its looper there is
+ * nothing to wake: it checks by itself once it has one. */
+static void vsync_kick(void) {
+    ALooper* looper = atomic_load(&V.looper);
+    if (looper) ALooper_wake(looper);
+}
+
 static void close_connection(void) {
     if (S.conn_fd >= 0) { close(S.conn_fd); S.conn_fd = -1; }
     S.session++;
+    S.peer_flags = 0;
+    if (save_cond_ready) pthread_cond_broadcast(&save_cond); /* a waiting requestSave gives up */
     S.last_set = -1;
     drop_buffers(); /* also the FIFO queue (no connection to release to) and the outstanding id */
     S.count = 0;
@@ -440,6 +549,7 @@ static void serve(int fd) {
     S.count = 0;
     S.fifo = 0;
     S.inflight = 0;
+    S.peer_flags = 0;
     pthread_mutex_unlock(&S.lock);
     LOGI("game connected");
     for (;;) {
@@ -484,9 +594,22 @@ static void serve(int fd) {
             bb_present_msg a = bb_present_make(BB_PRESENT_HELLO);
             a.generation = m.generation;
             a.flags = m.flags & BB_PRESENT_FLAGS_KNOWN; /* what the app will do */
+            if ((a.flags & BB_PRESENT_FLAG_SAVE) && !save_cond_ready) a.flags &= ~BB_PRESENT_FLAG_SAVE;
+            if ((a.flags & BB_PRESENT_FLAG_VSYNC) && !vsync_start()) a.flags &= ~BB_PRESENT_FLAG_VSYNC;
             stop = bb_present_send(fd, &a, -1) != 0;
+            if (!stop) {
+                S.peer_flags = a.flags & (BB_PRESENT_FLAG_SAVE | BB_PRESENT_FLAG_VSYNC);
+                S.vsync_since_frame = 0;
+                if (S.peer_flags) LOGI("game asks for:%s%s", (S.peer_flags & BB_PRESENT_FLAG_SAVE) ? " save on pause" : "",
+                                       (S.peer_flags & BB_PRESENT_FLAG_VSYNC) ? " vsync times" : "");
+                if (S.peer_flags & BB_PRESENT_FLAG_VSYNC) vsync_kick();
+            }
             break;
         }
+        case BB_PRESENT_SAVED:
+            if (m.frame > S.saved_seq) S.saved_seq = m.frame;
+            if (save_cond_ready) pthread_cond_broadcast(&save_cond);
+            break;
         case BB_PRESENT_RESET:
             drop_buffers(); /* clears the FIFO queue too: its frames belong to the old set */
             S.generation = m.generation;
@@ -552,6 +675,14 @@ JNIEXPORT jstring JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeStart(JNIE
     const char* path = (*env)->GetStringUTFChars(env, jpath, NULL);
     char msg[160];
     pthread_mutex_lock(&S.lock);
+    if (!save_cond_ready) { /* once per process; without it the app does not agree to SAVE */
+        pthread_condattr_t attr;
+        if (pthread_condattr_init(&attr) == 0) {
+            if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&save_cond, &attr) == 0)
+                save_cond_ready = 1;
+            pthread_condattr_destroy(&attr);
+        }
+    }
     if (!S.started) {
         load_api();
         if (S.wake_fd < 0) /* kept for the life of the process: the receive thread may still poll it */
@@ -615,6 +746,39 @@ JNIEXPORT void JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeSetHold(JNIEn
         S.inflight = 0;
     }
     pthread_mutex_unlock(&S.lock);
+}
+
+/* Asks the game to save what a stop or a kill would lose (SAVE) and waits for its SAVED, at most timeout_ms.
+ * 1: answered; 0: no answer in time; -1: nothing asked (no connection, or the game did not ask for SAVE in its
+ * HELLO: an older game, or BB_SAVE_ON_PAUSE=0). The game is stopped or ended next either way. */
+JNIEXPORT jint JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeRequestSave(JNIEnv* env, jclass cls,
+        jint timeout_ms) {
+    (void)env; (void)cls;
+    pthread_mutex_lock(&S.lock);
+    if (!save_cond_ready || S.conn_fd < 0 || !(S.peer_flags & BB_PRESENT_FLAG_SAVE)) {
+        pthread_mutex_unlock(&S.lock);
+        return -1;
+    }
+    uint64_t id = ++S.save_seq;
+    uint32_t session = S.session;
+    bb_present_msg m = bb_present_make(BB_PRESENT_SAVE);
+    m.frame = id;
+    if (bb_present_send(S.conn_fd, &m, -1) != 0) {
+        pthread_mutex_unlock(&S.lock);
+        return -1;
+    }
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    int64_t ns = (int64_t)deadline.tv_nsec + (int64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000;
+    deadline.tv_sec += (time_t)(ns / 1000000000);
+    deadline.tv_nsec = (long)(ns % 1000000000);
+    while (S.saved_seq < id && S.session == session) {
+        if (pthread_cond_timedwait(&save_cond, &S.lock, &deadline) == ETIMEDOUT) break;
+    }
+    int answered = S.saved_seq >= id;
+    pthread_mutex_unlock(&S.lock);
+    LOGI("save request %llu: %s", (unsigned long long)id, answered ? "saved" : "no answer in time");
+    return answered ? 1 : 0;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ducvd89_bloodborne_BbPresent_nativeFrames(JNIEnv* env, jclass cls) {

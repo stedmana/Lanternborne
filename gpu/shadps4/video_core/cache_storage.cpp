@@ -22,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
@@ -167,6 +168,24 @@ void DataBase::Close() {
 
     opened = false;
     LOG_INFO(Render, "Cache dumped");
+}
+
+bool DataBase::WaitForWrites(std::chrono::milliseconds timeout) {
+    if (!opened) {
+        return true;
+    }
+    // A marker behind the writes queued so far: the I/O thread runs the queue in order.
+    auto marker = std::make_shared<std::promise<void>>();
+    auto done = marker->get_future();
+    {
+        std::scoped_lock lock{m_request};
+        if (!accepting_requests) {
+            return true;
+        }
+        req_queue.emplace([marker] { marker->set_value(); });
+    }
+    request_cv.notify_one();
+    return done.wait_for(timeout) == std::future_status::ready;
 }
 
 template <typename T>

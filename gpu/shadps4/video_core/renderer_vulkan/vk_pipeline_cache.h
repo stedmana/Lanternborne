@@ -149,6 +149,11 @@ public:
     /// bbport: saves every pipeline cache now (Sync). For exit paths that end the process
     /// without destructors (_Exit); the caches stay usable for nothing after it.
     static void SaveAllForShutdown();
+    /// bbport (the app's SAVE before it stops or ends the game, bb_present_proto.h): saves the
+    /// driver cache of every pipeline cache now when it has new pipelines, and waits (at most
+    /// `wait`) for the queued record writes. Unlike SaveAllForShutdown the caches stay in use.
+    /// True when something was written.
+    static bool SaveAllNow(std::chrono::milliseconds wait);
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar);
@@ -221,6 +226,7 @@ private:
     void StopDriverCacheSaver();
     void RunDriverCacheSaver(std::stop_token stop);
     DriverCacheSave::Step TrySaveDriverCache();
+    bool SaveDriverCacheNow();
     void ReportDriverCacheSaves() const;
     // Only pipeline creation and shutdown snapshots take this lock, never cache hits.
     std::mutex native_cache_mutex;

@@ -15,6 +15,7 @@ public final class BbPresent {
     private static native void nativeSetSurface(Surface surface);
     private static native long nativeFrames();
     private static native void nativeSetHold(boolean hold);
+    private static native int nativeRequestSave(int timeoutMs);
     private static native void nativeShutdown();
 
     private static SurfaceHolder.Callback callback;
@@ -43,6 +44,12 @@ public final class BbPresent {
     /** An online game keeps running while the app is in the background or the screen is off: with hold on, its frames
      *  are released unseen (a few per refresh at most) so it never waits for a display that is not there. */
     public static synchronized void setHold(boolean hold) { if (used) nativeSetHold(hold); }
+
+    /** The game is about to be stopped (the app goes to the background) or ended: it is asked to save what that would
+     *  lose (its pipeline caches; bb_present SAVE, Lantern Engine S1-F81) and this waits for its answer, at most
+     *  timeoutMs. 1: saved; 0: no answer in time; -1: not asked (no game connected, or a game that does not take
+     *  SAVE). Not synchronized on this class: the wait must not hold up setHold or the surface callbacks. */
+    public static int requestSave(int timeoutMs) { return used ? nativeRequestSave(timeoutMs) : -1; }
 
     /** Frames the game has presented to the app so far. */
     public static long frames() { return nativeFrames(); }
