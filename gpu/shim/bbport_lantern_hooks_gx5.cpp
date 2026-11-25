@@ -10,7 +10,8 @@
 // - GX's bind (0x26bc320; rdi its bind state, rsi the context, rdx the pending state; Lantern kBind): observed at its
 //   entry (BB_GX_NATIVE=1 or 2). GX's bind keeps the draw's spill words (the inputs that do not fit the user data
 //   registers), the copy of its shared block and the vertex table in the bind state; the record (gx/gx_records.cpp)
-//   reads them there when the draw's packet is written. Lantern's own bind (gx_draws.cpp) keeps the same state.
+//   reads them there when the draw's packet is written. (Lantern's own bind, gx_draws.cpp, replaces this function and
+//   keeps the same state; it is not ported, see gx5.md.)
 #include "bbport_lantern_hooks_gx5.h"
 #include "bbport_hook_sites.h"
 #include "gx/gx_records.h"
