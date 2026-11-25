@@ -55,7 +55,63 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <chrono>
+#include <cstdio>
+#include <unordered_map>
+
 namespace Vulkan {
+namespace {
+bool PassLogOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_PASS_LOG");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+void LogDepthPass(const VideoCore::Image& image, bool depth_clear, bool stencil_clear,
+                  bool depth_write) {
+    struct Row {
+        u64 addr, passes, clears, loads, writes;
+        u32 w, h;
+        bool tex, storage;
+        const char* fmt;
+    };
+    static std::unordered_map<u64, Row> rows;
+    static auto last = std::chrono::steady_clock::now();
+    static u64 frames_passes = 0;
+    auto& r = rows[image.image_uid];
+    r.addr = image.info.guest_address;
+    r.w = image.info.size.width;
+    r.h = image.info.size.height;
+    r.fmt = image.info.props.has_stencil ? "D+S" : "D";
+    ++r.passes;
+    ++frames_passes;
+    r.clears += depth_clear;
+    r.loads += !depth_clear;
+    r.writes += depth_write;
+    r.tex = image.usage.texture;
+    r.storage = image.usage.storage;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) {
+        return;
+    }
+    last = now;
+    std::printf("PassLog: %llu depth passes in 10 s\n", static_cast<unsigned long long>(frames_passes));
+    for (auto& [uid, row] : rows) {
+        std::printf("PassLog: depth %llx %ux%u %s passes %llu clear %llu load %llu write %llu "
+                    "sampled %d storage %d\n",
+                    static_cast<unsigned long long>(row.addr), row.w, row.h, row.fmt,
+                    static_cast<unsigned long long>(row.passes),
+                    static_cast<unsigned long long>(row.clears),
+                    static_cast<unsigned long long>(row.loads),
+                    static_cast<unsigned long long>(row.writes), row.tex, row.storage);
+    }
+    rows.clear();
+    frames_passes = 0;
+}
+} // namespace
+
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -4855,6 +4911,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             attachment.image_layout = target.layout;
         }
         image.usage.depth_target = true;
+        // bbport BB_PASS_LOG=1: per depth target, how many passes clear it, how many load it
+        // (a store is needed), and whether anything ever sampled it; printed every 10 s. Data
+        // for deciding on storeOp=DONT_CARE.
+        if (PassLogOn()) {
+            LogDepthPass(image, is_depth_clear, is_stencil_clear && has_stencil,
+                         regs.depth_control.depth_write_enable);
+        }
         image.NoteGpuWritten(); // bbport BB_UMA
         if (upscaler->Enabled()) {
             VulkanUpscalerTarget depth_redirect;

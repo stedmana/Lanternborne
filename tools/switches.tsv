@@ -382,6 +382,7 @@ BB_PAD_RECORD	string	native
 BB_PAD_REPLAY	string	native
 BB_PARALLEL_IMAGE_HASH	bool	native
 BB_PASS_BREAK_TRACE	bool	native
+BB_PASS_LOG	bool	native
 BB_PC_MODEL_ANY_GPU	string	native
 BB_PEER_WAKE	bool	native
 BB_PIPELINE_CACHE	string	native
