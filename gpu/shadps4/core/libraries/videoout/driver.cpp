@@ -23,6 +23,7 @@
 #include "bbport_fault.h"
 #include "bbport_heap_sites.h"
 #include "bbport_wait_trace.h"
+#include "bbport_bench.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -671,6 +672,7 @@ void VideoOutDriver::Flip(const Request& req) {
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
 
+    BbBench::OnFlip(); // bbport: the benchmark's frame times (bbport_bench.h; a no-op unless BB_BENCH_CAM/BB_BENCH_INPUT)
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
     if (frame_stats) {

@@ -544,6 +544,7 @@ static void read_inject(void) {
     char token[64];
     while (fscanf(f,"%63s",token)==1) {
         if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* BB_PAD_REPLAY */
+        if (!strcmp(token,"bench_go")) bbgpu_bench_go(); /* BB_BENCH_CAM / BB_BENCH_INPUT play: start (no-op when off) */
         if (!strcmp(token,"touchpad_left") || !strcmp(token,"touchpad_right")) {
             injected.buttons|=BTN_TOUCHPAD;
             injected.touch_side=!strcmp(token,"touchpad_right");
@@ -668,6 +669,15 @@ static void sample(PadData *d) {
     }
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
+    /* BB_BENCH_INPUT / BB_BENCH_CAM (bbport_bench.cpp): record the state the game gets, or replace it while a recording plays. */
+    static int bench_on=-1;
+    if (bench_on<0) bench_on=getenv("BB_BENCH_INPUT") || getenv("BB_BENCH_CAM");
+    if (bench_on) {
+        uint8_t bench_axes[4]={d->left_x,d->left_y,d->right_x,d->right_y};
+        if (bbgpu_bench_pad(&d->buttons,bench_axes,&d->l2,&d->r2)) {
+            d->left_x=bench_axes[0]; d->left_y=bench_axes[1]; d->right_x=bench_axes[2]; d->right_y=bench_axes[3];
+        }
+    }
     touch_ids(d);
 }
 
