@@ -38,7 +38,14 @@ std::atomic<Pool*> g_pool{nullptr};
 
 /// Reads the done submissions' spans in order (Pool::mutex held).
 void CollectLocked(Pool& p) {
-    const u64 done = p.semaphore->KnownGpuTick();
+    u64 done = p.semaphore->KnownGpuTick();
+    // The known tick is only refreshed by waits and pending-op polls. With none of those (GPU-bound
+    // play, loading) it went stale for minutes: no slot was collected, all 512 filled, nothing was
+    // stamped and GPU busy read 0%. Ask the semaphore when the oldest slot does not look done.
+    if (p.tail < p.head && done < p.ticks[p.tail % kSlots]) {
+        p.semaphore->Refresh();
+        done = p.semaphore->KnownGpuTick();
+    }
     while (p.tail < p.head && !p.failed) {
         const u32 slot = u32(p.tail % kSlots);
         if (done < p.ticks[slot]) {
