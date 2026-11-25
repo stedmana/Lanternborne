@@ -268,12 +268,24 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     }
 
     const auto& db = render_state.depth_stencil_attachment;
+    // bbport BB_DEPTH_STORE_NONE (default off): a depth or stencil aspect the pass holds in a
+    // read-only layout cannot have changed, so its store is skipped (storeOp NONE). On the
+    // Thor's main 960x540 depth about 70 passes a frame load it and only a third write it.
+    static const bool store_none = [] {
+        const char* v = std::getenv("BB_DEPTH_STORE_NONE");
+        return v && v[0] == '1';
+    }();
+    const bool depth_read_only = store_none && (db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
+                                  db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                                  db.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal);
+    const bool stencil_read_only = store_none && (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                                  db.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal);
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.depth_clear && !resume ? vk::AttachmentLoadOp::eClear
                                             : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = depth_read_only ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
         .clearValue =
             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
                                                                           db.clear_value[0])}},
@@ -283,7 +295,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .imageLayout = db.image_layout,
         .loadOp = db.stencil_clear && !resume ? vk::AttachmentLoadOp::eClear
                                               : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = stencil_read_only ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };

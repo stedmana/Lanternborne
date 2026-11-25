@@ -84,6 +84,7 @@ BB_CP_DECODER	bool	native
 BB_CP_SHADOW	bool	native
 BB_DCB_STATS	string	native
 BB_DEBUG_MOTION	bool	native
+BB_DEPTH_STORE_NONE	bool	native
 BB_DETILE_SKIPPED	bool	native
 BB_DIAG_VKSYNC	int	native
 BB_DIRECT_CAMERA	string	native
