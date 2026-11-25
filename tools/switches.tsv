@@ -466,6 +466,7 @@ BB_SKIP_UNCOMPILED	string	native
 BB_SKIP_UNCOMPILED_MS	int	native
 BB_SOUND_HACK	bool	native
 BB_SPARSE_BDA_TABLE	bool	native
+BB_SPIN_ISB	bool	native
 BB_SPIN_US	int	native
 BB_SPIN_WAITS	bool	native
 BB_SPRINT_AT_ONCE	string	native
