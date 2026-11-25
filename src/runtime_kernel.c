@@ -459,6 +459,7 @@ static void sample_handler(int sig, siginfo_t *info, void *context) {
 static void *sampler_main(void *arg) {
     const char *name=(const char *)arg;
     pid_t tid=0;
+    if (name[0]=='@') tid=getpid(); /* @main: the process main thread (the game's guest main loop), whatever its comm */
     while (!tid) {
         DIR *dir=opendir("/proc/self/task");
         struct dirent *e;
