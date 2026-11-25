@@ -37,6 +37,7 @@ BB_AUTO_RENDER_RES	bool	native
 BB_AVPLAYER_LOG	bool	native
 BB_BBSC	string	native,shell
 BB_BREADCRUMBS	bool	native
+BB_BUFFER_OFFSETS	bool	native
 BB_BUFFER_STATS	bool	native
 BB_CACHE_READ_AHEAD	bool	native
 BB_CACHE_READ_AHEAD_THREADS	int	native

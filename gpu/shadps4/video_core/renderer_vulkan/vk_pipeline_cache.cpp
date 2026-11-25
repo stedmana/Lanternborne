@@ -754,12 +754,39 @@ void PipelineCache::SetupNativeShaderProfile() {
     const vk::DriverId driver = instance.GetDriverID();
     const bool tiler = driver == vk::DriverId::eQualcommProprietary ||
                        driver == vk::DriverId::eMesaTurnip;
-    if (env_is("BB_NATIVE_SHADERS", '1')) {
+    // bbport: BB_BUFFER_OFFSETS = auto (default: the push-data offsets exist when
+    // minStorageBufferOffsetAlignment > 4) / 1 (on: a binding is aligned down and the shader adds
+    // the remainder; on Turnip, which reports 4, every remainder of a storage binding is 0) /
+    // 0 (off). BB_NATIVE_SHADERS=1 needs the offsets and turns them on by itself unless 0.
+    // Everything that reads them follows profile.needs_buffer_offsets (never the alignment).
+    const bool native_requested = env_is("BB_NATIVE_SHADERS", '1');
+    const char* offsets_env = std::getenv("BB_BUFFER_OFFSETS");
+    const bool offsets_on = offsets_env && offsets_env[0] == '1';
+    const bool offsets_off = offsets_env && offsets_env[0] == '0';
+    const bool offsets_auto = profile.needs_buffer_offsets; // the device's rule
+    const char* offsets_why = "auto: device rule";
+    if (offsets_off) {
+        profile.needs_buffer_offsets = false;
+        offsets_why = "BB_BUFFER_OFFSETS=0";
+    } else if (offsets_on) {
+        profile.needs_buffer_offsets = true;
+        offsets_why = "BB_BUFFER_OFFSETS=1";
+    } else if (native_requested) {
+        profile.needs_buffer_offsets = true;
+        offsets_why = "forced on by BB_NATIVE_SHADERS=1";
+    }
+    if (offsets_env || native_requested || profile.needs_buffer_offsets) {
+        std::printf("Buffer offsets in push data: %s (%s; device rule %s, "
+                    "minStorageBufferOffsetAlignment %llu)\n",
+                    profile.needs_buffer_offsets ? "on" : "off", offsets_why,
+                    offsets_auto ? "on" : "off", (unsigned long long)instance.StorageMinAlignment());
+    }
+    if (native_requested) {
         // Uniform buffers need the per-buffer offset in the push data (a uniform-aligned
         // binding leaves a remainder of at most 255 bytes), the 64 KiB range the shaders declare,
         // and room for every guest buffer of a stage as a uniform buffer.
         const char* missing =
-            instance.StorageMinAlignment() <= 4 ? "minStorageBufferOffsetAlignment <= 4"
+            !profile.needs_buffer_offsets ? "buffer offsets are off (BB_BUFFER_OFFSETS=0)"
             : instance.UniformMinAlignment() > 256 ? "minUniformBufferOffsetAlignment > 256"
             : limits.maxUniformBufferRange < 65536 ? "maxUniformBufferRange < 65536"
             : limits.maxPerStageDescriptorUniformBuffers < Shader::NUM_BUFFERS
@@ -768,6 +795,9 @@ void PipelineCache::SetupNativeShaderProfile() {
                 ? "maxDescriptorSetUniformBuffers too small"
                 : nullptr;
         if (missing) {
+            if (!offsets_on && !offsets_off) {
+                profile.needs_buffer_offsets = offsets_auto; // declined: back to the device rule
+            }
             std::printf("Native shaders: off, the device does not allow them (%s; "
                         "maxUniformBufferRange %u, minUniformBufferOffsetAlignment %llu)\n",
                         missing, limits.maxUniformBufferRange,
