@@ -9,6 +9,8 @@ int bbgpu_overlay_captures_input(void) { return capture; }
 void bbgpu_mouse_state(BbMouseState *state) { *state=host_mouse; }
 void bbgpu_camera_turn(float right_degrees, float down_degrees) { (void)right_degrees; (void)down_degrees; }
 int bbgpu_camera_flick(float *x, float *y) { (void)x; (void)y; return 0; }
+int bbgpu_bench_pad(uint32_t *buttons, uint8_t *axes, uint8_t *l2, uint8_t *r2) { (void)buttons; (void)axes; (void)l2; (void)r2; return 0; }
+void bbgpu_bench_go(void) {}
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;
     return 0;

@@ -40,6 +40,13 @@ void bbgpu_mouse_state(BbMouseState *state);
  * push the right stick (80 ms: it switches the lock-on target), else 0. Both do nothing without the hook slots. */
 void bbgpu_camera_turn(float right_degrees, float down_degrees);
 int bbgpu_camera_flick(float *x, float *y);
+/* The in-game benchmark (bbport_bench.cpp; BB_BENCH_CAM / BB_BENCH_INPUT, off unless set). bbgpu_bench_pad: the pad layer
+ * calls it with the state it is about to hand the game (buttons: the PS4 bit mask, axes: left x, left y, right x, right y,
+ * l2, r2): it records that state while a recording runs and, while a recorded sequence plays, replaces it (returns 1).
+ * Hold L3 + R3 for 1.2 s to start or stop a recording (or to start a playback). bbgpu_bench_go: starts a playback (the pad
+ * file token "bench_go"). Both do nothing when the benchmark is off. */
+int bbgpu_bench_pad(uint32_t *buttons, uint8_t *axes, uint8_t *l2, uint8_t *r2);
+void bbgpu_bench_go(void);
 /* A module's look at the window's events first (an SDL_Event and the SDL_Window, on the window thread): nonzero
  * takes the event. Android has no SDL window: the filter is accepted and never called. */
 typedef int (*BbGpuEventFilter)(const void *sdl_event, void *sdl_window);

@@ -36,6 +36,13 @@ BB_AUDIO_TRACE	bool	native
 BB_AUTO_RENDER_RES	bool	native
 BB_AVPLAYER_LOG	bool	native
 BB_BBSC	string	native,shell
+BB_BENCH_CAM	string	native
+BB_BENCH_DELAY_S	float	native
+BB_BENCH_INPUT	string	native
+BB_BENCH_LAPS	int	native
+BB_BENCH_RECORD_MAX_S	float	native
+BB_BENCH_SHOTS	string	native
+BB_BENCH_SHOT_HOLD_MS	int	native
 BB_BREADCRUMBS	bool	native
 BB_BUFFER_OFFSETS	bool	native
 BB_BUFFER_STATS	bool	native

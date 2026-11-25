@@ -282,6 +282,9 @@ target_include_directories(cp-decoder-test PRIVATE cp)
 add_executable(settings-test EXCLUDE_FROM_ALL ../tests/test_settings.cpp shim/bbport_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE .. shim)
+add_executable(bench-path-test EXCLUDE_FROM_ALL ../tests/test_bench_path.cpp)
+target_compile_options(bench-path-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(bench-path-test PRIVATE ..)
 
 # The game-code hooks' trampoline, run on an x86-64 host against fake game functions (tests/test_guest_code_hooks.cpp).
 # ninja -C out/gpu guest-code-hooks-test.

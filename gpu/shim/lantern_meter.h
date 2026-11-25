@@ -60,5 +60,8 @@ void WatchPipe(const std::atomic<u64>* stage_b_busy_cycles) noexcept;
 void OnFlip() noexcept;
 /// At the end of a frame-stats window, before its counters are reset: prints the Limit line.
 void Report(double window_s, u64 frames) noexcept;
+/// The GPU busy time so far (ns), after collecting the latest spans: false when the meter or the spans are off. The flip
+/// thread only (the collector is the one Report runs); the benchmark (bbport_bench.cpp) reads it at its window edges.
+bool GpuBusyTotal(u64& ns) noexcept;
 
 } // namespace Lantern::Meter
