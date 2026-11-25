@@ -66,7 +66,9 @@ public:
         return texture_cache;
     }
 
-    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr);
+    /// `gx_record`: the key of the record GX made for the draw (liverpool.cpp, BB_GX_RECORDS), 0 for none.
+    void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr,
+              u64 gx_record = 0);
 
     /// bbport: draw preparation workers (vk_draw_prep.h), fed and consumed by Liverpool.
     DrawPreparation& GetDrawPreparation() {

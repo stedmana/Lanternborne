@@ -18,6 +18,7 @@
 #include "bbport_timeline.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
+#include "gx/gx_records.h"
 #include "gx/gx_trace.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -1589,11 +1590,9 @@ bool Liverpool::PredicationSkips(const PM4Header* header) {
     return predication.skip;
 }
 
-// bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a draw packet against what GX had pending when
-// the game's Gnm writer put it at this address (gx/gx_trace.h). The address is the guest's: a
-// copied submission maps back to the command buffer the game wrote.
-static void CheckGxTrace(const Regs& regs, const PM4Header* header, bool indexed,
-                         const Liverpool::SubmittedCopy* copy) {
+// bbport (Lantern Engine GX trace and records): a draw packet's address in the guest's command
+// buffer, where the game's Gnm writer put it: a copied submission maps back to it.
+static u64 GxPacketAddress(const PM4Header* header, const Liverpool::SubmittedCopy* copy) {
     u64 address = reinterpret_cast<u64>(header);
     if (copy && copy->guest_dcb) {
         const u32* at = reinterpret_cast<const u32*>(header);
@@ -1602,6 +1601,22 @@ static void CheckGxTrace(const Regs& regs, const PM4Header* header, bool indexed
             address = reinterpret_cast<u64>(copy->guest_dcb + (at - first));
         }
     }
+    return address;
+}
+
+// bbport (Lantern Engine GX records, BB_GX_RECORDS): the record GX made for this draw packet
+// (gx/gx_records.h): its key, or 0. Every direct draw asks, so a draw never keeps another's.
+static u64 TakeGxRecord(const Regs& regs, const PM4Header* header, BbEngine::GxRecords::Writer writer,
+                        const Liverpool::SubmittedCopy* copy) {
+    return BbEngine::GxRecords::Take(GxPacketAddress(header, copy), writer, regs.num_indices,
+                                     regs.primitive_type == AmdGpu::PrimitiveType::RectList);
+}
+
+// bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a draw packet against what GX had pending when
+// the game's Gnm writer put it at this address (gx/gx_trace.h).
+static void CheckGxTrace(const Regs& regs, const PM4Header* header, bool indexed,
+                         const Liverpool::SubmittedCopy* copy) {
+    const u64 address = GxPacketAddress(header, copy);
     BbEngine::GxTrace::Seen seen{};
     seen.programs[0] = regs.ps_program.address;
     seen.programs[1] = regs.vs_program.address;
@@ -1954,11 +1969,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
+                const u64 gx_record =
+                    BbEngine::GxRecords::On()
+                        ? TakeGxRecord(regs, header, BbEngine::GxRecords::WriterIndex, copy.get())
+                        : 0;
                 if (PredicationSkips(header)) {
                     break;
                 }
                 rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
-                                        [&] { rasterizer->Draw(true, 0, prepared); });
+                                        [&] { rasterizer->Draw(true, 0, prepared, gx_record); });
                 break;
             }
             case PM4ItOpcode::DrawIndexOffset2: {
@@ -1975,12 +1994,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
+                const u64 gx_record =
+                    BbEngine::GxRecords::On()
+                        ? TakeGxRecord(regs, header, BbEngine::GxRecords::WriterIndexOffset, copy.get())
+                        : 0;
                 if (PredicationSkips(header)) {
                     break;
                 }
-                rasterizer->ScopeMarker(
-                    "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
-                    [&] { rasterizer->Draw(true, draw_index_off->index_offset, prepared); });
+                rasterizer->ScopeMarker("gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address), [&] {
+                    rasterizer->Draw(true, draw_index_off->index_offset, prepared, gx_record);
+                });
                 break;
             }
             case PM4ItOpcode::DrawIndexAuto: {
@@ -1996,11 +2019,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
+                const u64 gx_record =
+                    BbEngine::GxRecords::On()
+                        ? TakeGxRecord(regs, header, BbEngine::GxRecords::WriterAuto, copy.get())
+                        : 0;
                 if (PredicationSkips(header)) {
                     break;
                 }
                 rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
-                                        [&] { rasterizer->Draw(false, 0, prepared); });
+                                        [&] { rasterizer->Draw(false, 0, prepared, gx_record); });
                 break;
             }
             case PM4ItOpcode::DrawIndirect: {

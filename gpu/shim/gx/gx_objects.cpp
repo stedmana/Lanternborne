@@ -93,6 +93,14 @@ std::atomic<u64> g_input_kinds[kCreatorCount][32]{};
 std::atomic<u64> g_input_shaders[kCreatorCount]{};
 std::atomic<u64> g_widen[kWidenResults]{};
 std::atomic<u64> g_arena_base{0}, g_arena_bytes{0};
+/// bbport (GX records): bumped when an object's address is made again (a creator at an address that held an object, a
+/// state object learnt with another description): the records' keys carry it, so a reused address is a new key.
+std::atomic<u64> g_epoch{0};
+/// bbport (GX records): per buffer object, bumped when GX makes, updates or releases it (hashed by its address).
+std::array<std::atomic<u32>, 1u << 16> g_buffer_versions{};
+std::atomic<u32>& BufferVersionOf(u64 object) {
+    return g_buffer_versions[((object >> 3) * 0x9E3779B97F4A7C15ull) >> 48];
+}
 
 Shard& ShardFor(u64 address) {
     return g_shards[((address >> 4) * 0x9E3779B97F4A7C15ull) >> (64 - 6)];
@@ -120,7 +128,10 @@ void Note(u64 address, std::size_t creator, u64 source, const void* description)
     Shard& shard = ShardFor(address);
     std::scoped_lock lock(shard.mutex);
     Object& slot = shard.objects[address];
-    if (slot.generation) g_reused[c.kind].fetch_add(1, std::memory_order_relaxed);
+    if (slot.generation) {
+        g_reused[c.kind].fetch_add(1, std::memory_order_relaxed);
+        g_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
     fresh.generation = slot.generation + 1;
     slot = fresh;
 }
@@ -248,8 +259,12 @@ void Learn(u64 address, Kind kind) {
         return;
     }
     if (slot.generation && !std::memcmp(slot.description, seen.description, sizeof seen.description)) return;
-    if (slot.generation) g_reused[kind].fetch_add(1, std::memory_order_relaxed);
-    else g_made[kind].fetch_add(1, std::memory_order_relaxed);
+    if (slot.generation) {
+        g_reused[kind].fetch_add(1, std::memory_order_relaxed);
+        g_epoch.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_made[kind].fetch_add(1, std::memory_order_relaxed);
+    }
     seen.generation = slot.generation + 1;
     slot = seen;
 }
@@ -306,6 +321,7 @@ void NoteCreated(std::size_t creator, std::int64_t result, std::uint64_t out, st
     g_made[kind].fetch_add(1, std::memory_order_relaxed);
     const void* desc = Plausible(description) ? reinterpret_cast<const void*>(description) : nullptr;
     Note(made, creator, description, desc);
+    if (kind == Buffer) BufferVersionOf(made).fetch_add(1, std::memory_order_release);
     if (!desc) return;
     if (kind == Buffer) {
         NoteResource(made, kind, static_cast<const u32*>(desc), Peek<u64>(made + kResourceBase), Peek<u32>(description));
@@ -340,6 +356,7 @@ void NoteRelease(std::size_t vtable, std::uint64_t address) {
     if (!On() || vtable >= kVtableCount || !Plausible(address)) return;
     const Kind kind = kVtables[vtable].kind;
     // bbport: a deleting destructor may run the complete one too (both have a slot here): every step is idempotent.
+    if (kind == Buffer) BufferVersionOf(address).fetch_add(1, std::memory_order_release);
     if (kind == Buffer || kind == Texture2D || kind == Texture3D) DropResource(address);
     Shard& shard = ShardFor(address);
     std::scoped_lock lock(shard.mutex);
@@ -540,6 +557,18 @@ void Report() {
         }
     }
     std::fflush(stdout);
+}
+
+std::uint64_t Epoch() {
+    return g_epoch.load(std::memory_order_relaxed);
+}
+
+std::uint32_t BufferVersion(std::uint64_t object) {
+    return BufferVersionOf(object).load(std::memory_order_acquire);
+}
+
+void TouchBuffer(std::uint64_t object) {
+    BufferVersionOf(object).fetch_add(1, std::memory_order_release);
 }
 
 void NoteUploadArena(std::uint64_t base, std::uint64_t bytes) {

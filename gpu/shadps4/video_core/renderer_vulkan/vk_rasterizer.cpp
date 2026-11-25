@@ -21,6 +21,7 @@
 #include "bbport_guest_memory.h"
 #include "bbport_uma.h"
 #include "gx/gx_objects.h"
+#include "gx/gx_records.h"
 #include "gx/gx_trace.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/hash.h"
@@ -47,6 +48,7 @@
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_copy_filter.h"
 #include "video_core/renderer_vulkan/vk_gpu_labels.h"
+#include "video_core/renderer_vulkan/vk_gx_apply.h"
 #include "video_core/renderer_vulkan/vk_indirect_guard.h"
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/renderer_vulkan/vk_timestamps.h"
@@ -1905,7 +1907,7 @@ bool Rasterizer::FilterDrawPasses() const {
     return !(mode == Mode::Disable && (depth_copy || stencil_copy));
 }
 
-void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
+void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared, u64 gx_record) {
     RENDERER_TRACE;
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
@@ -1934,6 +1936,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (!pipeline) {
         return;
+    }
+    // bbport (Lantern Engine GX records, BB_GX_RECORDS=2): the draw's record against the registers.
+    if (gx_record && BbEngine::GxRecords::Compared()) [[unlikely]] {
+        GxApply::Compare(liverpool->regs, gx_record, is_indexed);
     }
     // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
     // slots (Liverpool checked the draw just before, on this thread).
