@@ -207,8 +207,11 @@ static void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth) 
         }
     };
     static constexpr F rgba8[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb, F::eR8G8B8A8Uint,
-                                  F::eR8G8B8A8Sint, F::eR8G8B8A8Snorm};
-    static constexpr F bgra8[] = {F::eB8G8R8A8Unorm, F::eB8G8R8A8Srgb};
+                                  F::eR8G8B8A8Sint, F::eR8G8B8A8Snorm, F::eB8G8R8A8Unorm,
+                                  F::eB8G8R8A8Srgb};
+    static constexpr F bgra8[] = {F::eB8G8R8A8Unorm, F::eB8G8R8A8Srgb, F::eR8G8B8A8Unorm,
+                                  F::eR8G8B8A8Srgb, F::eR8G8B8A8Uint, F::eR8G8B8A8Sint,
+                                  F::eR8G8B8A8Snorm};
     static constexpr F r8[] = {F::eR8Unorm, F::eR8Uint, F::eR8Sint, F::eR8Snorm, F::eR8Srgb};
     static constexpr F rg8[] = {F::eR8G8Unorm, F::eR8G8Uint, F::eR8G8Sint, F::eR8G8Snorm};
     static constexpr F r16[] = {F::eR16Unorm, F::eR16Uint, F::eR16Sint, F::eR16Snorm,
