@@ -1977,7 +1977,9 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(total_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
-    ArenaBinds* arena_binds = non_sparse_arenas ? nullptr : BindsForArena(arena);
+    // Not a cached ArenaBinds*: BindsForArena(&other) below can grow pending_binds and
+    // reallocate it, which left a saved pointer dangling (crash in EnsureResident on Turnip).
+    const bool sparse_binds = !non_sparse_arenas;
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
     for (const auto& bind : binds) {
@@ -1999,8 +2001,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
         const u64 resource_offset = (bind.start << block_shift) - arena->cpu_addr;
         const u64 bind_size = (bind.end - bind.start) << block_shift;
-        if (arena_binds) {
-            arena_binds->binds.emplace_back(vk::SparseMemoryBind{
+        if (sparse_binds) {
+            BindsForArena(arena)->binds.emplace_back(vk::SparseMemoryBind{
                 .resourceOffset = resource_offset,
                 .size = bind_size,
                 .memory = bind.memory,
