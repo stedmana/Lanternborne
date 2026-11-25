@@ -510,6 +510,8 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
         const auto proxy = ProxySize(original, level);
         ci.extent = vk::Extent3D{proxy.width, proxy.height, 1};
         ci.mipLevels = 1;
+        entry->image.view_formats = original.backing->image.view_formats;
+        entry->image.view_format_count = original.backing->image.view_format_count;
         entry->image.Create(ci);
         tracked.insert(original.image_uid);
     }

@@ -11,6 +11,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 
+#include <array>
 #include <deque>
 #include <optional>
 #include <boost/container/small_vector.hpp>
@@ -51,7 +52,8 @@ struct UniqueImage {
         : allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
           image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)},
-          size_bytes{std::exchange(other.size_bytes, 0)} {}
+          size_bytes{std::exchange(other.size_bytes, 0)}, view_formats{other.view_formats},
+          view_format_count{std::exchange(other.view_format_count, 0)} {}
     UniqueImage& operator=(UniqueImage&& other) {
         if (this == &other) return *this;
         Destroy();
@@ -60,6 +62,8 @@ struct UniqueImage {
         allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image_ci = std::move(other.image_ci);
+        view_formats = other.view_formats;
+        view_format_count = std::exchange(other.view_format_count, 0);
         size_bytes = std::exchange(other.size_bytes, 0);
         return *this;
     }
@@ -83,6 +87,11 @@ public:
     vk::Image image{};
     vk::ImageCreateInfo image_ci{};
     vk::DeviceSize size_bytes{};
+    // bbport BB_IMAGE_FORMAT_LIST: the formats views of this image may use, chained as a
+    // VkImageFormatListCreateInfo at Create so Turnip keeps UBWC on a mutable-format image.
+    // Set before Create; empty means no list.
+    std::array<vk::Format, 12> view_formats{};
+    u32 view_format_count{};
 };
 
 struct Image {

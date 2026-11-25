@@ -8,6 +8,10 @@
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <set>
 #include <magic_enum/magic_enum.hpp>
 
 namespace VideoCore {
@@ -115,6 +119,24 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         Vulkan::LiverpoolToVK::IsFormatStencilCompatible(format)) {
         format = image.info.pixel_format;
         aspect = vk::ImageAspectFlagBits::eStencil;
+    }
+
+    // bbport BB_IMAGE_FORMAT_LIST: a view format outside the image's list would read UBWC data
+    // as the wrong format; say so once per pair.
+    if (const auto& bi = image.backing->image; bi.view_format_count != 0) {
+        const auto vf = instance.GetSupportedFormat(format, image.format_features);
+        const auto end = bi.view_formats.begin() + bi.view_format_count;
+        if (std::find(bi.view_formats.begin(), end, vf) == end) {
+            static std::mutex m;
+            static std::set<std::pair<u32, u32>> seen;
+            std::scoped_lock lock{m};
+            if (seen.emplace(u32(bi.image_ci.format), u32(vf)).second) {
+                LOG_WARNING(Render_Vulkan, "BB_IMAGE_FORMAT_LIST: view {} of image {} not in its list",
+                            vk::to_string(vf), vk::to_string(bi.image_ci.format));
+                std::printf("GPU: format list miss: view %s of image %s\n", vk::to_string(vf).c_str(),
+                            vk::to_string(bi.image_ci.format).c_str());
+            }
+        }
     }
 
     const vk::ImageViewCreateInfo image_view_ci = {

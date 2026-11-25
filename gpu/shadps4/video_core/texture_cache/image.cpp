@@ -4,7 +4,9 @@
 #include "bbport_toggles.h"
 #include <atomic>
 #include <cstdio>
+#include <algorithm>
 #include <mutex>
+#include <span>
 #include <ranges>
 #include <tuple>
 #include <unordered_map>
@@ -131,8 +133,18 @@ void UniqueImage::Destroy() {
     }
 }
 
-void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
-    this->image_ci = image_ci;
+void UniqueImage::Create(const vk::ImageCreateInfo& image_ci_in) {
+    this->image_ci = image_ci_in;
+    this->image_ci.pNext = nullptr; // a chained list below is local; the stored copy is reused
+    vk::ImageFormatListCreateInfo format_list{
+        .viewFormatCount = view_format_count,
+        .pViewFormats = view_formats.data(),
+    };
+    vk::ImageCreateInfo image_ci = image_ci_in;
+    if (view_format_count != 0) {
+        format_list.pNext = image_ci.pNext;
+        image_ci.pNext = &format_list;
+    }
     ASSERT(!image);
     // bbport: images of BB_VMA_DEDICATED_MB (4) or more get memory of their own, given back to
     // the driver when they are freed. In shared VMA blocks the texture collector's evictions left
@@ -167,6 +179,76 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+}
+
+/// bbport BB_IMAGE_FORMAT_LIST: Mesa Turnip turns UBWC (the lossless framebuffer compression of
+/// Adreno) off on every mutable-format image created without a VkImageFormatListCreateInfo,
+/// and on the A740 even with the colour-format-compatible lists only when the list is given.
+/// 1 (broad): every view the format class of the guest can name (same channels and width, any
+/// numeric type); 2 (narrow): the UNORM/SRGB pair only; 0 (default): no list.
+static u32 FormatListMode() {
+    static const u32 mode = [] {
+        const char* v = std::getenv("BB_IMAGE_FORMAT_LIST");
+        return v ? u32(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    return mode;
+}
+
+static void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth) {
+    using F = vk::Format;
+    const u32 mode = FormatListMode();
+    if (mode == 0) {
+        return;
+    }
+    std::span<const F> group;
+    const auto set = [&](std::span<const F> g) {
+        if (std::ranges::find(g, base) != g.end()) {
+            group = g;
+        }
+    };
+    static constexpr F rgba8[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb, F::eR8G8B8A8Uint,
+                                  F::eR8G8B8A8Sint, F::eR8G8B8A8Snorm};
+    static constexpr F bgra8[] = {F::eB8G8R8A8Unorm, F::eB8G8R8A8Srgb};
+    static constexpr F r8[] = {F::eR8Unorm, F::eR8Uint, F::eR8Sint, F::eR8Snorm, F::eR8Srgb};
+    static constexpr F rg8[] = {F::eR8G8Unorm, F::eR8G8Uint, F::eR8G8Sint, F::eR8G8Snorm};
+    static constexpr F r16[] = {F::eR16Unorm, F::eR16Uint, F::eR16Sint, F::eR16Snorm,
+                                F::eR16Sfloat};
+    static constexpr F rg16[] = {F::eR16G16Unorm, F::eR16G16Uint, F::eR16G16Sint, F::eR16G16Snorm,
+                                 F::eR16G16Sfloat};
+    static constexpr F rgba16[] = {F::eR16G16B16A16Unorm, F::eR16G16B16A16Uint,
+                                   F::eR16G16B16A16Sint, F::eR16G16B16A16Snorm,
+                                   F::eR16G16B16A16Sfloat};
+    static constexpr F r32[] = {F::eR32Uint, F::eR32Sint, F::eR32Sfloat};
+    static constexpr F rg32[] = {F::eR32G32Uint, F::eR32G32Sint, F::eR32G32Sfloat};
+    static constexpr F rgba32[] = {F::eR32G32B32A32Uint, F::eR32G32B32A32Sint,
+                                   F::eR32G32B32A32Sfloat};
+    static constexpr F a2b10[] = {F::eA2B10G10R10UnormPack32, F::eA2B10G10R10UintPack32,
+                                  F::eA2B10G10R10SnormPack32, F::eA2B10G10R10SintPack32};
+    static constexpr F a2r10[] = {F::eA2R10G10B10UnormPack32, F::eA2R10G10B10UintPack32,
+                                  F::eA2R10G10B10SnormPack32, F::eA2R10G10B10SintPack32};
+    static constexpr F rgba8_narrow[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb};
+    if (!is_depth) {
+        if (mode == 1) {
+            for (const auto g : {std::span<const F>(rgba8), std::span<const F>(bgra8),
+                                 std::span<const F>(r8), std::span<const F>(rg8),
+                                 std::span<const F>(r16), std::span<const F>(rg16),
+                                 std::span<const F>(rgba16), std::span<const F>(r32),
+                                 std::span<const F>(rg32), std::span<const F>(rgba32),
+                                 std::span<const F>(a2b10), std::span<const F>(a2r10)}) {
+                set(g);
+            }
+        } else {
+            set(rgba8_narrow);
+            set(bgra8);
+        }
+    }
+    if (group.empty()) {
+        image.view_formats[0] = base;
+        image.view_format_count = 1;
+        return;
+    }
+    image.view_format_count = u32(std::min(group.size(), image.view_formats.size()));
+    std::copy_n(group.begin(), image.view_format_count, image.view_formats.begin());
 }
 
 Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
@@ -252,6 +334,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing = &backing_images.emplace_back();
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
+    FillViewFormats(backing->image, supported_format, info.props.is_depth);
     backing->image.Create(image_ci);
 
     // Lantern Engine: the name is formatted only when debug utils is loaded.
