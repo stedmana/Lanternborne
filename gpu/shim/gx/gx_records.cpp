@@ -342,7 +342,7 @@ void Report() {
         std::printf("GX records: %llu draws with a record reached the rasterizer, %llu without their state (overwritten before "
                     "the draw, or none)",
                     static_cast<unsigned long long>(t.draws), static_cast<unsigned long long>(t.reasons[GxBindings::NoState]));
-        if (t.words) {
+        if (t.words || t.covered) { // compared (BB_GX_NATIVE=2) or used (=1)
             std::printf("; bindings from the record for %llu (%llu vertex-stream words kept)", static_cast<unsigned long long>(t.covered),
                         static_cast<unsigned long long>(t.kept_words));
             for (u32 r = 1; r < GxBindings::kReasons; ++r) {
