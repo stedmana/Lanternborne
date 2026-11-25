@@ -98,6 +98,7 @@ BB_DUMP_FRAMES	int	native
 BB_DUMP_GOT	int	native
 BB_DUMP_SHADERS	string	native
 BB_DUMP_TRIGGER	string	native
+BB_EARLY_UPSCALE	bool	native,shell
 BB_EARLY_Z	string	native
 BB_EFFECT_TIMING	string	native
 BB_FAILED_SHADER_DIR	string	native,shell

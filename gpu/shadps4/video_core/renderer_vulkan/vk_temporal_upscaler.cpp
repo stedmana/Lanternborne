@@ -292,6 +292,7 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    InitEarlyUpscale();
     // bbport (Lantern Engine S1-F92): native HDR mode (BB_HDR=1 BB_HDR_MODE=native, off by
     // default) needs this class's hooks: the scene color, the first UI draw, the display pass.
     if (HdrNative::Requested()) {
@@ -303,6 +304,61 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
             std::printf("HDR native: on (used while the app shows HDR10 frames)\n");
         }
     }
+}
+
+// bbport (Lantern Engine S1-F53): BB_EARLY_UPSCALE=1 (off by default; run-bionic.sh exports it only
+// when it picked the matching start-up arrangement) upscales the scene before the game's post-
+// processing, from the HDR scene color, as Lantern's early_upscale path does:
+//  - the game's own size is 1920x1080 (the launcher keeps BB_RENDER_RES unset): the live path,
+//    where the scene is drawn into reduced SceneTargets proxies and the upscaler runs at the post's
+//    start (what Lantern does at 1080p output). Nothing here changes it; this only reports it.
+//  - the game's targets are patched to the output's size (BB_RENDER_RES == BB_OUTPUT_RES, multiples
+//    of 4): early_upscale. The scene is drawn into proxies of the preset's size, the upscaler fills
+//    the game's output-size scene color before post, and the post chain, the tonemap and the UI
+//    draw at the output size (the scaled path's end-of-frame upscale, RunScaled, is not used).
+// Declined (a log line, the upscaler runs as before): FSR 3.1 frame generation (it is captured by
+// RunScaled only), providers other than FSR 3.1 and GSR 2, no upscaler, a game size that is not
+// the output's. Without the variable nothing here runs.
+void TemporalUpscaler::InitEarlyUpscale() {
+    const char* env = std::getenv("BB_EARLY_UPSCALE");
+    if (!env || env[0] != '1') {
+        return;
+    }
+    const int provider = BbSettings::Get().upscaler.load();
+    const char* name = BbSettings::UpscalerName(provider);
+    const char* frame_gen = std::getenv("BB_FRAME_GEN");
+    char why[160] = {};
+    if (!enabled) {
+        std::snprintf(why, sizeof(why), "the upscaler is off");
+    } else if (provider != BbSettings::UpscalerFsr3 && provider != BbSettings::UpscalerGsr2) {
+        std::snprintf(why, sizeof(why), "%s is not supported with it (FSR 3.1 and GSR 2 are)", name);
+    } else if (frame_gen && frame_gen[0] == '1') {
+        std::snprintf(why, sizeof(why), "FSR 3.1 frame generation (BB_FRAME_GEN) needs the end-of-frame upscale");
+    } else if (scaled_session && (render_width != target_width || render_height != target_height)) {
+        std::snprintf(why, sizeof(why), "the game is patched to %ux%u, not the output's %ux%u", render_width,
+                      render_height, target_width, target_height);
+    } else if (scaled_session && (render_width % 4 != 0 || render_height % 4 != 0)) {
+        std::snprintf(why, sizeof(why), "the output %ux%u is not a multiple of 4", render_width, render_height);
+    } else if (!scaled_session && (target_width != 1920 || target_height != 1080)) {
+        std::snprintf(why, sizeof(why), "an output of %ux%u needs the game patched to it", target_width,
+                      target_height);
+    }
+    if (why[0]) {
+        std::printf("Early upscale: declined, %s; the upscaler runs as before\n", why);
+        return;
+    }
+    if (!scaled_session) {
+        std::printf("Early upscale: on, %s on the HDR scene before post-processing (the game's targets "
+                    "stay 1920x1080, the scene is drawn at preset %d in scene proxies)\n",
+                    name, BbSettings::RenderPreset());
+        return;
+    }
+    early_upscale = true;
+    SceneResolution::Native() = {render_width, render_height};
+    scene_targets.SetSize(SceneResolution::Native());
+    std::printf("Early upscale: on, %s on the HDR scene before post-processing, game targets %ux%u "
+                "(the scene is drawn at preset %d in scene proxies)\n",
+                name, render_width, render_height, BbSettings::RenderPreset());
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -384,11 +440,11 @@ float Halton(u32 index, u32 base) {
 } // namespace
 
 bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
-    return !scaled_session && scene_targets.Reduced() && scene_targets.EligibleScene(color);
+    return (!scaled_session || early_upscale) && scene_targets.Reduced() && scene_targets.EligibleScene(color);
 }
 
 bool TemporalUpscaler::RasterScaling() const {
-    return !scaled_session && scene_targets.Reduced() && !done_this_frame;
+    return (!scaled_session || early_upscale) && scene_targets.Reduced() && !done_this_frame;
 }
 
 void TemporalUpscaler::OnDisplayPassStart() {
@@ -405,7 +461,9 @@ void TemporalUpscaler::OnDisplayPassStart() {
     if (!finish_without_ui || !Scaled() || ui_phase || !ldr_target || !camera_motion.Ready()) {
         return;
     }
-    if (Active() && !failed) {
+    // Lantern Engine (S1-F53): with BB_EARLY_UPSCALE the scene was upscaled before post already;
+    // the finished frame is output-size and only copied (RunUiOnly).
+    if (Active() && !failed && !early_upscale) {
         RunScaled();
     }
     if (!ui_phase) {
@@ -476,14 +534,33 @@ bool TemporalUpscaler::OnFrameStart() {
     if (applied_upscaler != upscaler) fsr4_failed = gsr2_failed = false; // retry after a menu change
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
-    if (!scaled_session) {
-        scene_targets.SetSize(SceneResolution::ForPreset(active ? preset : 0,
-                                                        {target_width, target_height}));
-        render_width = scene_targets.Size().width;
-        render_height = scene_targets.Size().height;
+    // Lantern Engine (S1-F53): with BB_EARLY_UPSCALE the game's targets are the output's size
+    // (SceneResolution::Native()) and the scene proxies follow the preset below it. If the game
+    // does not render at that size (the patch did not take), nothing is reduced: no proxy would
+    // match the game's targets.
+    bool game_native = true;
+    if (early_upscale) {
+        const auto game_size = camera_motion.RenderSize();
+        const auto native = SceneResolution::Native();
+        game_native = game_size[0] == 0 || (game_size[0] == native.width && game_size[1] == native.height);
+        static bool told = false;
+        if (!game_native && preset != 0 && !told) {
+            told = true;
+            std::printf("Early upscale: the game renders %ux%u, not %ux%u: the scene stays native\n",
+                        game_size[0], game_size[1], native.width, native.height);
+        }
     }
-    BbSettings::Get().active_render_width = Scaled() ? render_width : scene_targets.Size().width;
-    BbSettings::Get().active_render_height = Scaled() ? render_height : scene_targets.Size().height;
+    if (!scaled_session || early_upscale) {
+        scene_targets.SetSize(SceneResolution::ForPreset(active && game_native ? preset : 0,
+                                                        {target_width, target_height}));
+        if (!early_upscale) {
+            render_width = scene_targets.Size().width;
+            render_height = scene_targets.Size().height;
+        }
+    }
+    const bool render_is_scene = Scaled() && !early_upscale;
+    BbSettings::Get().active_render_width = render_is_scene ? render_width : scene_targets.Size().width;
+    BbSettings::Get().active_render_height = render_is_scene ? render_height : scene_targets.Size().height;
     if (changed || !dispatched_last_frame) reset = true;
     if (changed) jitter_index = 0;
     applied_preset = preset;
@@ -524,8 +601,8 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
-    const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
-        : Motion::JitterPhases(scene_targets.Size().width, 1920);
+    const u32 phases = render_is_scene ? Motion::JitterPhases(render_width, target_width)
+        : Motion::JitterPhases(scene_targets.Size().width, SceneResolution::Native().width);
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
     return changed;
@@ -581,7 +658,8 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
 }
 
 void TemporalUpscaler::UpscaleOnDispatch(u64 cs_hash) {
-    if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
+    // Lantern Engine (S1-F53): the early path upscales here too (the game's targets are the output's).
+    if (cs_hash != trigger_hash || done_this_frame || failed || (Scaled() && !early_upscale)) {
         return;
     }
     done_this_frame = true;
@@ -1132,7 +1210,7 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         return;
     }
     if (!EnsureResources(w, h, Scaled() ? target_width : ow,
-                         Scaled() ? target_height : oh, !Scaled())) {
+                         Scaled() ? target_height : oh, !Scaled() || early_upscale)) {
         failed = true;
         return;
     }
@@ -1695,7 +1773,9 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
          image.info.pixel_format == vk::Format::eR8G8B8A8Srgb) &&
         RenderTarget(image.info.size.width, image.info.size.height) &&
         !FrameCapture::IsDisplayBuffer(image.info.guest_address);
-    const bool temporal_ready = Active() && !failed;
+    // Lantern Engine (S1-F53): with BB_EARLY_UPSCALE the frame is upscaled already: the UI image
+    // only gets a copy of the finished, output-size frame (never RunScaled).
+    const bool temporal_ready = Active() && !failed && !early_upscale;
     const auto background = UiComposition::Choose(
         Scaled(), ui_draw, camera_motion.Ready() && ldr_target == color, temporal_ready);
     if (background != UiComposition::Background::None) {
@@ -1981,7 +2061,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         barrier.newLayout = vk::ImageLayout::eGeneral;
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     });
-    reset = true; // returning to 3D must not reuse history from before a menu/loading screen
+    // Lantern Engine (S1-F53): with BB_EARLY_UPSCALE every frame with UI comes here, after the
+    // scene's upscale this frame: that one's history stays.
+    if (!early_upscale || !dispatched_last_frame) {
+        reset = true; // returning to 3D must not reuse history from before a menu/loading screen
+    }
     done_this_frame = ui_phase = true;
     ui_color = color_id;
     ui_depth = depth_id;

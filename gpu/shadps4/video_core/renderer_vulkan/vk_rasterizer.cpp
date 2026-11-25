@@ -4940,7 +4940,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
-        target_scale = {float(size.width) / 1920.0f, float(size.height) / 1080.0f};
+        // Lantern Engine (S1-F53): the game's own target size (1920x1080 unless BB_EARLY_UPSCALE).
+        const auto native = SceneResolution::Native();
+        target_scale = {float(size.width) / float(native.width), float(size.height) / float(native.height)};
         ui_placement = {};
     }
     if (FrameCapture::Active()) {

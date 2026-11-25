@@ -10,6 +10,14 @@ struct Size {
     uint32_t width = 1920, height = 1080;
     bool operator==(const Size&) const = default;
 };
+/// Lantern Engine (S1-F53): the size of the game's own targets, which every scene proxy is
+/// measured against. 1920x1080 as the game allocates them; with BB_EARLY_UPSCALE the game is
+/// patched to the output's size and the upscaler sets it once at start (before any SceneTargets
+/// use), so it does not change while the game runs.
+inline Size& Native() {
+    static Size native{};
+    return native;
+}
 /// Lantern Engine: `scale` is output / render, any ratio from 1 to 4 (Potato is 4).
 inline Size ForScale(double scale, Size output = {}) {
     // Multiples of 4: even for half-resolution effects, and the game pads its targets to 4 (an

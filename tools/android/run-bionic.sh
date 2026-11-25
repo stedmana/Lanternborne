@@ -102,10 +102,47 @@ scene_w=$(( (output_w * 10 + scale10) / (2 * scale10) * 2 )); scene_h=$(( (outpu
 [ "$scene_w" -ge 2 ] || scene_w=2
 [ "$scene_h" -ge 2 ] || scene_h=2
 render=${scene_w}x${scene_h}
+# BB_EARLY_UPSCALE=1 (bionic-local.sh; off by default; Lantern Engine S1-F53, early_upscale): the upscaler runs
+# on the HDR scene BEFORE the game's post-processing (bloom, DoF, tonemap, vignette), not on the finished frame,
+# so those passes run at the OUTPUT size on the upscaled scene. That is the quality-correct order (FSR 3.1 /
+# GSR 2 want the scene before tone mapping) but it costs more GPU than the default, where the whole game
+# (post included) is patched to the preset's small size. Two arrangements, as Lantern's:
+#  - 1920x1080 output: the game keeps its own 1920x1080 targets (no scene patch, no BB_RENDER_RES) and the
+#    scene is drawn at the preset's size into scene proxies; the upscaler fills the game's scene color before
+#    post (what Lantern does at 1080p; the preset stays live-changeable in the menu).
+#  - another output (a multiple of 4 each way): the game is patched to the OUTPUT's size (BB_RENDER_RES =
+#    BB_OUTPUT_RES) and the scene proxies follow the preset below it; heaps as for a scene of the output's size.
+# Declined, with a line here (the game runs as without it): no upscaler, no preset reduction (preset 0 or the
+# upscaler off), FSR 3.1 frame generation (it works on the end-of-frame path only), an output not a multiple of 4.
+# The renderer (vk_temporal_upscaler.cpp, InitEarlyUpscale) logs "Early upscale: ..." and declines too.
+early_requested=0
+case ${BB_EARLY_UPSCALE:-0} in 1) early_requested=1 ;; esac
+unset BB_EARLY_UPSCALE
+if [ "$early_requested" = 1 ]; then
+    early_why=
+    if [ "$upscaler" = off ]; then early_why="the upscaler is off"
+    elif [ "$scale10" = 10 ]; then early_why="preset $preset renders at the output's size, nothing to upscale"
+    elif [ "$(setting frame_generation)" = 1 ] && [ "$upscaler" = fsr3 ] || [ "${BB_FRAME_GEN:-0}" = 1 ]; then
+        early_why="FSR 3.1 frame generation needs the end-of-frame upscale"
+    elif [ "$output" != 1920x1080 ] && { [ $((output_w % 4)) != 0 ] || [ $((output_h % 4)) != 0 ]; }; then
+        early_why="the output $output is not a multiple of 4"
+    fi
+    if [ -n "$early_why" ]; then
+        echo "Early upscale: declined, $early_why"
+    else
+        if [ "$output" = 1920x1080 ]; then
+            scene_w=1920; scene_h=1080
+        else
+            scene_w=$output_w; scene_h=$output_h
+        fi
+        render=${scene_w}x${scene_h}
+        export BB_EARLY_UPSCALE=1
+    fi
+fi
 # A scene of the game's own 1920x1080 (1080p Native, or 1080p without the upscaler) needs no resolution
 # patch and no BB_RENDER_RES: the renderer then takes the game's targets as they are (with
 # BB_RENDER_RES it tells the scene from the 1920x1080 UI by its size).
-if [ "$render" = 1920x1080 ]; then render=; preset=0; fi
+if [ "$render" = 1920x1080 ]; then render=; [ "${BB_EARLY_UPSCALE:-}" = 1 ] || preset=0; fi
 # A scene larger than 1080p (pixels) needs the larger graphics heaps (the patch's own 'above 1080p') and
 # direct memory (the PC build uses 9152 MB; 5056 is enough up to 1080p): that is most of the phone's RAM.
 dmem_mb=5056; big_scene=0
