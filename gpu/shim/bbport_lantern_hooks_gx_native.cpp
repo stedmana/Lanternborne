@@ -386,7 +386,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const bool want_ring = ring == '1' || ring == '2';
     const bool want_trace = Switch("BB_GX_TRACE") == '1';
     const bool want_textures = Switch("BB_GX_TEXTURES") == '1';
-    const char records = Switch("BB_GX_RECORDS");
+    const char native = Switch("BB_GX_NATIVE");
+    // BB_GX_NATIVE=2 compares the record's bindings, so it needs the records (built, not compared, unless BB_GX_RECORDS=2).
+    const char records = Switch("BB_GX_RECORDS", native == '2' ? '1' : '0');
     const bool want_records = records == '1' || records == '2';
     // (GX records need the object table, and GX's methods and the Gnm draw writers.)
     const bool want_objects = want_textures || want_records || Switch("BB_GX_OBJECTS") == '1';
@@ -404,13 +406,15 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* stage5 = "off";
     if (want_records) {
         if (std::strcmp(methods, "on") != 0 || std::strcmp(writers, "on") != 0) stage5 = "off (needs all of GX's methods and Gnm draw writers)";
-        else stage5 = BbEngine::GxRecords::Start(image_base, records - '0') ? (records == '2' ? "on, compared with the registers" : "on")
-                                                                          : "off (see above)";
+        else stage5 = BbEngine::GxRecords::Start(image_base, records - '0', native == '2' ? 2 : 0)
+                          ? (records == '2' ? (native == '2' ? "on, compared with the registers and the walker's bindings" : "on, compared with the registers")
+                             : native == '2' ? "on, bindings compared with the walker's" : "on")
+                          : "off (see above)";
     }
     std::printf("Lantern GX: upload pool %s (ring constants: BB_RING_CONSTANTS=%c); objects (BB_GX_OBJECTS / BB_GX_TEXTURES=%c) %s; "
-                "trace (BB_GX_TRACE=%c): GX methods %s, Gnm draw writers %s; records (BB_GX_RECORDS=%c) %s%s\n",
+                "trace (BB_GX_TRACE=%c): GX methods %s, Gnm draw writers %s; records (BB_GX_RECORDS=%c, BB_GX_NATIVE=%c) %s%s\n",
                 pool, want_ring ? ring : '0', want_textures && objects_on ? '1' : '0', objects, want_trace ? '1' : '0', methods,
-                writers, want_records ? records : '0', stage5,
+                writers, want_records ? records : '0', native, stage5,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternGx

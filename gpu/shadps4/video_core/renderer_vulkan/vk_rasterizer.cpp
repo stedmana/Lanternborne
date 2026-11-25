@@ -1937,9 +1937,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    // bbport (Lantern Engine GX records, BB_GX_RECORDS=2): the draw's record against the registers.
-    if (gx_record && BbEngine::GxRecords::Compared()) [[unlikely]] {
-        GxApply::Compare(liverpool->regs, gx_record, is_indexed);
+    // bbport (Lantern Engine GX records, BB_GX_RECORDS=2, BB_GX_NATIVE=2): the draw's record against the registers
+    // and the bindings the walker made.
+    if (gx_record && (BbEngine::GxRecords::Compared() || BbEngine::GxRecords::BindingsCompared())) [[unlikely]] {
+        GxApply::Compare(liverpool->regs, pipeline, gx_record, is_indexed);
     }
     // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
     // slots (Liverpool checked the draw just before, on this thread).

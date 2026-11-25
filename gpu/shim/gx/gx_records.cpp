@@ -62,7 +62,7 @@ struct Payload {
 Slot* g_slots = nullptr;
 Payload* g_pool = nullptr;
 std::atomic<u64> g_next{0};
-std::atomic<bool> g_on{false}, g_compared{false};
+std::atomic<bool> g_on{false}, g_compared{false}, g_bindings_compared{false};
 u64 g_image = 0;
 
 struct Current {
@@ -353,7 +353,7 @@ void Report() {
         std::printf("; render state from the record for %llu, %llu without it\n", static_cast<unsigned long long>(t.render),
                     static_cast<unsigned long long>(t.no_render));
     }
-    if (g_compared.load(std::memory_order_relaxed) || t.words || t.registers || t.targets) {
+    if (g_compared.load(std::memory_order_relaxed) || g_bindings_compared.load(std::memory_order_relaxed) || t.words || t.registers || t.targets) {
         std::printf("GX records: compared %llu binding words (%llu differ), %llu registers (%llu differ), %llu targets (%llu differ)\n",
                     static_cast<unsigned long long>(t.words), static_cast<unsigned long long>(t.words_differ),
                     static_cast<unsigned long long>(t.registers), static_cast<unsigned long long>(t.registers_differ),
@@ -373,7 +373,7 @@ bool LogDifference() {
 }
 } // namespace
 
-bool Start(std::uint64_t image, int mode) {
+bool Start(std::uint64_t image, int mode, int native) {
     if (g_on.load(std::memory_order_relaxed) || (mode != 1 && mode != 2)) return false;
     if (!GxObjects::On()) {
         std::printf("GX records off: they need the object table (BB_GX_OBJECTS)\n");
@@ -389,6 +389,7 @@ bool Start(std::uint64_t image, int mode) {
         return false;
     }
     g_compared.store(mode == 2, std::memory_order_relaxed);
+    g_bindings_compared.store(native == 2, std::memory_order_relaxed);
     g_on.store(true, std::memory_order_release);
     return true;
 }
@@ -399,6 +400,14 @@ bool On() {
 
 bool Compared() {
     return g_compared.load(std::memory_order_relaxed);
+}
+
+bool BindingsCompared() {
+    return g_bindings_compared.load(std::memory_order_relaxed);
+}
+
+void NoteBound(std::uint64_t state) {
+    g_bound = state;
 }
 
 void OnDraw(std::uint64_t context, std::uint64_t pending, std::uint32_t count) {

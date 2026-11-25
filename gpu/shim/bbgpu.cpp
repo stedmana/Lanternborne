@@ -7,6 +7,7 @@
 #include "bbport_engine_fixes.h"
 #include "bbport_lantern_hooks.h"
 #include "bbport_lantern_hooks_gx_native.h"
+#include "bbport_lantern_hooks_gx5.h"
 #include "bbport_lantern_hooks_input.h"
 #include "bbport_lantern_hooks_engine.h"
 #include "bbport_lantern_hooks_visual.h"
@@ -391,6 +392,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbEngineFixes::PatchImage(image, size);
     BbLanternHooks::PatchImage(image, size);
     BbLanternGx::PatchImage(image, size);
+    BbLanternGx5::PatchImage(image, size);
     BbInputHooks::PatchImage(image, size);
     BbLanternEngineHooks::PatchImage(image, size);
     BbLanternVisual::PatchImage(image, size);

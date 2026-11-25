@@ -19,15 +19,21 @@ namespace BbEngine::GxRecords {
 enum Writer : std::uint8_t { WriterAuto, WriterIndex, WriterIndexOffset, kWriters };
 
 /// BB_GX_RECORDS: 0 off, 1 records built and taken (counted), 2 also compared with the registers (render state,
-/// targets, index base).
+/// targets, index base). BB_GX_NATIVE (`native`): 2 also compares the bindings the record holds (the flattened user
+/// data and the vertex streams' V#s) with the ones the walker made.
 /// Before the hooks (`image`: the guest image's base). False when the records stay off.
-bool Start(std::uint64_t image, int mode);
+bool Start(std::uint64_t image, int mode, int native);
 bool On();
 bool Compared();
+/// BB_GX_NATIVE=2: the bindings are compared.
+bool BindingsCompared();
 
 /// At the entry of GX's four draw methods (Draw, DrawIndexed, DrawInstanced, DrawIndexedInstanced): the context,
 /// its pending state and the draw's count (a direct draw's, edx).
 void OnDraw(std::uint64_t context, std::uint64_t pending, std::uint32_t count);
+/// At the entry of GX's bind (0x26bc320, rdi: its bind state): where the spill words, the shared block and the vertex
+/// table of the draw being made are (the record reads them with the draw's other state).
+void NoteBound(std::uint64_t state);
 /// In a Gnm draw writer, where the packet goes (`record_address`), with its index count.
 void Stamp(std::uint64_t record_address, std::uint32_t count, Writer writer);
 /// The command processor at a draw packet (`address`: its guest address, `writer`: its opcode's, `count`: its index

@@ -4,14 +4,24 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
 
 #include "gx/gx_bindings.h"
 #include "gx/gx_records.h"
+#include "shader_recompiler/info.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 
 namespace Vulkan::GxApply {
 namespace {
 namespace Gx = BbEngine::GxBindings;
+using Shader::Native::TablePlan;
+
+static_assert(sizeof(Gx::Entry) == sizeof(TablePlan::Entry), "GxBindings::Entry is the table plan's entry");
+
+constexpr Shader::SwStage kStages[Gx::kStages] = {Shader::SwStage::Vertex, Shader::SwStage::Fragment};
 
 /// Whether the registers' layout is the one GX's flushes write (Lantern's check of the same offsets): else the record's
 /// render state is not compared.
@@ -31,40 +41,156 @@ bool RegisterLayoutMatches(const AmdGpu::Regs& regs) {
     }
     return same;
 }
+
+/// Where each word of a shader's flattened user data comes from in a record: per GX shader object and shader program.
+struct FillOp {
+    u16 flat;
+    u8 dynamic;
+    Gx::Fill fill;
+    u32 offset;
+};
+struct FillPlan {
+    const Shader::Info* info = nullptr;
+    u64 shader = 0;
+    u64 inputs_hash = 0;
+    u32 size = 0;
+    std::vector<FillOp> ops;
+    Gx::Reason reason = Gx::Covered;
+};
+
+/// The record's bindings for the stages' flattened user data, against the walker's (what the draw's stages hold now).
+/// Returns the first reason a stage's bindings are not covered, Covered when all are.
+Gx::Reason CompareStages(const Gx::State& state, const GraphicsPipeline* pipeline) {
+    thread_local std::unordered_map<u64, FillPlan> plans;
+    thread_local std::vector<Gx::Fill> fills;
+    thread_local std::vector<u32> scratch;
+    Gx::Reason bindings = Gx::Covered;
+    for (u32 s = 0; s < Gx::kStages; ++s) {
+        const Shader::Info* info = pipeline->GetStages()[u32(kStages[s])];
+        if (!info) {
+            continue;
+        }
+        const Gx::Stage& stage = state.stages[s];
+        const std::vector<u32>& flat = info->flattened_ud_buf;
+        const TablePlan& table_plan = info->table_plan;
+        const u32 size = u32(flat.size());
+        if (plans.size() > 8192) {
+            plans.clear();
+        }
+        FillPlan& plan = plans[reinterpret_cast<u64>(info) * 0x9E3779B97F4A7C15ull ^ stage.shader];
+        if (plan.info != info || plan.shader != stage.shader || plan.inputs_hash != stage.inputs_hash ||
+            plan.size != size) {
+            plan.info = info;
+            plan.shader = stage.shader;
+            plan.inputs_hash = stage.inputs_hash;
+            plan.size = size;
+            plan.ops.clear();
+            fills.assign(size, Gx::Fill{});
+            const Gx::Plan entries{reinterpret_cast<const Gx::Entry*>(table_plan.entries.data()),
+                                   u32(table_plan.entries.size()), table_plan.valid};
+            plan.reason = size > 0xffff ? Gx::Outside : Gx::Prepare(stage, entries, size, fills.data());
+            for (u32 f = 0; f < size && plan.reason == Gx::Covered; ++f) {
+                if (fills[f].from == Gx::FromNone) {
+                    continue;
+                }
+                const bool table = f >= TablePlan::FirstFlat;
+                const TablePlan::Entry* entry = table ? &table_plan.entries[f - TablePlan::FirstFlat] : nullptr;
+                plan.ops.push_back({u16(f), u8(entry && entry->expr_len), fills[f], entry ? entry->offset : 0});
+            }
+        }
+        Gx::Reason reason = state.reason != Gx::Covered ? static_cast<Gx::Reason>(state.reason) : plan.reason;
+        // The record's words go into a copy: the draw keeps the walker's.
+        scratch.assign(flat.begin(), flat.end());
+        u32* out = scratch.data();
+        for (const FillOp& op : plan.ops) {
+            if (reason != Gx::Covered) {
+                break;
+            }
+            const u32 offset = op.dynamic ? table_plan.Offset(table_plan.entries[op.flat - TablePlan::FirstFlat], out) : op.offset;
+            reason = Gx::Value(state, s, op.fill, offset, out[op.flat]);
+        }
+        if (reason != Gx::Covered) {
+            bindings = bindings == Gx::Covered ? reason : bindings;
+            continue;
+        }
+        for (const FillOp& op : plan.ops) {
+            BbEngine::GxRecords::NoteWord(s, op.flat, out[op.flat], flat[op.flat], info->pgm_hash);
+        }
+    }
+    return bindings;
+}
+
+/// The vertex streams' V#s the record holds against what the rasterizer reads from the tables for the fetch shader.
+void CompareVertexStreams(const Gx::State& state, const GraphicsPipeline* pipeline) {
+    const auto& fetch = pipeline->GetFetchShader();
+    if (!fetch) {
+        return;
+    }
+    const Shader::Info& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+    for (const auto& attrib : fetch->attributes) {
+        u32 words[4];
+        if (!Gx::VertexWords(state, attrib.dword_offset, words)) {
+            continue;
+        }
+        AmdGpu::Buffer ours{};
+        std::memcpy(&ours, words, sizeof words);
+        ours.base_address += attrib.inst_offset;
+        if (attrib.data_format) {
+            ours.data_format = attrib.data_format;
+            ours.num_format = attrib.num_format;
+        }
+        const AmdGpu::Buffer old = attrib.GetSharp(vs);
+        for (u32 w = 0; w < 4; ++w) {
+            BbEngine::GxRecords::NoteWord(2, attrib.dword_offset + w, reinterpret_cast<const u32*>(&ours)[w],
+                                          reinterpret_cast<const u32*>(&old)[w], vs.pgm_hash);
+        }
+    }
+}
 } // namespace
 
-void Compare(const AmdGpu::Regs& regs, u64 gx_record, bool is_indexed) {
+void Compare(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u64 gx_record, bool is_indexed) {
     static const bool layout = RegisterLayoutMatches(regs);
-    const Gx::State* state = BbEngine::GxRecords::Taken(gx_record);
-    if (!state) {
+    const Gx::State* taken = BbEngine::GxRecords::Taken(gx_record);
+    // The record is copied out of its pool slot (a later draw may reuse it while it is read); Intact tells whether it
+    // held meanwhile, and a record that did not is not compared.
+    thread_local Gx::State copy;
+    if (taken) {
+        std::memcpy(&copy, taken, sizeof copy);
+    }
+    if (!taken || !BbEngine::GxRecords::Intact()) {
         BbEngine::GxRecords::NoteDraw(Gx::NoState, 0, false);
         return;
     }
-    // The record is copied out of its pool slot (a later draw may reuse it); Intact tells whether it held meanwhile.
-    const Gx::Render render = state->render;
-    if (!BbEngine::GxRecords::Intact()) {
-        BbEngine::GxRecords::NoteDraw(Gx::NoState, 0, false);
-        return;
-    }
-    if (render.index_known && is_indexed) {
-        BbEngine::GxRecords::NoteTarget(-2, render.index_base, regs.index_base_address.Address());
-    }
-    if (layout) {
-        std::array<Gx::Register, Gx::kMaxRegisters> list;
-        const u32 count = Gx::Registers(render, list.data());
-        for (u32 i = 0; i < count; ++i) {
-            BbEngine::GxRecords::NoteRegister(list[i].index, list[i].value,
-                                              regs.reg_array[AmdGpu::Regs::ContextRegWordOffset + list[i].index]);
+    const Gx::State& state = copy;
+    const Gx::Render& render = state.render;
+    Gx::Reason bindings = Gx::Covered;
+    if (BbEngine::GxRecords::BindingsCompared()) {
+        bindings = CompareStages(state, pipeline);
+        if (bindings == Gx::Covered) {
+            CompareVertexStreams(state, pipeline);
         }
     }
-    for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS && i < 8; ++i) {
-        if (render.color[i]) {
-            BbEngine::GxRecords::NoteTarget(int(i), render.color[i], regs.color_buffers[i].Address());
+    if (BbEngine::GxRecords::Compared()) {
+        if (render.index_known && is_indexed) {
+            BbEngine::GxRecords::NoteTarget(-2, render.index_base, regs.index_base_address.Address());
+        }
+        if (layout) {
+            std::array<Gx::Register, Gx::kMaxRegisters> list;
+            const u32 count = Gx::Registers(render, list.data());
+            for (u32 i = 0; i < count; ++i) {
+                BbEngine::GxRecords::NoteRegister(list[i].index, list[i].value,
+                                                  regs.reg_array[AmdGpu::Regs::ContextRegWordOffset + list[i].index]);
+            }
+        }
+        for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS && i < 8; ++i) {
+            if (render.color[i]) {
+                BbEngine::GxRecords::NoteTarget(int(i), render.color[i], regs.color_buffers[i].Address());
+            }
+        }
+        if (render.depth) {
+            BbEngine::GxRecords::NoteTarget(-1, render.depth, regs.depth_buffer.DepthAddress());
         }
     }
-    if (render.depth) {
-        BbEngine::GxRecords::NoteTarget(-1, render.depth, regs.depth_buffer.DepthAddress());
-    }
-    BbEngine::GxRecords::NoteDraw(Gx::Covered, 0, layout);
+    BbEngine::GxRecords::NoteDraw(bindings, 0, layout);
 }
 } // namespace Vulkan::GxApply

@@ -217,6 +217,7 @@ BB_GUEST_PROBE_MPROTECT	bool	native
 BB_GUEST_VRAM	bool	native
 BB_GUEST_WHOLE_CHUNKS	bool	native
 BB_GX_COMMAND_HEAP	string	shell
+BB_GX_NATIVE	string	native
 BB_GX_OBJECTS	string	native
 BB_GX_QUERY_FAIL	int	native
 BB_GX_QUERY_GUARD	bool	native
