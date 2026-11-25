@@ -33,6 +33,7 @@
 #include "shader_recompiler/native/capture.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
+#include "gx/gx_records.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_file.h"
 #include "video_core/cache_storage.h"
@@ -1123,7 +1124,30 @@ void NoteDrawTarget(const AmdGpu::Regs& regs) {
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
-                                                           bool indirect) {
+                                                           bool indirect, u64 gx_record) {
+    if (!gx_record || !(BbEngine::GxRecords::PipelinesUsed() || BbEngine::GxRecords::PipelinesCompared())) [[likely]] {
+        return SelectGraphicsPipeline(params, prepared, indirect);
+    }
+    // bbport (Lantern Engine GX records, BB_GX_DRAWS): a record seen before gives its pipeline at once, without the
+    // registers' key and the shaders' specialization; a new one goes the registers' way and is remembered.
+    // BB_GX_DRAWS=2 always goes the registers' way and counts a record that would have chosen another pipeline.
+    gx_pipelines.ClearUnfilled();
+    if (BbEngine::GxRecords::PipelinesUsed()) {
+        if (const auto* pipeline = gx_pipelines.Route(liverpool->regs, gx_record,
+                                                      BbEngine::GxRecords::BindingsUsed())) {
+            used_prepared = nullptr;
+            NoteDrawTarget(liverpool->regs);
+            return SkipUncompiled(pipeline, indirect) ? nullptr : pipeline;
+        }
+    }
+    const GraphicsPipeline* pipeline = SelectGraphicsPipeline(params, prepared, indirect);
+    gx_pipelines.Note(liverpool->regs, gx_record, pipeline, BbEngine::GxRecords::PipelinesCompared());
+    return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(const DrawIndirectParams params,
+                                                              const PreparedDraw* prepared,
+                                                              bool indirect) {
     used_prepared = nullptr;
     NoteDrawTarget(liverpool->regs);
     if (prepared) {
@@ -1841,6 +1865,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         }
     }
     if (module_related_pipelines.contains(module)) {
+        gx_pipelines.Clear(); // bbport (BB_GX_DRAWS): pipelines are erased below
         auto& pipeline_keys = module_related_pipelines[module];
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {

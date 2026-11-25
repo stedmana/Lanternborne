@@ -29,9 +29,15 @@
 //   here too (guest_cpu_host_function gives a guest-callable address, and a host function may call the original
 //   through guest_cpu_call), but a slot needs no data write, also sees direct calls of a destructor, and keeps every
 //   hook of the part in the catalog. With the method slots the objects bound at each draw are checked against the table.
+// - Records (Lantern gx_records.cpp, BB_GX_RECORDS=1 or 2; stage 5): no sites of their own. The draw methods' slots (the
+//   four draws among the nine) read the pending state at the draw's entry (OnDraw), the Gnm writers' slots (Stamp)
+//   capture the record for the packet they are about to write: its descriptors, constant buffers at their current
+//   address and render state (gx/gx_records.cpp). liverpool.cpp takes it at the draw packet, the rasterizer compares it
+//   with the registers (BB_GX_RECORDS=2). Needs the object table and both slot sets, which it asks for.
 #include "bbport_lantern_hooks_gx_native.h"
 #include "bbport_hook_sites.h"
 #include "gx/gx_objects.h"
+#include "gx/gx_records.h"
 #include "gx/gx_trace.h"
 #include "../../src/guest_cpu.h"
 
@@ -110,6 +116,11 @@ constexpr std::array<u8, 14> CommitEntry = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 
 /// At a method's entry: rdi the context, rsi its pending state, edx the count of a direct draw.
 template <int M> std::uint32_t OnEntry(void*, GuestRegsEx* r) {
     BbEngine::GxTrace::OnMethod(M, r->gpr[GUEST_RDI], r->gpr[GUEST_RSI], static_cast<std::uint32_t>(r->gpr[GUEST_RDX]));
+    if constexpr (M >= BbEngine::GxTrace::Draw && M <= BbEngine::GxTrace::DrawIndexedInstanced) {
+        if (BbEngine::GxRecords::On()) {
+            BbEngine::GxRecords::OnDraw(r->gpr[GUEST_RDI], r->gpr[GUEST_RSI], static_cast<std::uint32_t>(r->gpr[GUEST_RDX]));
+        }
+    }
     return GUEST_HOOK_CONTINUE;
 }
 template <int... M> constexpr std::array<GuestHookEx, kMethods> Callbacks(std::integer_sequence<int, M...>) {
@@ -173,8 +184,13 @@ constexpr Writer Writers[3] = {
     {0x1074420, 0x107445e, DrawIndexOffsetCode.data(), DrawIndexOffsetCode.size()},
 };
 
-std::uint32_t OnPacket(void*, GuestRegsEx* r) {
+/// `W`: the writer's index in Writers (BbEngine::GxRecords::Writer).
+template <int W> std::uint32_t OnPacket(void*, GuestRegsEx* r) {
     BbEngine::GxTrace::Stamp(r->gpr[GUEST_RAX], static_cast<std::uint32_t>(r->gpr[GUEST_R14]));
+    if (BbEngine::GxRecords::On()) {
+        BbEngine::GxRecords::Stamp(r->gpr[GUEST_RAX], static_cast<std::uint32_t>(r->gpr[GUEST_R14]),
+                                   static_cast<BbEngine::GxRecords::Writer>(W));
+    }
     return GUEST_HOOK_CONTINUE;
 }
 
@@ -189,8 +205,9 @@ const char* Install(int& no_slot) {
             return "inactive (no hook slot)";
         }
     }
+    constexpr GuestHookEx callbacks[3] = {OnPacket<0>, OnPacket<1>, OnPacket<2>};
     int set = 0;
-    for (const Writer& w : Writers) set += BbHookSites::Slot(image_base + w.site, image_base, 3, OnPacket, nullptr) ? 1 : 0;
+    for (int i = 0; i < 3; ++i) set += BbHookSites::Slot(image_base + Writers[i].site, image_base, 3, callbacks[i], nullptr) ? 1 : 0;
     return set == 3 ? "on" : set ? "partly installed" : "not installed";
 }
 } // namespace GnmDraws
@@ -369,7 +386,15 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const bool want_ring = ring == '1' || ring == '2';
     const bool want_trace = Switch("BB_GX_TRACE") == '1';
     const bool want_textures = Switch("BB_GX_TEXTURES") == '1';
-    const bool want_objects = want_textures || Switch("BB_GX_OBJECTS") == '1';
+    const char native = Switch("BB_GX_NATIVE");
+    const char draws = Switch("BB_GX_DRAWS");
+    // BB_GX_NATIVE and BB_GX_DRAWS (the bindings and the pipeline from the record, or compared) need the records: built,
+    // and compared with the registers only when BB_GX_RECORDS=2.
+    const bool wants_parts = native == '1' || native == '2' || draws == '1' || draws == '2';
+    const char records = Switch("BB_GX_RECORDS", wants_parts ? '1' : '0');
+    const bool want_records = records == '1' || records == '2';
+    // (GX records need the object table, and GX's methods and the Gnm draw writers.)
+    const bool want_objects = want_textures || want_records || Switch("BB_GX_OBJECTS") == '1';
     // (The game does not run yet: the table and the trace start after their hooks are set, before any can fire.)
     const char* objects = every_site || want_objects ? Objects::Install(no_slot, every_site) : "off";
     const bool objects_on = std::strcmp(objects, "on") == 0;
@@ -380,10 +405,22 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     if (want_trace) BbEngine::GxTrace::Start(image_base);
     const char* pool = every_site || want_ring || want_objects ? UploadPool::Install(no_slot) : "off";
     const char* methods = every_site || want_trace || want_objects ? Methods::Install(no_slot) : "off";
-    const char* writers = every_site || want_trace ? GnmDraws::Install(no_slot) : "off";
+    const char* writers = every_site || want_trace || want_records ? GnmDraws::Install(no_slot) : "off";
+    const char* stage5 = "off";
+    if (want_records) {
+        if (std::strcmp(methods, "on") != 0 || std::strcmp(writers, "on") != 0) stage5 = "off (needs all of GX's methods and Gnm draw writers)";
+        else {
+            BbEngine::GxRecords::Modes modes;
+            modes.records = records - '0';
+            modes.native = native == '1' || native == '2' ? native - '0' : 0;
+            modes.draws = draws == '1' || draws == '2' ? draws - '0' : 0;
+            stage5 = BbEngine::GxRecords::Start(image_base, modes) ? "on" : "off (see above)";
+        }
+    }
     std::printf("Lantern GX: upload pool %s (ring constants: BB_RING_CONSTANTS=%c); objects (BB_GX_OBJECTS / BB_GX_TEXTURES=%c) %s; "
-                "trace (BB_GX_TRACE=%c): GX methods %s, Gnm draw writers %s%s\n",
+                "trace (BB_GX_TRACE=%c): GX methods %s, Gnm draw writers %s; records (BB_GX_RECORDS=%c, BB_GX_NATIVE=%c, BB_GX_DRAWS=%c) %s%s\n",
                 pool, want_ring ? ring : '0', want_textures && objects_on ? '1' : '0', objects, want_trace ? '1' : '0', methods,
-                writers, no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
+                writers, want_records ? records : '0', native, draws, stage5,
+                no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternGx

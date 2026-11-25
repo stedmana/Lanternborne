@@ -99,6 +99,13 @@ void NoteWiden(WidenResult result);
 void NoteImage(std::uint64_t address, std::uint32_t bytes, std::uint64_t uid, std::uint32_t width, std::uint32_t height,
                std::uint32_t format);
 
+/// bbport (GX records): moves when an object's address is made again (a creator at an address that held an object, a
+/// state object learnt with another description).
+std::uint64_t Epoch();
+/// A buffer object's version: moves when GX makes, updates (TouchBuffer, from the buffer-update hooks) or releases it.
+std::uint32_t BufferVersion(std::uint64_t object);
+void TouchBuffer(std::uint64_t object);
+
 /// The hook at the upload pool's entry (0x26a9b50): the arena GX renames constant buffers and Map writes into.
 void NoteUploadArena(std::uint64_t base, std::uint64_t bytes);
 /// The upload arena, when the pool was made (false before).

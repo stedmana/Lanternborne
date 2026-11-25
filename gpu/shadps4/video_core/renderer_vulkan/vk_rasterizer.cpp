@@ -21,6 +21,7 @@
 #include "bbport_guest_memory.h"
 #include "bbport_uma.h"
 #include "gx/gx_objects.h"
+#include "gx/gx_records.h"
 #include "gx/gx_trace.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/hash.h"
@@ -47,6 +48,7 @@
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/renderer_vulkan/vk_copy_filter.h"
 #include "video_core/renderer_vulkan/vk_gpu_labels.h"
+#include "video_core/renderer_vulkan/vk_gx_apply.h"
 #include "video_core/renderer_vulkan/vk_indirect_guard.h"
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/renderer_vulkan/vk_timestamps.h"
@@ -1905,7 +1907,7 @@ bool Rasterizer::FilterDrawPasses() const {
     return !(mode == Mode::Disable && (depth_copy || stencil_copy));
 }
 
-void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
+void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared, u64 gx_record) {
     RENDERER_TRACE;
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
@@ -1925,7 +1927,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared, false, gx_record);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         draw_prep->Count(pipeline != nullptr &&
@@ -1934,6 +1936,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (!pipeline) {
         return;
+    }
+    // bbport (Lantern Engine GX records): the draw's record against the registers (BB_GX_RECORDS=2) and the
+    // bindings the walker made (BB_GX_NATIVE=2), or the stages' bindings from it (BB_GX_NATIVE=1).
+    if (gx_record) [[unlikely]] {
+        if (const u32 unfilled = pipeline_cache.GxUnfilled();
+            unfilled || BbEngine::GxRecords::Compared() || BbEngine::GxRecords::BindingsCompared()) {
+            GxApply::Run(liverpool->regs, pipeline, gx_record, is_indexed, unfilled);
+        }
     }
     // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
     // slots (Liverpool checked the draw just before, on this thread).
