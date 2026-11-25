@@ -5,6 +5,7 @@
 // set: no hook is installed and the pad and flip calls return at once.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace BbBench {
@@ -13,4 +14,8 @@ namespace BbBench {
 void PatchImage(unsigned char* image, std::uint64_t size);
 /// The video-out thread, at every flip: the frame times of the open measuring window. A no-op when the benchmark is off.
 void OnFlip();
+enum HudStyle { HudArmed = 0, HudRec = 1, HudToast = 2, HudPlay = 3 };
+/// The overlay, every present: the benchmark's indicator line (UTF-8) and its style. False (nothing written) when the
+/// benchmark is off or has nothing to say; then the cost is one relaxed atomic load.
+bool HudLine(char* out, std::size_t size, int* style);
 } // namespace BbBench
