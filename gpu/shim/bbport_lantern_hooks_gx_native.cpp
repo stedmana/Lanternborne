@@ -186,7 +186,11 @@ constexpr Writer Writers[3] = {
 
 /// `W`: the writer's index in Writers (BbEngine::GxRecords::Writer).
 template <int W> std::uint32_t OnPacket(void*, GuestRegsEx* r) {
-    BbEngine::GxTrace::Stamp(r->gpr[GUEST_RAX], static_cast<std::uint32_t>(r->gpr[GUEST_R14]));
+    // The writers are also hooked for the records alone (BB_GX_RECORDS without BB_GX_TRACE): the trace's slot table
+    // exists only after GxTrace::Start, so stamp it only while the trace is on.
+    if (BbEngine::GxTrace::On()) {
+        BbEngine::GxTrace::Stamp(r->gpr[GUEST_RAX], static_cast<std::uint32_t>(r->gpr[GUEST_R14]));
+    }
     if (BbEngine::GxRecords::On()) {
         BbEngine::GxRecords::Stamp(r->gpr[GUEST_RAX], static_cast<std::uint32_t>(r->gpr[GUEST_R14]),
                                    static_cast<BbEngine::GxRecords::Writer>(W));
