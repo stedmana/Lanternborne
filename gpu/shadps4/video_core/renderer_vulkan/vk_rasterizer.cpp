@@ -1927,7 +1927,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared, false, gx_record);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         draw_prep->Count(pipeline != nullptr &&
@@ -1937,10 +1937,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
-    // bbport (Lantern Engine GX records, BB_GX_RECORDS=2, BB_GX_NATIVE=2): the draw's record against the registers
-    // and the bindings the walker made.
-    if (gx_record && (BbEngine::GxRecords::Compared() || BbEngine::GxRecords::BindingsCompared())) [[unlikely]] {
-        GxApply::Compare(liverpool->regs, pipeline, gx_record, is_indexed);
+    // bbport (Lantern Engine GX records): the draw's record against the registers (BB_GX_RECORDS=2) and the
+    // bindings the walker made (BB_GX_NATIVE=2), or the stages' bindings from it (BB_GX_NATIVE=1).
+    if (gx_record) [[unlikely]] {
+        if (const u32 unfilled = pipeline_cache.GxUnfilled();
+            unfilled || BbEngine::GxRecords::Compared() || BbEngine::GxRecords::BindingsCompared()) {
+            GxApply::Run(liverpool->regs, pipeline, gx_record, is_indexed, unfilled);
+        }
     }
     // bbport (Lantern Engine GX trace, BB_GX_TRACE=1): a sampled draw's resources against GX's
     // slots (Liverpool checked the draw just before, on this thread).

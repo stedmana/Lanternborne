@@ -62,7 +62,8 @@ struct Payload {
 Slot* g_slots = nullptr;
 Payload* g_pool = nullptr;
 std::atomic<u64> g_next{0};
-std::atomic<bool> g_on{false}, g_compared{false}, g_bindings_compared{false};
+std::atomic<bool> g_on{false}, g_compared{false}, g_bindings_compared{false}, g_bindings_used{false};
+std::atomic<bool> g_pipelines_used{false}, g_pipelines_compared{false};
 u64 g_image = 0;
 
 struct Current {
@@ -373,8 +374,8 @@ bool LogDifference() {
 }
 } // namespace
 
-bool Start(std::uint64_t image, int mode, int native) {
-    if (g_on.load(std::memory_order_relaxed) || (mode != 1 && mode != 2)) return false;
+bool Start(std::uint64_t image, const Modes& modes) {
+    if (g_on.load(std::memory_order_relaxed) || (modes.records != 1 && modes.records != 2)) return false;
     if (!GxObjects::On()) {
         std::printf("GX records off: they need the object table (BB_GX_OBJECTS)\n");
         return false;
@@ -388,8 +389,11 @@ bool Start(std::uint64_t image, int mode, int native) {
         std::printf("GX records off: no memory for their payloads\n");
         return false;
     }
-    g_compared.store(mode == 2, std::memory_order_relaxed);
-    g_bindings_compared.store(native == 2, std::memory_order_relaxed);
+    g_compared.store(modes.records == 2, std::memory_order_relaxed);
+    g_bindings_compared.store(modes.native == 2, std::memory_order_relaxed);
+    g_bindings_used.store(modes.native == 1, std::memory_order_relaxed);
+    g_pipelines_used.store(modes.native == 1 || modes.draws == 1, std::memory_order_relaxed);
+    g_pipelines_compared.store(modes.native != 1 && modes.draws == 2, std::memory_order_relaxed);
     g_on.store(true, std::memory_order_release);
     return true;
 }
@@ -404,6 +408,18 @@ bool Compared() {
 
 bool BindingsCompared() {
     return g_bindings_compared.load(std::memory_order_relaxed);
+}
+
+bool BindingsUsed() {
+    return g_bindings_used.load(std::memory_order_relaxed);
+}
+
+bool PipelinesUsed() {
+    return g_pipelines_used.load(std::memory_order_relaxed);
+}
+
+bool PipelinesCompared() {
+    return g_pipelines_compared.load(std::memory_order_relaxed);
 }
 
 void NoteBound(std::uint64_t state) {

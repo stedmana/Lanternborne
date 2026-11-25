@@ -21,6 +21,7 @@
 #include "shader_recompiler/specialization.h"
 #include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_gx_pipelines.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 
@@ -162,9 +163,15 @@ public:
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage, u64 expected_hash);
 
     /// `indirect`: the draw's arguments are in memory (bbport: never skipped while compiling).
+    /// `gx_record`: the key of the record GX made for the draw (bbport, BB_GX_DRAWS: vk_gx_pipelines.h), 0 for none.
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {},
                                                 const PreparedDraw* prepared = nullptr,
-                                                bool indirect = false);
+                                                bool indirect = false, u64 gx_record = 0);
+    /// bbport (BB_GX_NATIVE=1): the stages (bit 0 vertex, bit 1 pixel) whose flattened user data the last
+    /// GetGraphicsPipeline left for the draw's record to fill.
+    [[nodiscard]] u32 GxUnfilled() const noexcept {
+        return gx_pipelines.Unfilled();
+    }
 
     /// bbport: worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
@@ -199,6 +206,9 @@ public:
     /// bbport (Lantern S1-F45): motion pipelines are selected only while object motion is on
     /// (their set 1 is then bound by ObjectMotion::BindAddresses).
     void SetObjectMotionEnabled(bool enabled) {
+        if (object_motion_enabled != enabled) {
+            gx_pipelines.Clear(); // (bbport, BB_GX_DRAWS: remembered pipelines were chosen the other way)
+        }
         object_motion_enabled = enabled;
     }
 
@@ -240,6 +250,9 @@ private:
     bool SyncProgramMemory(VAddr address, u64 size);
     std::unordered_map<VAddr, std::chrono::steady_clock::time_point> program_sync_tried;
 
+    /// The registers' way of GetGraphicsPipeline (the prepared draw, else the key).
+    const GraphicsPipeline* SelectGraphicsPipeline(const DrawIndirectParams params,
+                                                   const PreparedDraw* prepared, bool indirect);
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
@@ -275,6 +288,7 @@ private:
     std::shared_mutex programs_mutex;
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
+    GxPipelines gx_pipelines; ///< bbport (BB_GX_DRAWS): the pipelines GX's records chose
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state

@@ -5,9 +5,10 @@
 // at their current address) into a record (GxBindings::State) and key it by a hash of what picks the draw's pipeline.
 // Lantern writes the record's key into the draw packet (its native Gnm writers, BB_NATIVE_CALLS); here the game's own
 // writers stay and the record waits under the packet's address (the trace's way), with the packet's kind and index
-// count as its check. The command processor takes it at the draw packet (liverpool.cpp) and, with BB_GX_RECORDS=2,
-// the rasterizer compares it with the registers (vk_gx_apply.cpp). BB_GX_RECORDS=1 builds and takes them without
-// comparing. Later steps (see gx5.md) use them: bindings (BB_GX_NATIVE) and the pipeline (BB_GX_DRAWS).
+// count as its check. The command processor takes it at the draw packet (liverpool.cpp) and the rasterizer compares it
+// with the registers (BB_GX_RECORDS=2, vk_gx_apply.cpp) or uses it: the pipeline cache looks the pipeline up by the key
+// (BB_GX_DRAWS, vk_gx_pipelines.cpp) and the stage's flattened user data are filled from the record (BB_GX_NATIVE=1) or
+// compared with the walker's (BB_GX_NATIVE=2). BB_GX_RECORDS=1 builds and takes them without comparing.
 // Not ported: the whole-draw feed (GX_WHOLE: owed registers, stage A/B from the record), see gx5.md.
 #pragma once
 #include "gx/gx_bindings.h"
@@ -18,15 +19,25 @@ namespace BbEngine::GxRecords {
 /// The draw writers' kinds: a record waits for a packet of its writer's opcode and index count.
 enum Writer : std::uint8_t { WriterAuto, WriterIndex, WriterIndexOffset, kWriters };
 
-/// BB_GX_RECORDS: 0 off, 1 records built and taken (counted), 2 also compared with the registers (render state,
-/// targets, index base). BB_GX_NATIVE (`native`): 2 also compares the bindings the record holds (the flattened user
-/// data and the vertex streams' V#s) with the ones the walker made.
+/// The modes of the parts that ride on the records (every one 0 for off):
+/// - `records` (BB_GX_RECORDS): 1 records built and taken (counted), 2 also compared with the registers (render state,
+///   targets, index base);
+/// - `native` (BB_GX_NATIVE): 1 the bindings come from the record (the walker is skipped where the record covers them; it
+///   needs the pipeline from the record, so it implies `draws` 1), 2 compared with the walker's (the flattened user data
+///   and the vertex streams' V#s);
+/// - `draws` (BB_GX_DRAWS): 1 the pipeline comes from the record (the registers' key and the shaders' specialization are
+///   skipped for a record seen before), 2 compared with the registers' choice.
+struct Modes {
+    int records = 0, native = 0, draws = 0;
+};
 /// Before the hooks (`image`: the guest image's base). False when the records stay off.
-bool Start(std::uint64_t image, int mode, int native);
+bool Start(std::uint64_t image, const Modes& modes);
 bool On();
 bool Compared();
-/// BB_GX_NATIVE=2: the bindings are compared.
 bool BindingsCompared();
+bool BindingsUsed();
+bool PipelinesUsed();
+bool PipelinesCompared();
 
 /// At the entry of GX's four draw methods (Draw, DrawIndexed, DrawInstanced, DrawIndexedInstanced): the context,
 /// its pending state and the draw's count (a direct draw's, edx).

@@ -58,20 +58,26 @@ struct FillPlan {
     Gx::Reason reason = Gx::Covered;
 };
 
-/// The record's bindings for the stages' flattened user data, against the walker's (what the draw's stages hold now).
-/// Returns the first reason a stage's bindings are not covered, Covered when all are.
-Gx::Reason CompareStages(const Gx::State& state, const GraphicsPipeline* pipeline) {
+/// The record's bindings for the stages' flattened user data. A stage in `unfilled` (BB_GX_NATIVE=1: the pipeline was
+/// restored without the walker) gets its words from the record, or the walker when the record cannot (a word with no
+/// source, an unbound slot: counted by reason). With `compare` (BB_GX_NATIVE=2) the words go into a copy and are
+/// compared with what the walker made. Returns the first reason a stage's bindings are not covered, Covered when all are.
+Gx::Reason FillStages(const Gx::State& state, const GraphicsPipeline* pipeline, u32 unfilled, bool compare) {
     thread_local std::unordered_map<u64, FillPlan> plans;
     thread_local std::vector<Gx::Fill> fills;
     thread_local std::vector<u32> scratch;
     Gx::Reason bindings = Gx::Covered;
     for (u32 s = 0; s < Gx::kStages; ++s) {
-        const Shader::Info* info = pipeline->GetStages()[u32(kStages[s])];
+        const bool fill = (unfilled >> s) & 1;
+        if (!fill && !compare) {
+            continue;
+        }
+        Shader::Info* const info = const_cast<Shader::Info*>(pipeline->GetStages()[u32(kStages[s])]);
         if (!info) {
             continue;
         }
         const Gx::Stage& stage = state.stages[s];
-        const std::vector<u32>& flat = info->flattened_ud_buf;
+        std::vector<u32>& flat = info->flattened_ud_buf;
         const TablePlan& table_plan = info->table_plan;
         const u32 size = u32(flat.size());
         if (plans.size() > 8192) {
@@ -99,9 +105,12 @@ Gx::Reason CompareStages(const Gx::State& state, const GraphicsPipeline* pipelin
             }
         }
         Gx::Reason reason = state.reason != Gx::Covered ? static_cast<Gx::Reason>(state.reason) : plan.reason;
-        // The record's words go into a copy: the draw keeps the walker's.
-        scratch.assign(flat.begin(), flat.end());
-        u32* out = scratch.data();
+        // A comparison puts the record's words in a copy: the draw keeps the walker's.
+        u32* out = flat.data();
+        if (!fill) {
+            scratch.assign(flat.begin(), flat.end());
+            out = scratch.data();
+        }
         for (const FillOp& op : plan.ops) {
             if (reason != Gx::Covered) {
                 break;
@@ -111,10 +120,15 @@ Gx::Reason CompareStages(const Gx::State& state, const GraphicsPipeline* pipelin
         }
         if (reason != Gx::Covered) {
             bindings = bindings == Gx::Covered ? reason : bindings;
+            if (fill) {
+                info->RefreshFlatBuf(); // (some words may be filled already: the walker overwrites them all)
+            }
             continue;
         }
-        for (const FillOp& op : plan.ops) {
-            BbEngine::GxRecords::NoteWord(s, op.flat, out[op.flat], flat[op.flat], info->pgm_hash);
+        if (!fill) {
+            for (const FillOp& op : plan.ops) {
+                BbEngine::GxRecords::NoteWord(s, op.flat, out[op.flat], flat[op.flat], info->pgm_hash);
+            }
         }
     }
     return bindings;
@@ -148,25 +162,30 @@ void CompareVertexStreams(const Gx::State& state, const GraphicsPipeline* pipeli
 }
 } // namespace
 
-void Compare(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u64 gx_record, bool is_indexed) {
+void Run(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u64 gx_record, bool is_indexed, u32 unfilled) {
     static const bool layout = RegisterLayoutMatches(regs);
     const Gx::State* taken = BbEngine::GxRecords::Taken(gx_record);
     // The record is copied out of its pool slot (a later draw may reuse it while it is read); Intact tells whether it
-    // held meanwhile, and a record that did not is not compared.
+    // held meanwhile, and a record that did not is not used (the stages it should have filled take the walker).
     thread_local Gx::State copy;
     if (taken) {
         std::memcpy(&copy, taken, sizeof copy);
     }
     if (!taken || !BbEngine::GxRecords::Intact()) {
+        for (u32 s = 0; s < Gx::kStages; ++s) {
+            if ((unfilled >> s) & 1) {
+                const_cast<Shader::Info*>(pipeline->GetStages()[u32(kStages[s])])->RefreshFlatBuf();
+            }
+        }
         BbEngine::GxRecords::NoteDraw(Gx::NoState, 0, false);
         return;
     }
     const Gx::State& state = copy;
     const Gx::Render& render = state.render;
     Gx::Reason bindings = Gx::Covered;
-    if (BbEngine::GxRecords::BindingsCompared()) {
-        bindings = CompareStages(state, pipeline);
-        if (bindings == Gx::Covered) {
+    if (unfilled || BbEngine::GxRecords::BindingsCompared()) {
+        bindings = FillStages(state, pipeline, unfilled, BbEngine::GxRecords::BindingsCompared());
+        if (BbEngine::GxRecords::BindingsCompared() && bindings == Gx::Covered) {
             CompareVertexStreams(state, pipeline);
         }
     }
