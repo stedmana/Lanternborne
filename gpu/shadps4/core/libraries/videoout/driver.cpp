@@ -27,6 +27,7 @@
 #include "bbport_settings.h"
 #include "lantern_frame_clock.h"
 #include "lantern_meter.h"
+#include "bbport_bench.h"
 #include "bbport_freeze.h"
 #include "lantern_pacing.h"
 #include "lantern_pacing_limit.h"
@@ -694,6 +695,7 @@ void VideoOutDriver::Flip(const Request& req) {
     BbFreeze::NoteFlip(); // bbport: freeze watchdog (bbport_freeze.h)
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
+    BbBench::OnFlip(); // bbport: the benchmark's frame times (bbport_bench.h; a no-op unless BB_BENCH_CAM/BB_BENCH_INPUT)
 
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);

@@ -321,4 +321,19 @@ void Report(double window_s, u64 frames) noexcept {
     }
 }
 
+
+bool GpuBusyTotal(u64& ns) noexcept {
+    if (!On()) {
+        return false;
+    }
+    if (auto* collect = gpu_collect.load(std::memory_order_acquire)) {
+        collect();
+    }
+    if (!gpu_seen.load(std::memory_order_acquire)) {
+        return false;
+    }
+    ns = gpu_busy_ns.load(std::memory_order_relaxed);
+    return true;
+}
+
 } // namespace Lantern::Meter
