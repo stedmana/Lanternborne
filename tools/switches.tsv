@@ -336,6 +336,7 @@ BB_MAP_READAHEAD_FREE_MB	bool	native
 BB_MAP_READAHEAD_MB	string	native
 BB_MATCHING_REGION	string	native
 BB_MEMO_REVALIDATE	bool	native
+BB_MEMSPLIT_S	int	native
 BB_MEM_SEMAPHORE_ORDER	bool	native
 BB_MENU_KEYS_FILE	string	native
 BB_MENU_LANGUAGE	string	native
@@ -468,6 +469,7 @@ BB_SKIP_UNCOMPILED	string	native
 BB_SKIP_UNCOMPILED_MS	int	native
 BB_SOUND_HACK	bool	native
 BB_SPARSE_BDA_TABLE	bool	native
+BB_SPIN_ISB	bool	native
 BB_SPIN_US	int	native
 BB_SPIN_WAITS	bool	native
 BB_SPRINT_AT_ONCE	string	native

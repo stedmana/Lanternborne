@@ -423,7 +423,13 @@ static void PrintMemorySplit() {
     using Clock = std::chrono::steady_clock;
     static Clock::time_point last{};
     const auto now = Clock::now();
-    if (last != Clock::time_point{} && now - last < std::chrono::seconds(10)) {
+    // BB_MEMSPLIT_S (default 10, 0 = off): the /proc/self/maps and smaps_rollup walks hold the process's mmap lock
+    // for tens of ms, so every mprotect (the GPU thread's write tracking) waits: the 100 ms hitch every 10 s.
+    static const long period_s = [] {
+        const char* env = std::getenv("BB_MEMSPLIT_S");
+        return env && *env ? std::strtol(env, nullptr, 10) : 10L;
+    }();
+    if (period_s <= 0 || (last != Clock::time_point{} && now - last < std::chrono::seconds(period_s))) {
         return;
     }
     last = now;

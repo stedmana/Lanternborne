@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "bbport_cpu.h"
+
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -84,7 +86,7 @@ namespace Common {
 
 inline void CpuPause() {
 #if defined(__aarch64__)
-    asm volatile("yield");
+    BbCpu::Pause();
 #elif defined(__x86_64__)
     asm volatile("pause");
 #endif

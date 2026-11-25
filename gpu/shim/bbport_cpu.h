@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 #if defined(__x86_64__)
 #include <x86intrin.h>
@@ -24,11 +25,29 @@ inline std::uint64_t Cycles() {
 #endif
 }
 
+/// BB_SPIN_ISB=1: AArch64 spin loops use `isb` (tens of cycles, as Rust's spin_loop) instead of `yield`,
+/// which most big cores treat as a no-op: a spin at full IPC and full power.
+inline bool SpinIsb() {
+#if defined(__aarch64__)
+    static const bool on = [] {
+        const char* v = std::getenv("BB_SPIN_ISB");
+        return v && v[0] == '1';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 inline void Pause() {
 #if defined(__x86_64__)
     __builtin_ia32_pause();
 #elif defined(__aarch64__)
-    asm volatile("yield");
+    if (SpinIsb()) {
+        asm volatile("isb" ::: "memory");
+    } else {
+        asm volatile("yield");
+    }
 #endif
 }
 

@@ -636,7 +636,15 @@ case ${1:-game} in
     game)
         set -- "$bionic/bin/bb-probe"
         # BB_THOR_CPUS: the CPUs the game may run on (taskset -c list), e.g. 3-7 big cores only.
-        [ -n "${BB_THOR_CPUS:-}" ] && set -- /system/bin/taskset -c "$BB_THOR_CPUS" "$@"
+        if [ -n "${BB_THOR_CPUS:-}" ]; then
+            # Android's toybox taskset has no -c: turn the list (3-7, 0-2,7) into the hex mask it takes.
+            cpu_mask=0
+            for cpu_part in $(echo "$BB_THOR_CPUS" | tr ',' ' '); do
+                cpu_lo=${cpu_part%-*}; cpu_hi=${cpu_part#*-}
+                while [ "$cpu_lo" -le "$cpu_hi" ]; do cpu_mask=$((cpu_mask | (1 << cpu_lo))); cpu_lo=$((cpu_lo + 1)); done
+            done
+            [ "$cpu_mask" != 0 ] && set -- /system/bin/taskset "$(printf '%x' "$cpu_mask")" "$@"
+        fi
         set -- "$@" "$base/data/boot-linked.bin" $patch_args
         exec "$@" \
             --content-profile "$base/data/content.bin" \
