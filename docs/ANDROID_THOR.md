@@ -36,6 +36,14 @@ the game folder without mods) and `BB_SCREEN_W/H`. The script reads `bbport.ini`
 `BbPresent` over `bbpresent.sock`, sound to `audio.fifo` (`AudioBridge`), pad state to `android-pad.state`
 (`PadBridge`).
 
+The phone's stock Adreno driver (Vulkan driver ID `QUALCOMM_PROPRIETARY`) corrupts memory in
+`vkCmdPushDescriptorSetKHR`, which crashed the game at the title within minutes. On that driver push descriptors
+are off: `BB_PUSH_DESCRIPTORS` = `auto` (default: off on the stock Adreno driver, on elsewhere), `0` (off on any
+driver) or `1` (on). Off, the main pipelines bind descriptor sets (`DescriptorHeap`) and the host passes' pushes are
+emulated with descriptor sets in the dispatcher (`gpu/shim/bbport_push_desc_fallback.cpp`). The game log says which
+mode is active, and warns when the stock driver is in use; the bundled Turnip (GPU driver: Automatic) stays the
+recommended driver.
+
 ## Updating from the Linux runtime
 
 `RuntimeInstaller.ensure` runs when the runtime archive's SHA-256 differs from `.runtime.sha256` (or a key file is

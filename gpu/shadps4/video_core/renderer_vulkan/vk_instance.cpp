@@ -22,6 +22,9 @@
 namespace BbVkSyncDiag {
 void Install();
 }
+namespace BbPushDescFallback {
+bool Install(VkDevice device, vk::DriverId driver);
+}
 
 namespace Vulkan {
 
@@ -752,6 +755,8 @@ bool Instance::CreateDevice() {
     device = std::move(dev);
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    // bbport: BB_PUSH_DESCRIPTORS (auto: off on the stock Adreno driver), before any layout exists.
+    push_descriptors_off = BbPushDescFallback::Install(*device, driver_id);
     BbVkSyncDiag::Install(); // bbport: BB_DIAG_VKSYNC (off by default)
     if (Dlss* dlss = Dlss::Get()) {
         dlss->Initialize(*instance, physical_device, *device);
