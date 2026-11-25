@@ -16,6 +16,7 @@
 #ifndef __ANDROID__ // Bionic: no SDL, the app sends no window events (window_android.cpp)
 #include <SDL3/SDL.h>
 #endif
+#include "bbport_bench.h"
 #include "bbport_display.h"
 #include "bbport_settings.h"
 #include "imgui.h"
@@ -683,6 +684,43 @@ void FpsCounter() {
     ImGui::End();
 }
 
+// The benchmark's indicator (BB_BENCH_CAM / BB_BENCH_INPUT; nothing otherwise). Why here: this ImGui layer is already
+// drawn over the main display at every present (the FPS counter), on Android as on desktop, so the line is one more
+// window: no new text renderer and no Java channel. Bottom centre, away from the FPS counter (top right).
+void BenchHud() {
+    char text[200];
+    int style = 0;
+    if (!BbBench::HudLine(text, sizeof(text), &style)) {
+        return;
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float pad = 24.0f * base_scale;
+    const bool dim = style == BbBench::HudArmed;
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, viewport->WorkPos.y + viewport->WorkSize.y - pad),
+        ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(dim ? 0.25f : 0.6f);
+    ImGui::Begin("##bench", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing);
+    const ImVec4 colour = style == BbBench::HudRec     ? ImVec4(1.0f, 0.2f, 0.2f, 1.0f)
+                          : style == BbBench::HudToast ? ImVec4(0.5f, 1.0f, 0.5f, 1.0f)
+                          : style == BbBench::HudPlay  ? ImVec4(1.0f, 0.85f, 0.3f, 1.0f)
+                                                       : ImVec4(1.0f, 1.0f, 1.0f, 0.5f);
+    if (style == BbBench::HudRec) {
+        // The record dot is drawn, not typed: the embedded font may lack U+25CF.
+        const float r = ImGui::GetTextLineHeight() * 0.35f;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r,
+                                                    ImGui::GetColorU32(colour));
+        ImGui::Dummy(ImVec2(r * 2.5f, 0.0f));
+        ImGui::SameLine(0.0f, 0.0f);
+    }
+    ImGui::TextColored(colour, "%s", text);
+    ImGui::End();
+}
+
 void TextPrompt() {
     std::string title, text;
     {
@@ -959,8 +997,14 @@ bool HandleEvent(const SDL_Event& event) {
 }
 #endif // !__ANDROID__
 
+bool BenchHudOn() {
+    char text[8];
+    int style = 0;
+    return BbBench::HudLine(text, sizeof(text), &style);
+}
+
 bool Visible() {
-    return initialized && (menu_open || prompt_active || BbSettings::Get().show_fps);
+    return initialized && (menu_open || prompt_active || BbSettings::Get().show_fps || BenchHudOn());
 }
 
 bool MenuOpen() {
@@ -1008,6 +1052,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     }
     if (BbSettings::Get().show_fps && !menu_open) {
         FpsCounter();
+    }
+    if (!menu_open) {
+        BenchHud();
     }
     if (prompt_active && !menu_open) {
         TextPrompt();

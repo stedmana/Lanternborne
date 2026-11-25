@@ -237,6 +237,43 @@ struct Window {
 } win;
 std::atomic<bool> g_on{false}; ///< any part of the benchmark is on: the flip thread measures
 
+// ---- the on-screen indicator (BbBench::HudLine) ----
+// Drawn by the overlay's ImGui layer (bbport_overlay.cpp BenchHud, the layer the FPS counter uses), which runs on the
+// presenter at every present and is the main game display on Android too. These atomics are all it reads; the pad and
+// game threads only store to them, so the indicator costs nothing when the benchmark is off (g_on stays false).
+std::atomic<int> g_hud_play{0}; ///< 0 none, 1 camera lap (g_hud_lap of g_hud_laps), 2 input playback
+std::atomic<int> g_hud_lap{0}, g_hud_laps{0};
+std::atomic<bool> g_hud_done{false};
+std::atomic<s64> g_hud_play_t0_us{0};
+std::mutex hud_mu;
+std::string hud_toast; ///< the "saved ..." line, shown for HudToastMs
+s64 hud_toast_until_us = 0;
+constexpr s64 HudToastMs = 3000;
+
+void Toast(const char* format, ...) __attribute__((format(printf, 1, 2)));
+void Toast(const char* format, ...) {
+    char buf[200];
+    va_list ap;
+    va_start(ap, format);
+    std::vsnprintf(buf, sizeof(buf), format, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lock(hud_mu);
+    hud_toast = buf;
+    hud_toast_until_us = NowUs() + HudToastMs * 1000;
+}
+
+std::string BaseName(const std::string& path) {
+    const std::size_t at = path.find_last_of("/\\");
+    return at == std::string::npos ? path : path.substr(at + 1);
+}
+
+std::string MinSec(double seconds) {
+    const int t = std::max(0, static_cast<int>(seconds));
+    char b[24];
+    std::snprintf(b, sizeof(b), "%d:%02d", t / 60, t % 60);
+    return b;
+}
+
 void OpenSegment(double now) {
     win.seg = true;
     win.seg_start_ms = now;
@@ -404,6 +441,8 @@ void DriveCamera(u64 director, const BbBenchPath::Sample& s) {
 void FinishRun(u64 director) {
     ReleaseCamera(director);
     run.phase = Phase::Done;
+    g_hud_play.store(0, std::memory_order_relaxed);
+    g_hud_done.store(true, std::memory_order_relaxed);
     Say("bench: done\n");
 }
 
@@ -412,6 +451,8 @@ void StartInput(u64 director) {
     run.phase = Phase::Input;
     run.input_end_ms = double(input_script.end_ms) + 1000.0; // a second after the last recorded moment
     WindowBegin("input");
+    g_hud_play.store(2, std::memory_order_relaxed);
+    g_hud_play_t0_us.store(NowUs(), std::memory_order_relaxed);
     g_input_start_us.store(NowUs(), std::memory_order_relaxed);
     g_input_playing.store(true, std::memory_order_release);
     Say("bench: input start (%.1f s)\n", run.input_end_ms / 1000.0);
@@ -424,6 +465,9 @@ void EndCameraOrInput(u64 director) {
 
 void StartLap(u64 director, double now) {
     run.phase = Phase::Cam;
+    g_hud_lap.store(run.lap, std::memory_order_relaxed);
+    g_hud_laps.store(cfg.laps, std::memory_order_relaxed);
+    g_hud_play.store(1, std::memory_order_relaxed);
     run.lap_start = now;
     run.held_ms = 0;
     run.in_hold = false;
@@ -498,6 +542,7 @@ void RecordStep(u64 director, double now) {
         run.rec_on = false;
         if (run.rec.size() < 2) {
             Say("bench: record cam stop: %zu samples, nothing written\n", run.rec.size());
+            Toast("not saved (%zu samples, too short)", run.rec.size());
             return;
         }
         std::string text = std::string(BbBenchPath::Magic) + " 1\n# t_ms fov m0..m15 (the render camera's world matrix)\n";
@@ -508,6 +553,8 @@ void RecordStep(u64 director, double now) {
         const bool ok = WriteFile(cfg.cam.path, text);
         Say("bench: record cam stop: %zu samples, %.1f s, %s %s\n", run.rec.size(), run.rec.back().t / 1000.0, ok ? "wrote" : "FAILED to write",
             cfg.cam.path.c_str());
+        if (ok) Toast("saved %s (%zu samples, %s)", BaseName(cfg.cam.path).c_str(), run.rec.size(), MinSec(run.rec.back().t / 1000.0).c_str());
+        else Toast("FAILED to write %s", BaseName(cfg.cam.path).c_str());
         return;
     }
     const double t = now - run.rec_t0_ms;
@@ -579,6 +626,7 @@ void FinishInputRecord() {
     while (!pad.rec.empty() && double(pad.rec.back().ms) > end_ms) pad.rec.pop_back();
     if (pad.rec.empty()) {
         Say("bench: record input stop: no samples, nothing written\n");
+        Toast("not saved (no input)");
         return;
     }
     std::string text = std::string(InputMagic) + " 1\n# ms buttons lx ly rx ry l2 r2 (written when the state changes)\n";
@@ -592,6 +640,8 @@ void FinishInputRecord() {
     const bool ok = WriteFile(cfg.input.path, text);
     Say("bench: record input stop: %zu changes, %.1f s, %s %s\n", pad.rec.size(), std::max(0.0, end_ms) / 1000.0, ok ? "wrote" : "FAILED to write",
         cfg.input.path.c_str());
+    if (ok) Toast("saved %s (%zu samples, %s)", BaseName(cfg.input.path).c_str(), pad.rec.size(), MinSec(std::max(0.0, end_ms) / 1000.0).c_str());
+    else Toast("FAILED to write %s", BaseName(cfg.input.path).c_str());
 }
 
 int PadHook(std::uint32_t* buttons, std::uint8_t* axes, std::uint8_t* l2, std::uint8_t* r2) {
@@ -685,6 +735,42 @@ std::vector<double> ParseShots(const char* text) {
     return shots;
 }
 } // namespace
+
+bool HudLine(char* out, std::size_t size, int* style) {
+    if (!g_on.load(std::memory_order_relaxed)) return false;
+    const s64 now = NowUs();
+    {
+        std::lock_guard<std::mutex> lock(hud_mu);
+        if (now < hud_toast_until_us) {
+            std::snprintf(out, size, "%s", hud_toast.c_str());
+            *style = HudToast;
+            return true;
+        }
+    }
+    const int play = g_hud_play.load(std::memory_order_relaxed);
+    if (play == 1) {
+        std::snprintf(out, size, "BENCH lap %d/%d", g_hud_lap.load(std::memory_order_relaxed), g_hud_laps.load(std::memory_order_relaxed));
+        *style = HudPlay;
+        return true;
+    }
+    if (play == 2) {
+        const double el = double(now - g_hud_play_t0_us.load(std::memory_order_relaxed)) / 1e6;
+        std::snprintf(out, size, "BENCH input %s", MinSec(el).c_str());
+        *style = HudPlay;
+        return true;
+    }
+    if (g_rec_active.load(std::memory_order_acquire)) {
+        const double el = double(now - g_rec_t0_us.load(std::memory_order_relaxed)) / 1e6;
+        std::snprintf(out, size, "REC %s %s", cfg.cam.kind == Kind::Record ? "route" : "input", MinSec(el).c_str());
+        *style = HudRec;
+        return true;
+    }
+    if (g_hud_done.load(std::memory_order_relaxed)) return false;
+    const bool rec = cfg.cam.kind == Kind::Record || cfg.input.kind == Kind::Record;
+    std::snprintf(out, size, "%s", rec ? "bench: hold L3+R3 to record" : "bench: hold L3+R3 to play");
+    *style = HudArmed;
+    return true;
+}
 
 void OnFlip() {
     if (!g_on.load(std::memory_order_relaxed)) return;
