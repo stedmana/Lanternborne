@@ -299,3 +299,22 @@ pass0_post, проходы модели 1..12 (за каждым `_post`, обн
 **Поправка к A/B выше («кадр упирается в CPU»).** Те замеры шли, пока 12 зависших процессов
 shadPS4 занимали по ядру. На свободной системе: «host copies» 1.6%, ожидание GPU ~41% — кадр
 упирается в GPU, так что async compute для FSR снова имеет смысл.
+
+## BB_EARLY_UPSCALE: upscale before post-processing (Android port of Lantern's early_upscale, S1-F53)
+
+Off by default (`BB_EARLY_UPSCALE=1` in bionic-local.sh). Today's Android arrangement at a preset
+below Native (for example preset 3 at 1080p, scene 960x540) patches the whole game to the small
+scene size (`BB_RENDER_RES`), so bloom, depth of field, tone mapping and the vignette all run small
+and the upscaler fills the output from the finished, tonemapped frame (`RunScaled`). With
+`BB_EARLY_UPSCALE=1` the order is Lantern's: the scene is drawn small into scene proxies
+(`SceneTargets`), FSR 3.1 or GSR 2 upscales the HDR scene colour before the game's post, and the post
+chain, tone map and UI run at the output's size on the upscaled scene. Better picture (the upscaler
+sees the scene before tone mapping, post effects at full resolution), more GPU work than the default.
+
+- 1920x1080 output: no resolution patch; the game keeps its own 1920x1080 targets (the live path
+  Lantern uses at 1080p) and the preset stays live-changeable.
+- Another output (multiples of 4): the game is patched to the output's size
+  (`SceneResolution::Native()` follows it) and the proxies follow the preset below it.
+- Declined with a log line (the upscaler runs as before): no upscaler, preset 0, FSR 3.1 frame
+  generation (it is captured on the end-of-frame path only), an output that is not a multiple of 4.
+- The startup lines to look for: `Early upscale: on, ...` or `Early upscale: declined, ...`.

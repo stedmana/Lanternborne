@@ -183,6 +183,8 @@ private:
     HdrNative::Source HdrUiImage();
     /// bbport (native HDR): the scaled presets' UI image is ready: the frame before its UI.
     void HdrUiStartScaled();
+    /// bbport (Lantern Engine S1-F53): BB_EARLY_UPSCALE, once from the constructor.
+    void InitEarlyUpscale();
 
     void Run();
     void RunScaled();
@@ -295,6 +297,9 @@ private:
     vk::UniqueImageView ui_depth_view;
     bool depth_blit = false;
     bool scaled_session = false;
+    /// bbport (Lantern Engine S1-F53): BB_EARLY_UPSCALE with the game patched to the output's size:
+    /// the upscaler runs on the HDR scene before post, as at 1080p (InitEarlyUpscale).
+    bool early_upscale = false;
     u32 ui_width = 0, ui_height = 0;
     u32 render_width = 0, render_height = 0;
     vk::Format ui_format = vk::Format::eUndefined;
