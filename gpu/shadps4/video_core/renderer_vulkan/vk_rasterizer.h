@@ -245,6 +245,9 @@ public:
     /// memory and no occlusion counting. It is not recorded.
     [[nodiscard]] static bool DrawHasNoEffect(const GraphicsPipeline* pipeline,
                                               const RenderState& state);
+    /// bbport BB_SKIP_NOOP_PASS=1: DrawHasNoEffect, and the pass that would hold only it is not begun.
+    [[nodiscard]] static bool SkipNoopPass(const GraphicsPipeline* pipeline,
+                                           const RenderState& state);
     /// ZPASS_DONE events translated so far.
     u64 OcclusionEvents() const;
     /// bbport BB_GUEST_IN_PLACE (in stream order): the GPU clock (PS4: 100 MHz) written as 64 bits

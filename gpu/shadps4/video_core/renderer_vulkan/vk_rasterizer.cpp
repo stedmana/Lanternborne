@@ -446,6 +446,27 @@ bool Rasterizer::DrawHasNoEffect(const GraphicsPipeline* pipeline, const RenderS
     return true;
 }
 
+bool Rasterizer::SkipNoopPass(const GraphicsPipeline* pipeline, const RenderState& state) {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_SKIP_NOOP_PASS");
+        return v && v[0] == '1';
+    }();
+    if (!on || !DrawHasNoEffect(pipeline, state)) {
+        return false;
+    }
+    static u64 skipped = 0;
+    static auto last = std::chrono::steady_clock::now();
+    ++skipped;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last >= std::chrono::seconds(10)) {
+        std::printf("GPU: %llu effect-less draws skipped with their pass (BB_SKIP_NOOP_PASS) in 10 s\n",
+                    static_cast<unsigned long long>(skipped));
+        skipped = 0;
+        last = now;
+    }
+    return true;
+}
+
 bool Rasterizer::OcclusionEvent(VAddr address, u32 pairs) {
     if (!OcclusionTranslated() || pairs == 0) {
         return false;
@@ -2314,7 +2335,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (occlusion) {
         occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
     }
-    scheduler.BeginRendering(state);
+    // bbport BB_SKIP_NOOP_PASS=1: the draw is not recorded (DrawHasNoEffect), so the pass that
+    // would hold only it is not begun either (an empty pass over the device's 16384x16384 frame
+    // buffer, about 13 a frame).
+    if (!SkipNoopPass(pipeline, state)) {
+        scheduler.BeginRendering(state);
+    }
     // bbport: the push constants after the pass has begun: what starting it records may be a
     // compute dispatch (occlusion results, GPU profiler marks) with push constants of its own,
     // and the driver keeps one set for compute and graphics (RADV, Turnip): a clip-disabled draw
@@ -2485,7 +2511,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (occlusion) {
         occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
     }
-    scheduler.BeginRendering(state);
+    // bbport BB_SKIP_NOOP_PASS=1: the draw is not recorded (DrawHasNoEffect), so the pass that
+    // would hold only it is not begun either (an empty pass over the device's 16384x16384 frame
+    // buffer, about 13 a frame).
+    if (!SkipNoopPass(pipeline, state)) {
+        scheduler.BeginRendering(state);
+    }
     // bbport: after the pass has begun (as in Draw).
     pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
                             {buffer_infos.data(), buffer_infos.size()});

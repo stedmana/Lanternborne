@@ -467,6 +467,7 @@ BB_SHADOW_DISTANCE	string	native
 BB_SIGN_TIMEOUT	int	native
 BB_SKIP_CPU_CHECK	string	native
 BB_SKIP_GAME_CHECK	bool	native
+BB_SKIP_NOOP_PASS	bool	native
 BB_SKIP_UNCOMPILED	string	native
 BB_SKIP_UNCOMPILED_MS	int	native
 BB_SOUND_HACK	bool	native
