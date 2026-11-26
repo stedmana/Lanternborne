@@ -684,6 +684,7 @@ void VideoOutDriver::Flip(const Request& req) {
                   half, req, done_after_present = BbSettings::LowLatency(),
                   interval = interval_ms] {
         presenter->SetHDR(hdr);
+        BbTimeline::Note(BbTimeline::PresentBegin);
         Clock::time_point shown{};
         if (generated) {
             shown = Clock::now();
@@ -691,6 +692,7 @@ void VideoOutDriver::Flip(const Request& req) {
             std::this_thread::sleep_until(shown + half);
         }
         presenter->Present(frame);
+        BbTimeline::Note(BbTimeline::PresentEnd);
         if (generated) { // Lantern Engine F64 overload guard (frame_gen_overload.h)
             FrameGenOverload::NoteCycle(
                 std::chrono::duration<double, std::milli>(Clock::now() - shown).count(), interval);
@@ -704,10 +706,17 @@ void VideoOutDriver::Flip(const Request& req) {
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
     BbBench::OnFlip(); // bbport: the benchmark's frame times (bbport_bench.h; a no-op unless BB_BENCH_CAM/BB_BENCH_INPUT)
+    BbTimeline::Note(BbTimeline::Flip, u64(BbBench::WindowId()));
 
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
-    if (frame_stats) {
+    // bbport: BB_FRAME_LOG=path alone (no BB_FRAME_STATS) writes the per-flip CSV and nothing else:
+    // no 5 s report, no stall prints, no memory split (the hitches of BB_FRAME_STATS, cpu.md).
+    static const bool frame_log_on = [] {
+        const char* path = std::getenv("BB_FRAME_LOG");
+        return path && *path;
+    }();
+    if (frame_stats || frame_log_on) {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point window_start = Clock::now(), last = window_start;
         static u32 frames;
@@ -716,7 +725,9 @@ void VideoOutDriver::Flip(const Request& req) {
         const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count();
         worst_ms = std::max(worst_ms, frame_ms);
         static std::vector<double> intervals;
-        intervals.push_back(frame_ms);
+        if (frame_stats) {
+            intervals.push_back(frame_ms);
+        }
         last = now;
         // Stall diagnostics: what happened during a long frame.
         static u64 last_gpu_ns, last_images, last_image_bytes, last_buffer_bytes;
@@ -730,7 +741,7 @@ void VideoOutDriver::Flip(const Request& req) {
         static u64 last_proc_flt, last_copy_ns, last_copy_bytes, last_rf, last_trf, last_twf;
         const u64 rf = BbStats::read_faults.load(), trf = BbStats::t_read_faults.load(),
                   twf = BbStats::t_write_faults.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0) {
             std::printf("       fault handlers: %llu read faults %.1f ms, write faults %.1f ms\n",
                         static_cast<unsigned long long>(rf - last_rf), (trf - last_trf) / 1e6,
                         (twf - last_twf) / 1e6);
@@ -740,7 +751,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_twf = twf;
         const u64 copy_ns = BbStats::t_copy.load(), copy_bytes = BbStats::copy_bytes.load();
         u64 proc_flt = 0;
-        if (rusage usage{}; getrusage(RUSAGE_SELF, &usage) == 0) {
+        if (rusage usage{}; frame_stats && getrusage(RUSAGE_SELF, &usage) == 0) {
             proc_flt = usage.ru_minflt;
         }
         const u64 t_now[6] = {BbStats::t_resident.load(), BbStats::t_protect.load(),
@@ -760,7 +771,7 @@ void VideoOutDriver::Flip(const Request& req) {
         const u64 images = BbStats::images_registered.load();
         const u64 image_bytes = BbStats::image_upload_bytes.load();
         const u64 buffer_bytes = BbStats::buffer_upload_bytes.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0) {
             std::printf("Stall: %.1f ms frame; GPU thread on CPU %.1f ms; %llu images registered, "
                         "%.1f MB image uploads, %.1f MB buffer uploads\n",
                         frame_ms, (gpu_ns - last_gpu_ns) / 1e6,
@@ -775,7 +786,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         (sys_us - last_sys) / 1e3, static_cast<unsigned long long>(invol - last_invol),
                         static_cast<unsigned long long>(vol - last_vol));
         }
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0) {
             std::printf("       ms in: resident %.1f, protect %.1f, image create %.1f, "
                         "image refresh %.1f, staging %.1f, waiting for host copies %.1f\n",
                         (t_now[0] - last_t[0]) / 1e6, (t_now[1] - last_t[1]) / 1e6,
@@ -790,7 +801,7 @@ void VideoOutDriver::Flip(const Request& req) {
         }
         const u64 mprotects = BbStats::layer_mprotects.load(std::memory_order_relaxed);
         const u64 entries = BbStats::layer_entries_written.load(std::memory_order_relaxed);
-        if (frame_ms > 40.0 && last_gpu_ns != 0 && layer_now != last_layer) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0 && layer_now != last_layer) {
             const auto ms = [&](size_t i) { return (layer_now[i] - last_layer[i]) / 1e6; };
             std::printf("       layer memory ms: traps set/cleared %.1f (%llu mprotect), "
                         "to VRAM %.1f, back in place %.1f, trap hits %.1f, yield %.1f, "
@@ -804,7 +815,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_layer = layer_now;
         last_mprotects = mprotects;
         last_entries = entries;
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0) {
             std::printf("       GPU thread page faults %llu (process %llu), protection faults %llu; "
                         "protect calls %llu (%llu pages), of which write-revoking %llu (%llu pages)\n",
                         static_cast<unsigned long long>(minflt - last_minflt),
@@ -820,7 +831,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_rc = rc;
         last_rp = rp;
         last_minflt = minflt;
-        if (frame_ms > 40.0 && last_gpu_ns != 0 && copy_ns > last_copy_ns) {
+        if (frame_stats && frame_ms > 40.0 && last_gpu_ns != 0 && copy_ns > last_copy_ns) {
             std::printf("       guest copies %.1f MB in %.1f thread-ms, %.1f ms on CPU (kernel %.1f ms, "
                         "%llu page faults in large copies) (%.2f GB/s per thread)\n",
                         (copy_bytes - last_copy_bytes) / 1e6, (copy_ns - last_copy_ns) / 1e6,
@@ -838,14 +849,17 @@ void VideoOutDriver::Flip(const Request& req) {
                                    "images,image_mb,buffer_mb,protect_ms,resident_ms,create_ms,"
                                    "refresh_ms,write_fault_ms,read_faults,guest_copy_mb,draws,"
                                    "dispatches,submissions,compiles,preupload_mb,kernel_ms,alloc_mb,"
-                                   "free_mb\n");
+                                   "free_mb,mono_ns,compile_ms,gpu_idle_ms,sync_rec_ms,host_copy_wait_ms,"
+                                   "copy_thr_wait_ms,lock_wait_ms,fault_lock_wait_ms,protect_calls,"
+                                   "tracker_faults,bench_win\n");
             }
             return file;
         }();
         if (frame_log) {
             static const auto log_start = now;
             static u64 log_twf, log_tick, log_present, log_compiles, log_rf, log_preupload;
-            static u64 log_alloc, log_free;
+            static u64 log_alloc, log_free, log_compile_ns, log_idle, log_sync, log_hostcopy, log_copythr,
+                log_lockwait, log_faultlock, log_protect_calls, log_tracker;
             const u64 tick = BbStats::tick_wait_ns.load(), present = BbStats::present_wait_ns.load();
             const u64 compiles_now = Vulkan::g_bb_compiles.load();
             // tick_wait_ns and the compile count are reset every stats window.
@@ -856,7 +870,8 @@ void VideoOutDriver::Flip(const Request& req) {
             };
             std::fprintf(frame_log,
                          "%.4f,%.2f,%.2f,%.2f,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
-                         "%.2f,%llu,%llu,%llu,%llu,%.2f,%.2f,%.1f,%.1f\n",
+                         "%.2f,%llu,%llu,%llu,%llu,%.2f,%.2f,%.1f,%.1f,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
+                         "%llu,%d\n",
                          std::chrono::duration<double>(now - log_start).count(), frame_ms,
                          delta(present, log_present) / 1e6, delta(tick, log_tick) / 1e6,
                          last_gpu_ns ? (gpu_ns - last_gpu_ns) / 1e6 : 0.0,
@@ -874,7 +889,18 @@ void VideoOutDriver::Flip(const Request& req) {
                          delta(BbStats::preupload_bytes.load(), log_preupload) / 1e6,
                          last_gpu_ns ? (sys_us - last_sys) / 1e3 : 0.0,
                          delta(BbStats::device_alloc_bytes.load(), log_alloc) / 1e6,
-                         delta(BbStats::device_free_bytes.load(), log_free) / 1e6);
+                         delta(BbStats::device_free_bytes.load(), log_free) / 1e6,
+                         static_cast<long long>(now.time_since_epoch().count()),
+                         delta(Vulkan::g_bb_compile_ns.load(), log_compile_ns) / 1e6,
+                         delta(BbStats::gpu_idle_ns.load(), log_idle) / 1e6,
+                         delta(BbStats::sync_recording_ns.load(), log_sync) / 1e6,
+                         delta(BbStats::host_copies_wait_ns.load(), log_hostcopy) / 1e6,
+                         delta(BbStats::copy_threads_wait_ns.load(), log_copythr) / 1e6,
+                         delta(BbFault::lock_wait_ns.load(), log_lockwait) / 1e6,
+                         delta(BbFault::fault_lock_wait_ns.load(), log_faultlock) / 1e6,
+                         static_cast<unsigned long long>(delta(BbStats::protect_calls.load(), log_protect_calls)),
+                         static_cast<unsigned long long>(delta(BbStats::tracker_faults.load(), log_tracker)),
+                         BbBench::WindowId());
             static u32 unflushed = 0;
             if (++unflushed >= 120) {
                 std::fflush(frame_log);
@@ -903,7 +929,11 @@ void VideoOutDriver::Flip(const Request& req) {
         ++frames;
         Lantern::Meter::OnFlip(); // bbport: bottleneck meter (lantern_meter.h)
         const double window = std::chrono::duration<double>(now - window_start).count();
-        if (window >= 5.0) {
+        if (!frame_stats) {
+            window_start = now;
+            frames = 0;
+            worst_ms = 0;
+        } else if (window >= 5.0) {
             const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
             const u64 compile_ns = Vulkan::g_bb_compile_ns.exchange(0);
             const u64 direct = Vulkan::Scheduler::direct_recordings.exchange(0);

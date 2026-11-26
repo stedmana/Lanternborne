@@ -160,12 +160,18 @@ inline const bool enabled = [] {
     const char* env = std::getenv("BB_FRAME_STATS");
     return env && env[0] == '1';
 }();
+/// The wall-time counters (Timer) and the per-submission rusage run for BB_FRAME_STATS=1 and also for
+/// BB_FRAME_LOG=<file> alone (the per-flip CSV without the 5 s report and its hitches).
+inline const bool timing = enabled || [] {
+    const char* env = std::getenv("BB_FRAME_LOG");
+    return env && env[0] != '\0';
+}();
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =
-        enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ~Timer() {
-        if (!enabled) {
+        if (!timing) {
             return;
         }
         total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(

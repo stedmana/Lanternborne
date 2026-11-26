@@ -14,6 +14,8 @@ namespace BbBench {
 void PatchImage(unsigned char* image, std::uint64_t size);
 /// The video-out thread, at every flip: the frame times of the open measuring window. A no-op when the benchmark is off.
 void OnFlip();
+/// The measuring window the last flip belonged to (frame log column bench_win): 0 none/paused, 1.. camera lap N, 9 input.
+int WindowId();
 enum HudStyle { HudArmed = 0, HudRec = 1, HudToast = 2, HudPlay = 3 };
 /// The overlay, every present: the benchmark's indicator line (UTF-8) and its style. False (nothing written) when the
 /// benchmark is off or has nothing to say; then the cost is one relaxed atomic load.

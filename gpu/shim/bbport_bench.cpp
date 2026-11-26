@@ -234,7 +234,9 @@ struct Window {
     u64 seg_gpu_ns = 0, busy_ns = 0;
     bool seg_gpu_ok = false, gpu_valid = true;
     u32 end_ticket = 0, done_ticket = 0;
+    int id = 0;
 } win;
+std::atomic<int> g_win_id{0}; ///< the window the last flip counted in (BbBench::WindowId)
 std::atomic<bool> g_on{false}; ///< any part of the benchmark is on: the flip thread measures
 
 // ---- the on-screen indicator (BbBench::HudLine) ----
@@ -332,6 +334,7 @@ void WindowBegin(const std::string& label) {
     win.paused = false;
     win.seg = false;
     win.label = label;
+    win.id = label == "input" ? 9 : std::atoi(label.c_str() + (label.size() > 3 ? 3 : 0));
     win.ms.clear();
     win.busy_wall_ms = 0;
     win.busy_ns = 0;
@@ -786,11 +789,15 @@ void OnFlip() {
         win.end_req = false;
         win.open = false;
         win.done_ticket = win.end_ticket;
+        g_win_id.store(0, std::memory_order_relaxed);
         return;
     }
     if (want && !win.seg) OpenSegment(now);
     else if (!want && win.seg) CloseSegment(now, true);
+    g_win_id.store(win.seg && want ? win.id : 0, std::memory_order_relaxed);
 }
+
+int WindowId() { return g_win_id.load(std::memory_order_relaxed); }
 
 void PatchImage(unsigned char* image, std::uint64_t size) {
     image_base = reinterpret_cast<u64>(image);

@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "bbport_timeline.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
@@ -164,9 +165,11 @@ void Swapchain::SetHDR(bool hdr) {
 
 bool Swapchain::AcquireNextImage() {
     vk::Device device = instance.GetDevice();
+    BbTimeline::Note(BbTimeline::SwapAcquireBegin);
     vk::Result result =
         device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
                                    image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    BbTimeline::Note(BbTimeline::SwapAcquireEnd);
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -196,7 +199,9 @@ bool Swapchain::Present() {
         .pImageIndices = &image_index,
     };
 
+    BbTimeline::Note(BbTimeline::SwapPresentBegin);
     auto result = instance.GetPresentQueue().presentKHR(present_info);
+    BbTimeline::Note(BbTimeline::SwapPresentEnd);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else if (result != vk::Result::eSuccess && std::getenv("BB_LSFG") &&

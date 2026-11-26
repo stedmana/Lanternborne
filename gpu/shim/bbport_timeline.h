@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 
 namespace BbTimeline {
 
@@ -41,6 +42,13 @@ enum Event : std::uint32_t {
     FlipTaskBegin,     ///< the draw recording thread reached the frame's flip task (every draw before it recorded)
     FlipTaskWaited,    ///< ... its WaitDeferredSignals returned (the recording thread signalled every fence)
     FlipTaskEnd,       ///< ... the GfxFlip interrupt returned
+    PresentBegin,      ///< the swap thread starts Presenter::Present of a game frame
+    PresentEnd,
+    SwapAcquireBegin,  ///< vkAcquireNextImageKHR
+    SwapAcquireEnd,
+    SwapPresentBegin,  ///< vkQueuePresentKHR
+    SwapPresentEnd,
+    Flip,              ///< the video-out flip (the frame the benchmark counts): arg: bench window id (0 none)
 };
 
 struct Entry {
@@ -50,7 +58,17 @@ struct Entry {
     std::uint64_t arg2;
 };
 
-inline constexpr std::uint64_t Capacity = 400000;
+/// Entries (24 bytes each). BB_TIMELINE_CAP=<n> raises it (the memory is calloc'ed: pages are touched only as
+/// they fill), e.g. 4000000 for a 3 minute run.
+inline std::uint64_t CapacityFromEnv() {
+    const char* env = std::getenv("BB_TIMELINE_CAP");
+    const long long n = env ? std::atoll(env) : 0;
+    return n >= 1000 ? std::uint64_t(n) : 400000ull;
+}
+inline const std::uint64_t Capacity = CapacityFromEnv();
+struct FreeDeleter {
+    void operator()(void* p) const { std::free(p); }
+};
 
 struct State {
     const char* path = std::getenv("BB_TIMELINE");
@@ -65,7 +83,7 @@ struct State {
         return std::int64_t(env ? std::atof(env) * 1e9 : 0.0);
     }();
     std::atomic<bool> written{false};
-    std::unique_ptr<Entry[]> entries = path ? std::make_unique<Entry[]>(Capacity) : nullptr;
+    std::unique_ptr<Entry[], FreeDeleter> entries{path ? static_cast<Entry*>(std::calloc(Capacity, sizeof(Entry))) : nullptr};
 };
 
 inline State& Get() {
@@ -77,10 +95,7 @@ inline std::int64_t Now() {
     return std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
-inline void Write(State& s) {
-    if (s.written.exchange(true)) {
-        return;
-    }
+inline void WriteNow(State& s) {
     if (FILE* f = std::fopen(s.path, "w")) {
         const std::uint64_t used = std::min<std::uint64_t>(s.next.load(), Capacity);
         for (std::uint64_t i = 0; i < used; ++i) {
@@ -89,8 +104,17 @@ inline void Write(State& s) {
                          (unsigned long long)e.arg2);
         }
         std::fclose(f);
-        std::printf("Timeline: %llu events written to %s\n", (unsigned long long)Capacity, s.path);
+        std::printf("Timeline: %llu events written to %s\n", (unsigned long long)used, s.path);
     }
+}
+
+/// Written once, by a helper thread: the thread that fills the buffer is a game or render thread and
+/// must not stall for the file (a long write would be a hitch of its own in the timeline).
+inline void Write(State& s) {
+    if (s.written.exchange(true)) {
+        return;
+    }
+    std::thread([&s] { WriteNow(s); }).detach();
 }
 
 inline void Note(Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {

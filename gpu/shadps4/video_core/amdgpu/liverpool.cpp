@@ -2649,7 +2649,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     if (rasterizer && seq != NoSeq) {
         rasterizer->SubmitForSignals();
     }
-    if (seq != NoSeq && BbStats::enabled) {
+    if (seq != NoSeq && BbStats::timing) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
             BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
