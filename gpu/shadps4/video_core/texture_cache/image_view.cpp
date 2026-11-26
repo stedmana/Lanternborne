@@ -123,6 +123,16 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
 
     // bbport BB_IMAGE_FORMAT_LIST: a view format outside the image's list would read UBWC data
     // as the wrong format; say so once per pair.
+    {
+        static const bool audit = [] {
+            const char* v = std::getenv("BB_IMAGE_AUDIT");
+            return v && v[0] == '1';
+        }();
+        if (audit) {
+            AuditNoteView(image.backing->image.image_ci.format,
+                          instance.GetSupportedFormat(format, image.format_features));
+        }
+    }
     if (const auto& bi = image.backing->image; bi.view_format_count != 0) {
         const auto vf = instance.GetSupportedFormat(format, image.format_features);
         const auto end = bi.view_formats.begin() + bi.view_format_count;

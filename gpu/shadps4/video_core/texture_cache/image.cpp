@@ -142,6 +142,14 @@ void UniqueImage::Destroy() {
 /// can be expected to give them UBWC (the rules of its tu_image.cc: a mutable-format image needs a
 /// format list, linear tiling, compressed block formats, multisampled and 3D-with-mips images do
 /// not get it; depth formats and storage usage are listed for the log run to settle).
+static std::mutex audit_view_mutex;
+static std::map<std::string, u64> audit_views;
+
+void AuditNoteView(vk::Format image_format, vk::Format view_format) {
+    std::scoped_lock lock{audit_view_mutex};
+    ++audit_views[vk::to_string(image_format) + " viewed as " + vk::to_string(view_format)];
+}
+
 static void AuditImage(const vk::ImageCreateInfo& ci, u32 list_count, u64 bytes) {
     static const bool on = [] {
         const char* v = std::getenv("BB_IMAGE_AUDIT");
@@ -201,6 +209,13 @@ static void AuditImage(const vk::ImageCreateInfo& ci, u32 list_count, u64 bytes)
     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 60); ++i) {
         std::printf("ImageAudit: %8.2f MiB  %s\n", double(sorted[i].first) / (1024.0 * 1024.0),
                     sorted[i].second.c_str());
+    }
+    {
+        std::scoped_lock views_lock{audit_view_mutex};
+        for (const auto& [text, count] : audit_views) {
+            std::printf("ImageAudit: views %s x%llu\n", text.c_str(),
+                        static_cast<unsigned long long>(count));
+        }
     }
 }
 
@@ -302,6 +317,7 @@ void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool gr
     static constexpr F a2r10[] = {F::eA2R10G10B10UnormPack32, F::eA2R10G10B10UintPack32,
                                   F::eA2R10G10B10SnormPack32, F::eA2R10G10B10SintPack32};
     static constexpr F rgba8_narrow[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb};
+    static constexpr F bgra8_narrow[] = {F::eB8G8R8A8Unorm, F::eB8G8R8A8Srgb};
     if (!is_depth) {
         if (mode == 1) {
             for (const auto g : {std::span<const F>(rgba8), std::span<const F>(bgra8),
@@ -314,7 +330,7 @@ void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool gr
             }
         } else {
             set(rgba8_narrow);
-            set(bgra8);
+            set(bgra8_narrow);
         }
     }
     if (group.empty()) {
