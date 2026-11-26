@@ -56,6 +56,7 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <chrono>
+#include <map>
 #include <cstdio>
 #include <unordered_map>
 
@@ -109,6 +110,48 @@ void LogDepthPass(const VideoCore::Image& image, bool depth_clear, bool stencil_
     }
     rows.clear();
     frames_passes = 0;
+}
+void LogAttachLess(const GraphicsPipeline* pipeline, const RenderState& state,
+                   const AmdGpu::Regs& regs) {
+    if (state.num_color_attachments != 0 || state.depth_stencil_attachment.has_depth ||
+        state.depth_stencil_attachment.has_stencil) {
+        return;
+    }
+    struct Row {
+        u64 count = 0, indices = 0;
+        float vw, vh;
+        int sx, sy;
+        u32 instances;
+        bool ps;
+    };
+    static std::map<std::pair<u64, u64>, Row> rows;
+    static auto last = std::chrono::steady_clock::now();
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    auto& r = rows[{vs.pgm_hash, ps ? ps->pgm_hash : 0}];
+    ++r.count;
+    r.indices += regs.num_indices;
+    r.vw = regs.viewports[0].xscale * 2;
+    r.vh = regs.viewports[0].yscale * 2;
+    r.sx = regs.screen_scissor.bottom_right_x;
+    r.sy = regs.screen_scissor.bottom_right_y;
+    r.instances = regs.num_instances.NumInstances();
+    r.ps = ps != nullptr;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) {
+        return;
+    }
+    last = now;
+    for (const auto& [key, row] : rows) {
+        std::printf("PassLog: no-attachment draws vs %016llx ps %016llx x%llu avg indices %llu "
+                    "instances %u viewport %.0fx%.0f scissor br %dx%d\n",
+                    static_cast<unsigned long long>(key.first),
+                    static_cast<unsigned long long>(key.second),
+                    static_cast<unsigned long long>(row.count),
+                    static_cast<unsigned long long>(row.indices / row.count), row.instances, row.vw,
+                    row.vh, row.sx, row.sy);
+    }
+    rows.clear();
 }
 } // namespace
 
@@ -2257,6 +2300,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (PassLogOn()) {
+        LogAttachLess(pipeline, state, regs);
+    }
     if (occlusion) {
         occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
     }
@@ -2425,6 +2471,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (PassLogOn()) {
+        LogAttachLess(pipeline, state, regs);
+    }
     if (occlusion) {
         occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
     }
