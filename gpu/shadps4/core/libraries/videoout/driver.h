@@ -44,6 +44,8 @@ struct VideoOutPort {
     /// bbport BB_FLIP_EARLY: flips whose count and event were reported when the guest submitted
     /// them; FlipDone skips that part once for each.
     std::atomic<s32> early_reports{0};
+    /// bbport BB_FLIP_EARLY=2: flips queued for the present thread / flips reported to the guest.
+    std::atomic<u64> flips_queued{0}, flips_reported{0};
     bool is_open = false;
     bool is_hdr = false;
 
@@ -111,6 +113,7 @@ private:
         s64 flip_arg;
         s32 index;
         bool eop;
+        bool early = false; ///< bbport BB_FLIP_EARLY=2: count and event already reported
 
         operator bool() const noexcept {
             return frame != nullptr;

@@ -1120,8 +1120,10 @@ void VideoOutDriver::FlipDone(const Request& req) {
 
     auto* port = req.port;
     // bbport BB_FLIP_EARLY: the count, pending number and event went to the guest at its submit.
-    if (!req.eop && port->early_reports.load(std::memory_order_acquire) > 0) {
-        port->early_reports.fetch_sub(1, std::memory_order_acq_rel);
+    if (req.early || (!req.eop && port->early_reports.load(std::memory_order_acquire) > 0)) {
+        if (!req.early) {
+            port->early_reports.fetch_sub(1, std::memory_order_acq_rel);
+        }
         std::unique_lock lock{port->port_mutex};
         port->flip_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
         port->flip_status.tsc = Libraries::Kernel::sceKernelReadTsc();
@@ -1176,6 +1178,7 @@ void VideoOutDriver::ReportFlip(VideoOutPort* port, s64 flip_arg, bool eop) {
                                         (flip_arg << 16)));
         }
     }
+    port->flips_reported.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void VideoOutDriver::DrawBlankFrame() {
@@ -1192,6 +1195,17 @@ void VideoOutDriver::DrawLastFrame() {
             presenter->Present(frame, true);
         }
     }, true);
+}
+
+/// bbport BB_FLIP_EARLY: 1 = at the guest's sceVideoOutSubmitFlip; 2 = when the flip has been
+/// decoded and queued (the frame's commands are all consumed), if the present thread has no flip
+/// waiting for its slot; 0 (default) = when the present thread takes it (after its slot).
+static int FlipEarlyMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("BB_FLIP_EARLY");
+        return env ? std::atoi(env) : 0;
+    }();
+    return mode;
 }
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
@@ -1218,10 +1232,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         // bbport BB_FLIP_EARLY=1 (experiment, off): the guest is told the flip is done (count,
         // pending number, event) when it submits it, not when the frame has been decoded and
         // queued, so its next frame's work overlaps the decoder's tail. See gpu.md (iteration 2).
-        static const bool early = [] {
-            const char* env = std::getenv("BB_FLIP_EARLY");
-            return env && env[0] == '1';
-        }();
+        static const bool early = FlipEarlyMode() == 1;
         if (early) {
             port->early_reports.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -1255,6 +1266,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     }
     Vulkan::Frame* const generated = presenter->TakeGeneratedFrame();
 
+    bool report_early = false;
     {
         std::unique_lock lock{mutex};
         // bbport: Lantern Engine's low latency: at most one flip queued (a wait of up to 100 ms
@@ -1262,6 +1274,14 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         if (BbSettings::LowLatency()) {
             request_taken.wait_for(lock, std::chrono::milliseconds(100), [this] { return requests.empty(); });
         }
+        // bbport BB_FLIP_EARLY=2: the flip is reported to the guest now, with the frame decoded and
+        // queued, instead of after the present thread's slot (a vblank-quantised wait of 0-8 ms,
+        // mean 7 ms with the Thor's 120 Hz grid). Only while no earlier flip waits for its slot
+        // (the guest is then at most one flip ahead of the display, so a frame limit still holds)
+        // and never for blank flips.
+        const u64 queued_before = port->flips_queued.fetch_add(1, std::memory_order_acq_rel);
+        report_early = FlipEarlyMode() == 2 && index != -1 && requests.empty() &&
+                       port->flips_reported.load(std::memory_order_acquire) == queued_before;
         requests.push({
             .frame = frame,
             .generated = generated,
@@ -1269,9 +1289,13 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .flip_arg = flip_arg,
             .index = index,
             .eop = is_eop,
+            .early = report_early,
         });
     }
     request_cv.notify_one();
+    if (report_early) {
+        ReportFlip(port, flip_arg, is_eop);
+    }
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
