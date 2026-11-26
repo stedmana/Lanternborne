@@ -50,6 +50,8 @@ enum Event : std::uint32_t {
     SwapPresentBegin,  ///< vkQueuePresentKHR
     SwapPresentEnd,
     Flip,              ///< the video-out flip (the frame the benchmark counts): arg: bench window id (0 none)
+    TimerSlow,         ///< a BbStats::Timer section over 0.3 ms: arg: which (1 protect, 2 write fault, 3 read fault, 4 resident, 5 refresh, 6 other), arg2: tid << 40 | ns
+    LockWait,          ///< a region/page lock wait over 0.3 ms: arg: the caller's address (low 32 bits), arg2: tid << 40 | ns
 };
 
 struct Entry {
@@ -102,6 +104,26 @@ inline std::int64_t Now() {
 
 inline void WriteNow(State& s) {
     if (FILE* f = std::fopen(s.path, "w")) {
+        // thread names and the library map, to name the tids and callers of TimerSlow / LockWait
+        if (FILE* t = std::fopen("/proc/self/maps", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), t)) {
+                if (std::strstr(line, "libbbgpu") && std::strstr(line, "r-xp")) {
+                    std::fprintf(f, "# map %s", line);
+                }
+            }
+            std::fclose(t);
+        }
+        for (int tid = 1; tid < 1 << 16; ++tid) {
+            char path[64], name[64] = {};
+            std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            if (FILE* c = std::fopen(path, "r")) {
+                if (std::fgets(name, sizeof(name), c)) {
+                    std::fprintf(f, "# thread %d %s", tid, name);
+                }
+                std::fclose(c);
+            }
+        }
         const std::uint64_t used = std::min<std::uint64_t>(s.next.load(), Capacity);
         for (std::uint64_t i = 0; i < used; ++i) {
             const auto& e = s.entries[i];

@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "bbport_cpu.h"
+#include "bbport_timeline.h"
 
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -136,11 +137,16 @@ private:
         }
         return false;
     }
-    void NoteWait(std::chrono::steady_clock::time_point start) {
+    void NoteWait(std::chrono::steady_clock::time_point start, const void* caller) {
         const auto ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start)
                 .count());
+        if (ns >= 300000) { // BB_TIMELINE: a long wait, with the thread and the lock's caller
+            BbTimeline::Note(BbTimeline::LockWait,
+                             std::uint32_t(reinterpret_cast<std::uintptr_t>(caller)),
+                             (std::uint64_t(::syscall(SYS_gettid)) << 40) | ns);
+        }
         BbFault::lock_waits.fetch_add(1, std::memory_order_relaxed);
         BbFault::lock_wait_ns.fetch_add(ns, std::memory_order_relaxed);
         if (BbFault::in_fault_path) {
@@ -150,15 +156,16 @@ private:
     }
     [[gnu::noinline]] void LockSlow() {
         const auto start = std::chrono::steady_clock::now();
+        const void* const caller = __builtin_return_address(0);
         if (BbFault::SpinOnly()) {
             while (!TrySpin(1u << 16)) {
             }
-            NoteWait(start);
+            NoteWait(start, caller);
             return;
         }
         // Region locks guard short sections: most waits end within a few hundred iterations.
         if (TrySpin(256)) {
-            NoteWait(start);
+            NoteWait(start, caller);
             return;
         }
         // Drepper's futex mutex: 0 free, 1 locked, 2 locked with sleepers.
@@ -170,7 +177,7 @@ private:
             syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&state), FUTEX_WAIT_PRIVATE, 2,
                     nullptr, nullptr, 0);
         }
-        NoteWait(start);
+        NoteWait(start, caller);
     }
 
     std::atomic<std::uint32_t> state{0};

@@ -7,6 +7,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "bbport_timeline.h"
 
 extern "C" std::uint64_t runtime_disabled_optimizations;
 /// Temporary experiment bits: the second number in BB_TOGGLE_FILE (runtime_memory.c).
@@ -174,10 +178,16 @@ struct Timer {
         if (!timing) {
             return;
         }
-        total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start)
-                            .count(),
-                        std::memory_order_relaxed);
+                            .count();
+        total.fetch_add(ns, std::memory_order_relaxed);
+        if (ns >= 300000) { // BB_TIMELINE: a slow section, with its thread (see TimerSlow)
+            const unsigned which = &total == &t_protect ? 1 : &total == &t_write_faults ? 2 : &total == &t_read_faults ? 3
+                                 : &total == &t_resident ? 4 : &total == &t_refresh ? 5 : 6;
+            BbTimeline::Note(BbTimeline::TimerSlow, which,
+                             (std::uint64_t(::syscall(SYS_gettid)) << 40) | std::uint64_t(ns));
+        }
     }
 };
 /// Wall time the GPU command thread waited for guest submissions (ns).
