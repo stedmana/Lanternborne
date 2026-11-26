@@ -1466,6 +1466,9 @@ void TemporalUpscaler::Run() {
 
     const bool has_reactive = mask_ready || RecordReactive(input_color_view);
 
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(0xF5A2ull, [] { return std::string{"upscaler RunScaled: GSR2 and its barriers"}; });
+    }
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (frame_ms <= 0.0f || frame_ms > 200.0f) {
@@ -2177,6 +2180,9 @@ void TemporalUpscaler::RunScaled() {
     barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
             all, vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(0xF5A1ull, [] { return std::string{"upscaler RunScaled: camera motion pass"}; });
+    }
     camera_motion.RecordMotion(depth_view, *motion_view, w, h);
     barrier(vk::Image(motion_image), vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral,
             vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
@@ -2204,6 +2210,9 @@ void TemporalUpscaler::RunScaled() {
             // display-referred color too); the blit below writes it to the UI image.
             fsr4_linear_frame = false;
             ok4 = RecordGsr2(cmdbuf, color_view, depth_view, w, h, ow, oh, frame_ms);
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->Mark(0xF5A3ull, [] { return std::string{"upscaler RunScaled: after GSR2 until the next pass"}; });
+    }
         } else if (UseDlss()) {
             fsr4_linear_frame = false;
             ok4 = RecordDlss(cmdbuf,
