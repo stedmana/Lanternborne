@@ -97,7 +97,7 @@ public:
 /// bbport BB_IMAGE_FORMAT_LIST: sets the view format list of a mutable-format colour image (before
 /// Create). group_only: nothing when the format has no known group (instead of a list of itself).
 void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth = false,
-                     bool group_only = false, bool render_target = false);
+                     bool group_only = false, bool render_target = false, u32 pixels = 0);
 /// bbport BB_IMAGE_AUDIT: a view of an image of `image_format` in `view_format` was created.
 void AuditNoteView(vk::Format image_format, vk::Format view_format, u32 width, u32 height,
                    bool storage);

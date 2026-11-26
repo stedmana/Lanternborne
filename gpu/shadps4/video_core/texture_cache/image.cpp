@@ -285,7 +285,7 @@ static u32 FormatListMode() {
 }
 
 void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool group_only,
-                     bool render_target) {
+                     bool render_target, u32 pixels) {
     using F = vk::Format;
     const u32 mode = FormatListMode();
     if (mode == 0) {
@@ -328,7 +328,24 @@ void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool gr
         // Modes 3 and 4: images made for a render target get the compatible lists (3: the
         // UNORM/SRGB pairs; 4: also the RGBA8 <-> BGRA8 views of one image); every other image the
         // broad list of mode 1 (the game views its textures as UINT and the like).
-        if (mode >= 3 && render_target) {
+        // Modes 5 and 6 (by what the log run saw): the RGBA8 and BGRA8 images the size of a render
+        // target (480x270 and up) get the compatible lists (5: the UNORM/SRGB pairs; 6: one group
+        // of the four), the smaller ones (textures, viewed as UINT) the broad list; every other
+        // format gets a list of itself (the log run saw them viewed only as themselves).
+        if (mode >= 5) {
+            const bool family = std::ranges::contains(rgba8, base) || std::ranges::contains(bgra8, base);
+            if (family && pixels >= 480u * 270u) {
+                if (mode == 5) {
+                    set(rgba8_narrow);
+                    set(bgra8_narrow);
+                } else {
+                    set(rgba8_bgra_quad);
+                }
+            } else if (family) {
+                set(rgba8);
+                set(bgra8);
+            }
+        } else if (mode >= 3 && render_target) {
             if (mode == 3) {
                 set(rgba8_narrow);
                 set(bgra8_narrow);
@@ -445,7 +462,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
     FillViewFormats(backing->image, supported_format, info.props.is_depth, false,
-                    info.from_color_buffer);
+                    info.from_color_buffer, info.size.width * info.size.height);
     backing->image.Create(image_ci);
 
     // Lantern Engine: the name is formatted only when debug utils is loaded.
