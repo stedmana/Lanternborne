@@ -117,6 +117,7 @@ BB_FAULT_PREPARE	bool	native,shell
 BB_FAULT_RESTORE	bool	native
 BB_FAULT_SKIP_TEXTURES	bool	native
 BB_FAULT_SPINLOCK	bool	native,shell
+BB_FAULT_SPIN_US	int	native
 BB_FAULT_WINDOW	int	native
 BB_FENCE_DELAY_TEST	bool	native
 BB_FENCE_ORDER	string	native

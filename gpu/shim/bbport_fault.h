@@ -37,6 +37,17 @@ inline bool DrainAlways() {
     }();
     return always;
 }
+/// BB_FAULT_SPIN_US=<n> (default 0 = as before): a waiter spins this many microseconds before it sleeps in the
+/// futex. The 1 ms lock waits of the guest threads in the write-fault path are mostly the wake-up of a sleeping waiter
+/// on busy cores (run queue delay), not the holder's work.
+inline std::uint32_t SpinMicros() {
+    static const std::uint32_t us = [] {
+        const char* env = std::getenv("BB_FAULT_SPIN_US");
+        const long v = env ? std::atol(env) : 0;
+        return std::uint32_t(v < 0 ? 0 : v > 5000 ? 5000 : v);
+    }();
+    return us;
+}
 inline bool SpinOnly() {
     static const bool spin = [] {
         const char* env = std::getenv("BB_FAULT_SPINLOCK");
@@ -167,6 +178,15 @@ private:
         if (TrySpin(256)) {
             NoteWait(start, caller);
             return;
+        }
+        if (const std::uint32_t us = BbFault::SpinMicros()) {
+            const auto deadline = start + std::chrono::microseconds(us);
+            do {
+                if (TrySpin(64)) {
+                    NoteWait(start, caller);
+                    return;
+                }
+            } while (std::chrono::steady_clock::now() < deadline);
         }
         // Drepper's futex mutex: 0 free, 1 locked, 2 locked with sleepers.
         for (;;) {
