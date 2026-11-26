@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <sched.h>
@@ -31,6 +32,27 @@ inline void MakeBackground() {
     sched_param param{};
     if (sched_setscheduler(0, SCHED_IDLE, &param) != 0) {
         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
+    }
+}
+
+/// bbport BB_RENDER_NICE=<-20..-1> (default off): the frame-critical render threads (GPU command
+/// thread, draw recording thread, Vulkan recorder) run at this nice level (Android lets an app
+/// lower its own threads to about -16). On the Thor they wait 20-40% as long for a core as they
+/// run (schedstat run delay) behind the game's ~25 other busy threads.
+inline void RaiseRenderThread(const char* what) {
+    static const int nice = [] {
+        const char* env = std::getenv("BB_RENDER_NICE");
+        return env ? std::clamp(std::atoi(env), -20, 0) : 0;
+    }();
+    if (nice == 0) {
+        return;
+    }
+    const int result = setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), nice);
+    static std::atomic<int> said{0};
+    if (said.fetch_add(1) < 4) {
+        std::printf("Threads: %s at nice %d (BB_RENDER_NICE)%s
+", what, nice,
+                    result == 0 ? "" : ": refused");
     }
 }
 

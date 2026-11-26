@@ -168,6 +168,7 @@ void Liverpool::Process(std::stop_token stoken) {
     // bbport BB_GPUCOMM_CPUS (e.g. 7, the Thor's prime core): this thread is in every frame's
     // critical path but light once it waits instead of spinning.
     BbThreads::PinFromEnv("BB_GPUCOMM_CPUS", "the GPU command processor");
+    BbThreads::RaiseRenderThread("the GPU command processor");
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         BbStats::gpu_thread_clock.store(static_cast<int>(clock));
     }

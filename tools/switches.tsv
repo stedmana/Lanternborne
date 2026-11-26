@@ -437,6 +437,7 @@ BB_READBACK_QUEUE	bool	native
 BB_READ_FILTER	bool	native
 BB_RECORDER_TRACE	bool	native
 BB_REFLECTION_PASSES	bool	native
+BB_RENDER_NICE	int	native
 BB_RENDER_RES	string	native,shell
 BB_RESIDENCY_MIX	bool	native
 BB_RESIDENCY_REPORT	string	native
