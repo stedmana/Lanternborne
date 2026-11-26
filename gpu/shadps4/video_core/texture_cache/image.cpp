@@ -145,9 +145,12 @@ void UniqueImage::Destroy() {
 static std::mutex audit_view_mutex;
 static std::map<std::string, u64> audit_views;
 
-void AuditNoteView(vk::Format image_format, vk::Format view_format) {
+void AuditNoteView(vk::Format image_format, vk::Format view_format, u32 width, u32 height,
+                   bool storage) {
     std::scoped_lock lock{audit_view_mutex};
-    ++audit_views[vk::to_string(image_format) + " viewed as " + vk::to_string(view_format)];
+    ++audit_views[std::to_string(width) + "x" + std::to_string(height) + " " +
+                  vk::to_string(image_format) + " viewed as " + vk::to_string(view_format) +
+                  (storage ? " (storage)" : "")];
 }
 
 static void AuditImage(const vk::ImageCreateInfo& ci, u32 list_count, u64 bytes) {

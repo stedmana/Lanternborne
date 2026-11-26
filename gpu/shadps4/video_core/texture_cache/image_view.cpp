@@ -130,7 +130,8 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         }();
         if (audit) {
             AuditNoteView(image.backing->image.image_ci.format,
-                          instance.GetSupportedFormat(format, image.format_features));
+                          instance.GetSupportedFormat(format, image.format_features),
+                          image.info.size.width, image.info.size.height, info.is_storage);
         }
     }
     if (const auto& bi = image.backing->image; bi.view_format_count != 0) {

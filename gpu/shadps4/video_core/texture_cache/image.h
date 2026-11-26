@@ -99,7 +99,8 @@ public:
 void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth = false,
                      bool group_only = false);
 /// bbport BB_IMAGE_AUDIT: a view of an image of `image_format` in `view_format` was created.
-void AuditNoteView(vk::Format image_format, vk::Format view_format);
+void AuditNoteView(vk::Format image_format, vk::Format view_format, u32 width, u32 height,
+                   bool storage);
 
 struct Image {
     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
