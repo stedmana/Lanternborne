@@ -132,6 +132,7 @@ public:
             }
         } else {
             // bbport: spin briefly, then sleep until stage B publishes `consumed`.
+            SetWakeTarget(head, NoPacket);
             BbWait::SpinThenWait(consumed_event, [this] {
                 return consumed.load(std::memory_order_acquire) == head;
             });
@@ -172,6 +173,7 @@ public:
             }
         } else {
             // consumed_packets advances before `consumed`, whose store notifies.
+            SetWakeTarget(NoPosition, number);
             BbWait::SpinThenWait(consumed_event, [this, number] { return ReachedPacket(number); });
         }
         const u64 waited = BbCpu::Cycles() - start;
@@ -222,6 +224,7 @@ private:
             }
             return;
         }
+        SetWakeTarget(at + size > Capacity ? at + size - Capacity : 0, NoPacket);
         BbWait::SpinThenWait(consumed_event, [this, at, size] {
             return at + size - consumed.load(std::memory_order_acquire) <= Capacity;
         });
@@ -230,7 +233,33 @@ private:
     /// Stage B: publishes its position and wakes stage A when it sleeps in a wait above.
     void PublishConsumed(u64 at) {
         consumed.store(at, std::memory_order_release);
-        consumed_event.Notify();
+        // bbport (BB_PIPE_WAKE_TARGET, default on): stage A sleeps for a position, not for every
+        // packet: a futex wake per packet while it waits for a drain cost stage B ~4.5% of its time
+        // (and woke stage A to sleep again). Dekker pairing with SetWakeTarget: the waiter stores
+        // its target, then (Event::Wait) registers and re-checks `consumed`.
+        if (!WakeTargetEnabled()) {
+            consumed_event.Notify();
+            return;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (at >= wake_position.load(std::memory_order_relaxed) ||
+            consumed_packets.load(std::memory_order_relaxed) >= wake_packet.load(std::memory_order_relaxed)) {
+            consumed_event.Notify();
+        }
+    }
+
+    static constexpr u64 NoPosition = ~0ull, NoPacket = ~0ull;
+    static bool WakeTargetEnabled() {
+        static const bool on = [] {
+            const char* env = std::getenv("BB_PIPE_WAKE_TARGET");
+            return !(env && env[0] == '0');
+        }();
+        return on;
+    }
+    /// Stage A, before it waits: the position (`consumed`) or packet number stage B must reach.
+    void SetWakeTarget(u64 position, u64 packet) {
+        wake_position.store(position, std::memory_order_relaxed);
+        wake_packet.store(packet, std::memory_order_seq_cst);
     }
 
     void Run(std::stop_token stop) {
@@ -310,6 +339,8 @@ private:
     alignas(64) std::atomic<u64> consumed{0};
     std::atomic<u64> consumed_packets{0}; ///< packets stage B has run (NextPacket numbers)
     BbWait::Event consumed_event;         ///< stage A sleeps on it for `consumed` (Drain etc.)
+    std::atomic<u64> wake_position{0};    ///< what stage A waits for (SetWakeTarget)
+    std::atomic<u64> wake_packet{0};
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};
