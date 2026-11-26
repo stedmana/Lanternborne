@@ -45,7 +45,9 @@ struct VideoOutPort {
     /// them; FlipDone skips that part once for each.
     std::atomic<s32> early_reports{0};
     /// bbport BB_FLIP_EARLY=2: flips queued for the present thread / flips reported to the guest.
-    std::atomic<u64> flips_queued{0}, flips_reported{0};
+    std::atomic<u64> flips_queued{0}, flips_reported{0}, flips_presented{0};
+    std::mutex report_mutex;
+    std::deque<std::pair<s64, bool>> unreported; ///< (flip arg, eop) of the queued flips not reported yet
     bool is_open = false;
     bool is_hdr = false;
 
@@ -114,6 +116,7 @@ private:
         s32 index;
         bool eop;
         bool early = false; ///< bbport BB_FLIP_EARLY=2: count and event already reported
+        u64 seq = 0;        ///< bbport BB_FLIP_EARLY=2: the flip's place in the queue
 
         operator bool() const noexcept {
             return frame != nullptr;
@@ -125,6 +128,8 @@ private:
     void FlipDone(const Request& req);
     /// The count, pending number and event of a flip (the part BB_FLIP_EARLY moves forward).
     void ReportFlip(VideoOutPort* port, s64 flip_arg, bool eop);
+    /// BB_FLIP_EARLY=2: reports the queued flips up to `seq` in order (those not reported yet).
+    void ReportFlipsUpTo(VideoOutPort* port, u64 seq);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
