@@ -266,6 +266,7 @@ BB_HOT_PERIOD_S	string	native
 BB_HOT_STREAK	string	native
 BB_HUD_ANCHOR	bool	native
 BB_HUD_DX	float	native
+BB_IMAGE_AUDIT	bool	native
 BB_IMAGE_COPY_LOG	string	native
 BB_IMAGE_FORMAT_LIST	int	native
 BB_IMAGE_FREE_DELAY_FRAMES	int	native

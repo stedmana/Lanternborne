@@ -5,6 +5,10 @@
 #include <atomic>
 #include <cstdio>
 #include <algorithm>
+#include <chrono>
+#include <map>
+#include <string>
+#include <vector>
 #include <mutex>
 #include <span>
 #include <ranges>
@@ -133,6 +137,73 @@ void UniqueImage::Destroy() {
     }
 }
 
+/// bbport BB_IMAGE_AUDIT=1: every 20 s, the images created since the start grouped by format,
+/// size, usage, flags and samples: count, bytes (the driver's allocation size) and whether Turnip
+/// can be expected to give them UBWC (the rules of its tu_image.cc: a mutable-format image needs a
+/// format list, linear tiling, compressed block formats, multisampled and 3D-with-mips images do
+/// not get it; depth formats and storage usage are listed for the log run to settle).
+static void AuditImage(const vk::ImageCreateInfo& ci, u32 list_count, u64 bytes) {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_IMAGE_AUDIT");
+        return v && v[0] == '1';
+    }();
+    if (!on) {
+        return;
+    }
+    struct Group {
+        u64 count = 0, bytes = 0;
+        std::string text;
+    };
+    static std::mutex mutex;
+    static std::map<std::string, Group> groups;
+    static auto last = std::chrono::steady_clock::now();
+    const auto format = vk::to_string(ci.format);
+    const bool mutable_format = bool(ci.flags & vk::ImageCreateFlagBits::eMutableFormat);
+    const bool storage = bool(ci.usage & vk::ImageUsageFlagBits::eStorage);
+    const bool depth = format.find("D16") != std::string::npos ||
+                       format.find("D32") != std::string::npos ||
+                       format.find("D24") != std::string::npos ||
+                       format.find("S8") != std::string::npos;
+    const bool compressed = format.find("Bc") != std::string::npos ||
+                            format.find("Astc") != std::string::npos ||
+                            format.find("Etc2") != std::string::npos;
+    const char* ubwc = ci.tiling != vk::ImageTiling::eOptimal ? "NO linear"
+                       : compressed                           ? "NO compressed"
+                       : ci.samples != vk::SampleCountFlagBits::e1 ? "NO msaa"
+                       : (ci.imageType == vk::ImageType::e3D && ci.mipLevels > 1) ? "NO 3D mips"
+                       : (mutable_format && list_count == 0) ? "NO mutable, no list"
+                       : depth                               ? "depth (unknown)"
+                                                             : "likely";
+    char key[512];
+    std::snprintf(key, sizeof(key), "%ux%ux%u m%u l%u s%u %s usage %s flags %s list %u : %s",
+                  ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                  ci.arrayLayers, u32(ci.samples), format.c_str(),
+                  vk::to_string(ci.usage).c_str(), vk::to_string(ci.flags).c_str(), list_count,
+                  ubwc);
+    std::scoped_lock lock{mutex};
+    auto& group = groups[key];
+    ++group.count;
+    group.bytes += bytes;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(20)) {
+        return;
+    }
+    last = now;
+    std::vector<std::pair<u64, std::string>> sorted;
+    u64 total = 0;
+    for (const auto& [k, g] : groups) {
+        sorted.emplace_back(g.bytes, k + " x" + std::to_string(g.count));
+        total += g.bytes;
+    }
+    std::ranges::sort(sorted, std::greater{});
+    std::printf("ImageAudit: %zu kinds, %.1f MiB created in total\n", sorted.size(),
+                double(total) / (1024.0 * 1024.0));
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 60); ++i) {
+        std::printf("ImageAudit: %8.2f MiB  %s\n", double(sorted[i].first) / (1024.0 * 1024.0),
+                    sorted[i].second.c_str());
+    }
+}
+
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci_in) {
     this->image_ci = image_ci_in;
     this->image_ci.pNext = nullptr; // a chained list below is local; the stored copy is reused
@@ -178,6 +249,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci_in) {
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
+    AuditImage(image_ci, view_format_count, size_bytes);
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
 }
 
