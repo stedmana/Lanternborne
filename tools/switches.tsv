@@ -511,6 +511,7 @@ BB_THERMAL_LOG	string	native
 BB_THOR_CPUS	string	shell
 BB_TILE_BACK_LOG	string	native
 BB_TIMELINE	string	native
+BB_TIMELINE_SECS	float	native
 BB_TIMELINE_START	float	native
 BB_TIMEOUT	string	shell
 BB_TOGGLE_FILE	string	native

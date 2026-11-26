@@ -2,9 +2,12 @@
 // bbport BB_TIMELINE=<file>: a timeline of the frame's way to the GPU (guest submissions and
 // waits, decoding, Vulkan submissions, GPU completion), to see where the GPU waits for work.
 // Recording starts BB_TIMELINE_START seconds (default 30) after the first event and stops when
-// the buffer is full (~15 s of play); the file is then written once: "ns event arg arg2" per line.
+// the buffer is full (~15 s of play) or BB_TIMELINE_SECS (default: none) seconds later; the file is
+// then written once: "ns event arg arg2" per line. With it GpuBusy stamps every submission (the
+// queue submit time, and the GPU's own begin/end of it in device ns: GpuSpanBegin/GpuSpanEnd).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -27,6 +30,9 @@ enum Event : std::uint32_t {
     FrameRetired,      ///< arg: frame
     DecoderIdleBegin,  ///< the GPU command thread has nothing to decode
     DecoderIdleEnd,
+    QueueSubmit,       ///< vkQueueSubmit about to be called: arg: tick, arg2: command buffers
+    GpuSpanBegin,      ///< the GPU started the submission of `arg` (tick): arg2: device ns
+    GpuSpanEnd,        ///< the GPU finished it: arg2: device ns
 };
 
 struct Entry {
@@ -46,6 +52,10 @@ struct State {
     }();
     std::atomic<std::int64_t> first_ns{0};
     std::atomic<std::uint64_t> next{0};
+    std::int64_t secs_ns = [] {
+        const char* env = std::getenv("BB_TIMELINE_SECS");
+        return std::int64_t(env ? std::atof(env) * 1e9 : 0.0);
+    }();
     std::atomic<bool> written{false};
     std::unique_ptr<Entry[]> entries = path ? std::make_unique<Entry[]>(Capacity) : nullptr;
 };
@@ -64,7 +74,8 @@ inline void Write(State& s) {
         return;
     }
     if (FILE* f = std::fopen(s.path, "w")) {
-        for (std::uint64_t i = 0; i < Capacity; ++i) {
+        const std::uint64_t used = std::min<std::uint64_t>(s.next.load(), Capacity);
+        for (std::uint64_t i = 0; i < used; ++i) {
             const auto& e = s.entries[i];
             std::fprintf(f, "%llu %u %u %llu\n", (unsigned long long)e.ns, e.event, e.arg,
                          (unsigned long long)e.arg2);
@@ -86,6 +97,10 @@ inline void Note(Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {
         first = s.first_ns.load(std::memory_order_relaxed);
     }
     if (now - first < s.start_ns) {
+        return;
+    }
+    if (s.secs_ns && now - first > s.start_ns + s.secs_ns) {
+        Write(s);
         return;
     }
     const std::uint64_t index = s.next.fetch_add(1, std::memory_order_relaxed);

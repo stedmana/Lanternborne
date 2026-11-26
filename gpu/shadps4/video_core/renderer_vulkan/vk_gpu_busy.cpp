@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <mutex>
 
+#include "bbport_timeline.h"
 #include "lantern_meter.h"
 #include "video_core/renderer_vulkan/vk_gpu_busy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -65,6 +66,9 @@ void CollectLocked(Pool& p) {
         if (words[1] && words[3]) {
             const u64 begin = words[0] & p.mask;
             u64 end = words[2] & p.mask;
+            // BB_TIMELINE: the GPU's own span of this submission (device ns), for the offline gaps.
+            BbTimeline::Note(BbTimeline::GpuSpanBegin, p.ticks[slot], u64(double(begin) * p.period_ns));
+            BbTimeline::Note(BbTimeline::GpuSpanEnd, p.ticks[slot], u64(double(end) * p.period_ns));
             if (end < begin && p.mask != ~u64{0}) {
                 end += p.mask + 1;
             }
@@ -98,7 +102,7 @@ void Collect() {
 } // namespace
 
 void Init(const Instance& instance, Scheduler& watched) {
-    if (!Lantern::Meter::On() || g_pool.load(std::memory_order_acquire)) {
+    if (!(Lantern::Meter::On() || BbTimeline::Get().path) || g_pool.load(std::memory_order_acquire)) {
         return;
     }
     const vk::PhysicalDevice gpu = instance.GetPhysicalDevice();
@@ -182,6 +186,7 @@ u32 Wrap(const Scheduler* owner, vk::CommandBuffer* cmdbufs, u32 count, u64 tick
     const u32 slot = u32(p->head % kSlots);
     ++p->head;
     p->ticks[slot] = tick;
+    BbTimeline::Note(BbTimeline::QueueSubmit, tick, count);
     for (u32 i = count; i > 0; --i) {
         cmdbufs[i] = cmdbufs[i - 1];
     }
