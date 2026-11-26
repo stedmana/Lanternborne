@@ -519,6 +519,7 @@ BB_UBO_EXACT	string	native
 BB_UBO_FLATBUF	string	native
 BB_UBO_STAGES	string	native
 BB_UFFD	bool	native,shell
+BB_UI_FORMAT_LIST	bool	native
 BB_UI_TRACE	string	native
 BB_UI_TRIGGER_VS	int	native
 BB_UMA	bool	native,shell

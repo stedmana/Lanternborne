@@ -38,6 +38,17 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+namespace {
+/// bbport BB_UI_FORMAT_LIST=1: the UI target and the display image (mutable format, no format list
+/// by default: Turnip turns UBWC off on them) get the view format list of BB_IMAGE_FORMAT_LIST.
+bool UiFormatList() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_UI_FORMAT_LIST");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+} // namespace
 
 namespace {
 
@@ -1870,6 +1881,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
         ui_view.reset();
         ui_storage_view.reset();
         ui_image = VideoCore::UniqueImage(device, allocator);
+        if (UiFormatList()) VideoCore::FillViewFormats(ui_image, color, false, true);
         ui_image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage,
             .imageType = vk::ImageType::e2D,
@@ -2495,6 +2507,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
         display.width = ui_width;
         display.height = ui_height;
         display.image = VideoCore::UniqueImage(device, instance.GetAllocator());
+        if (UiFormatList()) VideoCore::FillViewFormats(display.image, display.format, false, true);
         display.image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat,
             .imageType = vk::ImageType::e2D,

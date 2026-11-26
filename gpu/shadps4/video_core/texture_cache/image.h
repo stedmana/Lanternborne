@@ -94,6 +94,11 @@ public:
     u32 view_format_count{};
 };
 
+/// bbport BB_IMAGE_FORMAT_LIST: sets the view format list of a mutable-format colour image (before
+/// Create). group_only: nothing when the format has no known group (instead of a list of itself).
+void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth = false,
+                     bool group_only = false);
+
 struct Image {
     explicit Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime,
                    Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);

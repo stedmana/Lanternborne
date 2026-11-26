@@ -194,7 +194,7 @@ static u32 FormatListMode() {
     return mode;
 }
 
-static void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth) {
+void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool group_only) {
     using F = vk::Format;
     const u32 mode = FormatListMode();
     if (mode == 0) {
@@ -246,6 +246,9 @@ static void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth) 
         }
     }
     if (group.empty()) {
+        if (group_only) {
+            return;
+        }
         image.view_formats[0] = base;
         image.view_format_count = 1;
         return;
