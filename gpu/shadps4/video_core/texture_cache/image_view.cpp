@@ -123,6 +123,35 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
 
     // bbport BB_IMAGE_FORMAT_LIST: a view format outside the image's list would read UBWC data
     // as the wrong format; say so once per pair.
+    // bbport BB_IMAGE_FORMAT_LIST: a B8G8R8A8 view of an image whose list has the R8G8B8A8 format of
+    // the same type (the compatible lists of the scene targets) is made as that view with red and
+    // blue swapped in the component mapping: the same texels, and the view stays in the list.
+    vk::ComponentMapping mapping = info.mapping;
+    if (!info.is_storage && image.backing->image.view_format_count != 0) {
+        const auto& bi = image.backing->image;
+        const auto end = bi.view_formats.begin() + bi.view_format_count;
+        const auto wanted = instance.GetSupportedFormat(format, image.format_features);
+        if ((wanted == vk::Format::eB8G8R8A8Srgb || wanted == vk::Format::eB8G8R8A8Unorm) &&
+            std::find(bi.view_formats.begin(), end, wanted) == end) {
+            const auto alias = wanted == vk::Format::eB8G8R8A8Srgb ? vk::Format::eR8G8B8A8Srgb
+                                                                    : vk::Format::eR8G8B8A8Unorm;
+            if (std::find(bi.view_formats.begin(), end, alias) != end) {
+                const auto swap = [](vk::ComponentSwizzle c, vk::ComponentSwizzle self) {
+                    if (c == vk::ComponentSwizzle::eIdentity) {
+                        c = self;
+                    }
+                    return c == vk::ComponentSwizzle::eR   ? vk::ComponentSwizzle::eB
+                           : c == vk::ComponentSwizzle::eB ? vk::ComponentSwizzle::eR
+                                                           : c;
+                };
+                mapping = {swap(info.mapping.r, vk::ComponentSwizzle::eR),
+                           swap(info.mapping.g, vk::ComponentSwizzle::eG),
+                           swap(info.mapping.b, vk::ComponentSwizzle::eB),
+                           swap(info.mapping.a, vk::ComponentSwizzle::eA)};
+                format = alias;
+            }
+        }
+    }
     {
         static const bool audit = [] {
             const char* v = std::getenv("BB_IMAGE_AUDIT");
@@ -164,7 +193,7 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         .image = image.GetImage(),
         .viewType = ConvertImageViewType(info.type),
         .format = instance.GetSupportedFormat(format, image.format_features),
-        .components = info.mapping,
+        .components = mapping,
         .subresourceRange{
             .aspectMask = aspect,
             .baseMipLevel = info.range.base.level,
