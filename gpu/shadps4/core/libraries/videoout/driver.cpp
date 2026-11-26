@@ -35,6 +35,7 @@
 #include "lantern_vblank_watch.h"
 #include "bbport_vblank_lock.h"
 #include "bbport_timeline.h"
+#include "bbport_flip_check.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1195,6 +1196,7 @@ void VideoOutDriver::DrawLastFrame() {
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop /*= false*/) {
+    BbFlipCheck::GuestFlip();
     {
         std::unique_lock lock{port->port_mutex};
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
@@ -1236,6 +1238,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+    BbFlipCheck::DecodedFlip();
+    BbFlipCheck::Report();
     // bbport: a frame is submitted: its CPU work duration goes to the performance hint session.
     BbAdpf::FrameSubmitted();
     const u64 latency_id = index == -1 ? 0 : Vulkan::FrameLatency::Begin(); // BB_LSFG_LATENCY

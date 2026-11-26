@@ -22,6 +22,7 @@
 // bbport: Bionic has no PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP: LockType falls back to a lock that spins
 // briefly and then sleeps (Common::SleepMutex; BB_FAULT_SPINLOCK=1: spins as Common::SpinLock did).
 #include "common/spin_lock.h"
+#include "bbport_flip_check.h"
 #include "common/debug.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/page_generation.h"
@@ -101,6 +102,15 @@ public:
         RegionBits& bits = GetRegionBits<type>();
         if constexpr (type == Type::CPU && enable) {
             CountWriteFaults(start_page, end_page);
+            if (BbFlipCheck::Enabled()) {
+                if (write_epoch.empty()) {
+                    write_epoch.assign(NUM_PAGES_PER_REGION, 0);
+                }
+                const u32 stamp = BbFlipCheck::Stamp();
+                for (size_t page = start_page; page < end_page; ++page) {
+                    write_epoch[page] = stamp;
+                }
+            }
             last_cpu_write_frame = BbStats::frame_number.load(std::memory_order_relaxed);
             NotePreuploadChurn();
         }
@@ -187,6 +197,12 @@ public:
 
         for (const auto& [start, end] : mask) {
             if constexpr (type == Type::CPU && clear) {
+                if (BbFlipCheck::Enabled()) {
+                    for (size_t page = start; page < end; ++page) {
+                        BbFlipCheck::OnUploadPage(page < write_epoch.size() ? write_epoch[page] : 0,
+                                                  hot.Get(page));
+                    }
+                }
                 PageGeneration::Bump(cpu_addr + start * TRACKER_BYTES_PER_PAGE,
                                      (end - start) * TRACKER_BYTES_PER_PAGE);
             }
@@ -253,6 +269,8 @@ public:
     }
     /// bbport (pre-upload): the frame of the newest guest write seen in this region.
     u32 last_cpu_write_frame = 0;
+    /// bbport BB_FLIP_CHECK: per page, the flip epoch (guest flips submitted) of its last CPU mark.
+    std::vector<u32> write_epoch;
     /// bbport (pre-upload): when it was last pre-uploaded, and no pre-upload before this frame:
     /// a region the game writes again soon after a pre-upload backs off, longer each time.
     u32 preupload_frame = 0;
