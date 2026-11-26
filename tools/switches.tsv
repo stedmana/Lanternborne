@@ -355,6 +355,7 @@ BB_NET_DEVICE_ID	string	shell
 BB_NET_GEN	string	shell
 BB_NET_MODULE	string	native,shell
 BB_NET_STATUS_FILE	string	shell
+BB_NOATTACH_AREA	bool	native
 BB_NONSPARSE_ARENAS	bool	native
 BB_NONSPARSE_ARENA_MB	int	native
 BB_NULL_GPU	string	native

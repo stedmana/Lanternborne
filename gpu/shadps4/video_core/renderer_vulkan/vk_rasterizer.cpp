@@ -111,6 +111,14 @@ void LogDepthPass(const VideoCore::Image& image, bool depth_clear, bool stencil_
     rows.clear();
     frames_passes = 0;
 }
+bool NoAttachArea() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_NOATTACH_AREA");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 void LogAttachLess(const GraphicsPipeline* pipeline, const RenderState& state,
                    const AmdGpu::Regs& regs) {
     if (state.num_color_attachments != 0 || state.depth_stencil_attachment.has_depth ||
@@ -5071,6 +5079,18 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     // bbport: object motion vector attachment of G-buffer pipelines.
     if (key.motion_vectors) {
         object_motion->Attach(state, state.width, state.height);
+    }
+    // bbport BB_NOATTACH_AREA=1: a pass with no colour and no depth target (the game's
+    // pixel-shader-less full-screen triangles, about 12 a frame) got the device's 16384x16384
+    // frame buffer as its render area; its draws are scissored to the real target size, which
+    // is all that can rasterize, so the area is that (less binning work on a tiler).
+    if (NoAttachArea() && state.num_color_attachments == 0 &&
+        !state.depth_stencil_attachment.has_depth && !state.depth_stencil_attachment.has_stencil) {
+        const auto& scissor = Regs().screen_scissor;
+        const u32 sw = std::clamp<s32>(scissor.bottom_right_x, 1, state.width);
+        const u32 sh = std::clamp<s32>(scissor.bottom_right_y, 1, state.height);
+        state.width = u16(sw);
+        state.height = u16(sh);
     }
     return state;
 }
