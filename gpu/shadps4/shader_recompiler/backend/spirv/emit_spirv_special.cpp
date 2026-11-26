@@ -96,7 +96,16 @@ static void EmitVertexMotion(EmitContext& ctx) {
     };
     const Id params_address = load_address(0);
     const Id positions_address = load_address(1);
+    const bool lite = ctx.profile.motion_vs_lite;
     const auto address = [&](Id base, Id index, u32 stride) {
+        if (lite) {
+            // bbport (BB_MOTION_VS_LITE): the byte offset fits 32 bits (at most 8193 params of 32
+            // bytes, positions of 16 bytes: far below 2^28 entries), one 64-bit add instead of a
+            // 64-bit multiply.
+            return ctx.OpIAdd(ctx.U64, base,
+                              ctx.OpUConvert(ctx.U64, ctx.OpIMul(ctx.U32[1], index,
+                                                                 ctx.ConstU32(stride))));
+        }
         return ctx.OpIAdd(ctx.U64, base,
                           ctx.OpIMul(ctx.U64, ctx.OpUConvert(ctx.U64, index),
                                      ctx.Constant(ctx.U64, u64(stride))));
@@ -142,13 +151,20 @@ static void EmitVertexMotion(EmitContext& ctx) {
                                      ctx.OpIAdd(u32_type, store_base, slot), 16);
     // Indexed draws may invoke the same vertex more than once. Atomic component stores
     // avoid write/write races; all these invocations produce the same clip position.
-    const Id scalar_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, u32_type);
-    const Id scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Device));
-    for (u32 i = 0; i < 4; ++i) {
-        const Id ptr = ctx.OpConvertUToPtr(scalar_ptr,
-            ctx.OpIAdd(ctx.U64, store_address, ctx.Constant(ctx.U64, u64(i * 4))));
-        const Id bits = ctx.OpBitcast(u32_type, ctx.OpCompositeExtract(ctx.F32[1], position, i));
-        ctx.OpAtomicExchange(u32_type, ptr, scope, ctx.u32_zero_value, bits);
+    if (lite) {
+        // One aligned 16-byte store (the same four bit patterns): every invocation of this vertex
+        // writes the same value, so no atomic is needed.
+        ctx.OpStore(ctx.OpConvertUToPtr(u32x4_ptr, store_address),
+                    ctx.OpBitcast(ctx.U32[4], position), spv::MemoryAccessMask::Aligned, 16u);
+    } else {
+        const Id scalar_ptr = ctx.TypePointer(spv::StorageClass::PhysicalStorageBuffer, u32_type);
+        const Id scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Device));
+        for (u32 i = 0; i < 4; ++i) {
+            const Id ptr = ctx.OpConvertUToPtr(scalar_ptr,
+                ctx.OpIAdd(ctx.U64, store_address, ctx.Constant(ctx.U64, u64(i * 4))));
+            const Id bits = ctx.OpBitcast(u32_type, ctx.OpCompositeExtract(ctx.F32[1], position, i));
+            ctx.OpAtomicExchange(u32_type, ptr, scope, ctx.u32_zero_value, bits);
+        }
     }
     ctx.OpBranch(store_merge);
     ctx.AddLabel(store_merge);
