@@ -464,6 +464,7 @@ BB_SHADNET_TOKEN	string	shell
 BB_SHADNET_WEBAPI	string	shell
 BB_SHADOWS	bool	native
 BB_SHADOW_DISTANCE	string	native
+BB_SHARPEN_H16	bool	native
 BB_SIGN_TIMEOUT	int	native
 BB_SKIP_CPU_CHECK	string	native
 BB_SKIP_GAME_CHECK	bool	native

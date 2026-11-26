@@ -23,6 +23,8 @@
 #include "video_core/host_shaders/taa_comp.h"
 #include "video_core/host_shaders/taa_sharpen_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
+#include "video_core/host_shaders/taa_sharpen_h16_comp.h"
+#include "video_core/host_shaders/taa_sharpen_ldr_h16_comp.h"
 #include "video_core/host_shaders/fsr4_decode_comp.h"
 #include "video_core/host_shaders/fsr4_encode_comp.h"
 #include "video_core/host_shaders/fsr4_reactive_comp.h"
@@ -41,6 +43,16 @@ namespace Vulkan {
 namespace {
 /// bbport BB_UI_FORMAT_LIST=1: the UI target and the display image (mutable format, no format list
 /// by default: Turnip turns UBWC off on them) get the view format list of BB_IMAGE_FORMAT_LIST.
+/// bbport BB_SHARPEN_H16=1: the extra sharpen pass copies the frame (RGBA16F, or the 8-bit UI image)
+/// into an RGBA16F scratch image instead of RGBA32F: exact, and half the bytes (33 MB at 1080p).
+bool SharpenH16() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_SHARPEN_H16");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 bool UiFormatList() {
     static const bool on = [] {
         const char* v = std::getenv("BB_UI_FORMAT_LIST");
@@ -937,6 +949,8 @@ void TemporalUpscaler::CreatePipelines() {
     storage_layout(2, taa_sharpen_desc_layout, taa_sharpen_pipeline_layout, sizeof(float));
     taa_sharpen_pipeline = compute(TAA_SHARPEN_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_ldr_pipeline = compute(TAA_SHARPEN_LDR_COMP, *taa_sharpen_pipeline_layout);
+    taa_sharpen_h16_pipeline = compute(TAA_SHARPEN_H16_COMP, *taa_sharpen_pipeline_layout);
+    taa_sharpen_ldr_h16_pipeline = compute(TAA_SHARPEN_LDR_H16_COMP, *taa_sharpen_pipeline_layout);
     storage_layout(1, fsr4_encode_desc_layout, fsr4_encode_pipeline_layout, sizeof(u32));
     fsr4_encode_pipeline = compute(FSR4_ENCODE_COMP, *fsr4_encode_pipeline_layout);
     {
@@ -1119,7 +1133,7 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
         extra_sharpen_image = VideoCore::UniqueImage(device, instance.GetAllocator());
         extra_sharpen_image.Create(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
-            .format = vk::Format::eR32G32B32A32Sfloat,
+            .format = SharpenH16() ? vk::Format::eR16G16B16A16Sfloat : vk::Format::eR32G32B32A32Sfloat,
             .extent = {w, h, 1},
             .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
@@ -1128,7 +1142,7 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
         });
         extra_sharpen_view = Check(device.createImageViewUnique({
             .image = vk::Image(extra_sharpen_image), .viewType = vk::ImageViewType::e2D,
-            .format = vk::Format::eR32G32B32A32Sfloat,
+            .format = SharpenH16() ? vk::Format::eR16G16B16A16Sfloat : vk::Format::eR32G32B32A32Sfloat,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
         extra_sharpen_width = w;
@@ -1149,7 +1163,8 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
     // bbport: the commands are recorded through the scheduler (a recording thread for FSR 3).
     scheduler.RecordCrumb({.name = "TAA extra sharpen"}, [target, copy = vk::Image(extra_sharpen_image),
                       copy_view = *extra_sharpen_view, target_view, extra, w, h,
-                      pipeline = ldr ? *taa_sharpen_ldr_pipeline : *taa_sharpen_pipeline,
+                      pipeline = SharpenH16() ? (ldr ? *taa_sharpen_ldr_h16_pipeline : *taa_sharpen_h16_pipeline)
+                                             : (ldr ? *taa_sharpen_ldr_pipeline : *taa_sharpen_pipeline),
                       layout = *taa_sharpen_pipeline_layout](vk::CommandBuffer cmdbuf) {
         const auto image_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
                                        vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access,
