@@ -139,13 +139,22 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         const auto end = bi.view_formats.begin() + bi.view_format_count;
         if (std::find(bi.view_formats.begin(), end, vf) == end) {
             static std::mutex m;
-            static std::set<std::pair<u32, u32>> seen;
+            static std::set<std::array<u32, 4>> seen;
             std::scoped_lock lock{m};
-            if (seen.emplace(u32(bi.image_ci.format), u32(vf)).second) {
-                LOG_WARNING(Render_Vulkan, "BB_IMAGE_FORMAT_LIST: view {} of image {} not in its list",
-                            vk::to_string(vf), vk::to_string(bi.image_ci.format));
-                std::printf("GPU: format list miss: view %s of image %s\n", vk::to_string(vf).c_str(),
-                            vk::to_string(bi.image_ci.format).c_str());
+            // Once per kind (image format, view format, size): the hard guard of the format
+            // lists. A view outside the list of a UBWC image is invalid usage and can read or
+            // write the image wrongly; a scene that does it shows up here.
+            if (seen.insert({u32(bi.image_ci.format), u32(vf), image.info.size.width,
+                             image.info.size.height}).second) {
+                LOG_ERROR(Render_Vulkan,
+                          "BB_IMAGE_FORMAT_LIST: view {} of image {} {}x{} is not in its format list "
+                          "({} formats)",
+                          vk::to_string(vf), vk::to_string(bi.image_ci.format),
+                          image.info.size.width, image.info.size.height, bi.view_format_count);
+                std::printf("GPU: ERROR format list violation: view %s of image %s %ux%u (list of "
+                            "%u)\n",
+                            vk::to_string(vf).c_str(), vk::to_string(bi.image_ci.format).c_str(),
+                            image.info.size.width, image.info.size.height, bi.view_format_count);
             }
         }
     }

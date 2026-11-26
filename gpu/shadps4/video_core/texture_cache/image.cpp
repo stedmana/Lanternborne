@@ -285,7 +285,7 @@ static u32 FormatListMode() {
 }
 
 void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool group_only,
-                     bool render_target, u32 pixels) {
+                     bool render_target, u32 pixels, u32 width, u32 height) {
     using F = vk::Format;
     const u32 mode = FormatListMode();
     if (mode == 0) {
@@ -334,7 +334,10 @@ void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool gr
         // format gets a list of itself (the log run saw them viewed only as themselves).
         if (mode >= 5) {
             const bool family = std::ranges::contains(rgba8, base) || std::ranges::contains(bgra8, base);
-            if (family && pixels >= 480u * 270u) {
+            // Render-target sizes only: at least one side not a power of two (960x540, 480x270,
+            // 240x135, 1920x1080). The textures (256x256, 512x512 ...) are viewed as UINT.
+            const bool pow2 = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
+            if (family && !pow2 && pixels >= 100000u) {
                 if (mode == 5) {
                     set(rgba8_narrow);
                     set(bgra8_narrow);
@@ -462,7 +465,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
     FillViewFormats(backing->image, supported_format, info.props.is_depth, false,
-                    info.from_color_buffer, info.size.width * info.size.height);
+                    info.from_color_buffer, info.size.width * info.size.height,
+                    info.size.width, info.size.height);
     backing->image.Create(image_ci);
 
     // Lantern Engine: the name is formatted only when debug utils is loaded.
