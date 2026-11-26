@@ -25,6 +25,7 @@
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
 #include "video_core/host_shaders/taa_sharpen_h16_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_h16_comp.h"
+#include "video_core/host_shaders/taa_sharpen_fuse_srgb_comp.h"
 #include "video_core/host_shaders/fsr4_decode_comp.h"
 #include "video_core/host_shaders/fsr4_encode_comp.h"
 #include "video_core/host_shaders/fsr4_reactive_comp.h"
@@ -45,6 +46,14 @@ namespace {
 /// by default: Turnip turns UBWC off on them) get the view format list of BB_IMAGE_FORMAT_LIST.
 /// bbport BB_SHARPEN_H16=1: the extra sharpen pass copies the frame (RGBA16F, or the 8-bit UI image)
 /// into an RGBA16F scratch image instead of RGBA32F: exact, and half the bytes (33 MB at 1080p).
+bool SharpenFuse() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_SHARPEN_FUSE");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 bool SharpenH16() {
     static const bool on = [] {
         const char* v = std::getenv("BB_SHARPEN_H16");
@@ -951,6 +960,7 @@ void TemporalUpscaler::CreatePipelines() {
     taa_sharpen_ldr_pipeline = compute(TAA_SHARPEN_LDR_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_h16_pipeline = compute(TAA_SHARPEN_H16_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_ldr_h16_pipeline = compute(TAA_SHARPEN_LDR_H16_COMP, *taa_sharpen_pipeline_layout);
+    taa_sharpen_fuse_srgb_pipeline = compute(TAA_SHARPEN_FUSE_SRGB_COMP, *taa_sharpen_pipeline_layout);
     storage_layout(1, fsr4_encode_desc_layout, fsr4_encode_pipeline_layout, sizeof(u32));
     fsr4_encode_pipeline = compute(FSR4_ENCODE_COMP, *fsr4_encode_pipeline_layout);
     {
@@ -1213,6 +1223,66 @@ void TemporalUpscaler::ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h) {
                       vk::PipelineStageFlagBits2::eComputeShader,
                       vk::AccessFlagBits2::eShaderStorageWrite, all, rw);
     });
+}
+
+bool TemporalUpscaler::FusedSharpenToUi(u32 w, u32 h) {
+    const auto& settings = BbSettings::Get();
+    const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f); // GSR 2: no own RCAS
+    if (!settings.sharpen || extra <= 0.0f) {
+        return false;
+    }
+    const auto device = instance.GetDevice();
+    if (!ui_storage_view) {
+        ui_storage_view = Check(device.createImageViewUnique({
+            .image = vk::Image(ui_image), .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+    }
+    const bool srgb = vk::to_string(ui_format).find("Srgb") != std::string::npos;
+    const auto color_access = vk::AccessFlagBits2::eColorAttachmentRead |
+                              vk::AccessFlagBits2::eColorAttachmentWrite;
+    scheduler.RecordCrumb({.name = "GSR2 sharpen to UI"},
+        [source = vk::Image(output_image), source_view = *output_view, ui = vk::Image(ui_image),
+         ui_view = *ui_storage_view, extra, w, h, color_access,
+         pipeline = srgb ? *taa_sharpen_fuse_srgb_pipeline : *taa_sharpen_ldr_h16_pipeline,
+         layout = *taa_sharpen_pipeline_layout](vk::CommandBuffer cmdbuf) {
+            constexpr auto all = vk::PipelineStageFlagBits2::eAllCommands;
+            constexpr auto rw = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            const std::array<vk::ImageMemoryBarrier2, 2> before{{
+                {.srcStageMask = all, .srcAccessMask = rw,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                 .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead,
+                 .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
+                 .image = source, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}},
+                {.srcStageMask = all, .srcAccessMask = rw,
+                 .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                 .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                 .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
+                 .image = ui, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}},
+            }};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = before.data()});
+            const std::array<vk::DescriptorImageInfo, 2> infos{{
+                {.imageView = source_view, .imageLayout = vk::ImageLayout::eGeneral},
+                {.imageView = ui_view, .imageLayout = vk::ImageLayout::eGeneral}}};
+            std::array<vk::WriteDescriptorSet, 2> writes{};
+            for (u32 i = 0; i < writes.size(); ++i)
+                writes[i] = {.dstBinding = i, .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &infos[i]};
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+            cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(extra), &extra);
+            cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            const vk::ImageMemoryBarrier2 after{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = color_access,
+                .oldLayout = vk::ImageLayout::eGeneral, .newLayout = vk::ImageLayout::eGeneral,
+                .image = ui, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &after});
+        });
+    return true;
 }
 
 void TemporalUpscaler::OnBlendedSceneDraw() {
@@ -2335,9 +2405,12 @@ void TemporalUpscaler::RunScaled() {
             }
         }
         if (ok4) {
-            if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
+            // BB_SHARPEN_FUSE: sharpen from the output into the UI image, no blit.
+            const bool fused = SharpenFuse() && UseGsr2() && FusedSharpenToUi(ow, oh);
+            if (!fused && BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
                 ExtraSharpen(vk::Image(output_image), false, ow, oh);
             }
+            if (!fused) {
             barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
                     vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
@@ -2359,6 +2432,7 @@ void TemporalUpscaler::RunScaled() {
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
                     vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
+            }
             reset = false;
             dispatched_last_frame = true;
             if (const int dump = DumpFrame(); dump >= 0) {

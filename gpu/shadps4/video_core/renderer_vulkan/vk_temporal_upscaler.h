@@ -233,6 +233,9 @@ private:
     void RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color, vk::ImageView depth);
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1; for GSR 2, which has none, all of it): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
+    /// bbport BB_SHARPEN_FUSE: RCAS from the GSR 2 output straight into the UI image (no scratch
+    /// copy, no blit). False: nothing recorded (sharpening off), the caller blits as before.
+    bool FusedSharpenToUi(u32 w, u32 h);
     void ExtraSharpen(vk::Image target, bool ldr, u32 w, u32 h);
 
     const Instance& instance;
@@ -386,6 +389,7 @@ private:
     vk::UniquePipeline taa_sharpen_pipeline;
     vk::UniquePipeline taa_sharpen_ldr_pipeline;
     vk::UniquePipeline taa_sharpen_h16_pipeline, taa_sharpen_ldr_h16_pipeline; // BB_SHARPEN_H16
+    vk::UniquePipeline taa_sharpen_fuse_srgb_pipeline; // BB_SHARPEN_FUSE, sRGB UI image
     // bbport: FSR 4 in linear light on the scaled presets (fsr4_color.comp): the decoded input
     // and the passes that decode it and encode the output again.
     VideoCore::UniqueImage fsr4_linear_image;
