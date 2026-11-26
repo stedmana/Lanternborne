@@ -1346,8 +1346,26 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
     return found;
 }
 /* GPU page tracking: restrict host access, never beyond the guest's own protection. */
+/* bbport (spikes lane): where the page manager's protection calls spend their time, for BB_FRAME_LOG: calls, ns waiting
+ * for the region table lock, ns in mprotect, calls whose lock wait / mprotect took over 0.3 ms, pages of the slow mprotects.
+ * Counted only with BB_FRAME_LOG, BB_FRAME_STATS or BB_TIMELINE set. */
+uint64_t runtime_protect_stats[6];
+static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec; }
+static int protect_timing(void) {
+    static int on=-1;
+    if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
+    return on;
+}
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
+    const int timed=protect_timing();
+    uint64_t t0=timed ? mono_ns() : 0;
     read_lock();
+    if (timed) {
+        const uint64_t t1=mono_ns();
+        __atomic_fetch_add(&runtime_protect_stats[0],1,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&runtime_protect_stats[1],t1-t0,__ATOMIC_RELAXED);
+        if (t1-t0>=300000) __atomic_fetch_add(&runtime_protect_stats[3],1,__ATOMIC_RELAXED);
+    }
     for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
         if (vmas[i].kind==KIND_RESERVED) continue;
         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
@@ -1355,8 +1373,14 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
         /* bbport BB_TEX_HOME: homed pages (holes) keep no access whatever the page manager wants */
+        const uint64_t m0=timed ? mono_ns() : 0;
         const int failed=atomic_load_explicit(&home_pages,memory_order_relaxed) ? home_mprotect(a,b,guest & want)
                                                                                  : mprotect((void *)a,b-a,guest & want);
+        if (timed) {
+            const uint64_t d=mono_ns()-m0;
+            __atomic_fetch_add(&runtime_protect_stats[2],d,__ATOMIC_RELAXED);
+            if (d>=300000) { __atomic_fetch_add(&runtime_protect_stats[4],1,__ATOMIC_RELAXED); __atomic_fetch_add(&runtime_protect_stats[5],(b-a)>>12,__ATOMIC_RELAXED); }
+        }
         if (!failed && gpu_state && a<GPU_STATE_LIMIT) {
             /* bbport UMA: kept for promotion (a remapped granule gets its pages' protection back) */
             const uintptr_t e=b<GPU_STATE_LIMIT ? b : GPU_STATE_LIMIT;

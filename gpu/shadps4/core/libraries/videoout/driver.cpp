@@ -46,6 +46,7 @@
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/kernel/equeue.h"
 
+extern "C" uint64_t runtime_protect_stats[6]; // bbport: runtime_memory.c, protection call timing (BB_FRAME_LOG)
 extern "C" void runtime_sleep_stats(uint64_t* calls, uint64_t* ns);
 extern "C" void runtime_wait_report(double frames);
 #include "video_core/page_manager.h"
@@ -851,7 +852,7 @@ void VideoOutDriver::Flip(const Request& req) {
                                    "dispatches,submissions,compiles,preupload_mb,kernel_ms,alloc_mb,"
                                    "free_mb,mono_ns,compile_ms,gpu_idle_ms,sync_rec_ms,host_copy_wait_ms,"
                                    "copy_thr_wait_ms,lock_wait_ms,fault_lock_wait_ms,protect_calls,"
-                                   "tracker_faults,bench_win\n");
+                                   "tracker_faults,bench_win,prot_calls,prot_lock_ms,prot_sys_ms,prot_slow_lock,prot_slow_sys,prot_slow_pages\n");
             }
             return file;
         }();
@@ -859,7 +860,8 @@ void VideoOutDriver::Flip(const Request& req) {
             static const auto log_start = now;
             static u64 log_twf, log_tick, log_present, log_compiles, log_rf, log_preupload;
             static u64 log_alloc, log_free, log_compile_ns, log_idle, log_sync, log_hostcopy, log_copythr,
-                log_lockwait, log_faultlock, log_protect_calls, log_tracker;
+                log_lockwait, log_faultlock, log_protect_calls, log_tracker, log_pcalls, log_plock, log_psys,
+                log_pslowlock, log_pslowsys, log_pslowpages;
             const u64 tick = BbStats::tick_wait_ns.load(), present = BbStats::present_wait_ns.load();
             const u64 compiles_now = Vulkan::g_bb_compiles.load();
             // tick_wait_ns and the compile count are reset every stats window.
@@ -871,7 +873,7 @@ void VideoOutDriver::Flip(const Request& req) {
             std::fprintf(frame_log,
                          "%.4f,%.2f,%.2f,%.2f,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
                          "%.2f,%llu,%llu,%llu,%llu,%.2f,%.2f,%.1f,%.1f,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,"
-                         "%llu,%d\n",
+                         "%llu,%d,%llu,%.2f,%.2f,%llu,%llu,%llu\n",
                          std::chrono::duration<double>(now - log_start).count(), frame_ms,
                          delta(present, log_present) / 1e6, delta(tick, log_tick) / 1e6,
                          last_gpu_ns ? (gpu_ns - last_gpu_ns) / 1e6 : 0.0,
@@ -900,7 +902,13 @@ void VideoOutDriver::Flip(const Request& req) {
                          delta(BbFault::fault_lock_wait_ns.load(), log_faultlock) / 1e6,
                          static_cast<unsigned long long>(delta(BbStats::protect_calls.load(), log_protect_calls)),
                          static_cast<unsigned long long>(delta(BbStats::tracker_faults.load(), log_tracker)),
-                         BbBench::WindowId());
+                         BbBench::WindowId(),
+                         static_cast<unsigned long long>(delta(runtime_protect_stats[0], log_pcalls)),
+                         delta(runtime_protect_stats[1], log_plock) / 1e6,
+                         delta(runtime_protect_stats[2], log_psys) / 1e6,
+                         static_cast<unsigned long long>(delta(runtime_protect_stats[3], log_pslowlock)),
+                         static_cast<unsigned long long>(delta(runtime_protect_stats[4], log_pslowsys)),
+                         static_cast<unsigned long long>(delta(runtime_protect_stats[5], log_pslowpages)));
             static u32 unflushed = 0;
             if (++unflushed >= 120) {
                 std::fflush(frame_log);
