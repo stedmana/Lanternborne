@@ -109,6 +109,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+        .flags = PipelineStatsFlag(), // bbport: BB_PIPELINE_STATS
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
@@ -137,6 +138,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                            vk::to_string(result));
                 pipeline = std::move(created);
                 SetObjectName(device, *pipeline, "Compute Pipeline {}", name);
+                LogPipelineStats(device, *pipeline, name);
                 MarkReady();
             });
             return;
@@ -148,6 +150,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
             if (result == vk::Result::eSuccess) {
                 pipeline = std::move(created);
                 SetObjectName(device, *pipeline, "Compute Pipeline {}", name);
+                LogPipelineStats(device, *pipeline, name);
             }
             MarkReady();
             return result == vk::Result::eSuccess;
@@ -168,6 +171,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+    LogPipelineStats(instance.GetDevice(), *pipeline, debug_str);
 }
 
 ComputePipeline::~ComputePipeline() {

@@ -392,6 +392,7 @@ BB_PASS_LOG	bool	native
 BB_PC_MODEL_ANY_GPU	string	native
 BB_PEER_WAKE	bool	native
 BB_PIPELINE_CACHE	string	native
+BB_PIPELINE_STATS	bool	native
 BB_PIPELINE_TAKE	bool	native
 BB_PIPELINE_THREADS	int	native
 BB_PIPE_SIGNALS	bool	native
@@ -445,6 +446,7 @@ BB_RESIDENCY_VRAM_LIMIT_MB	int	native
 BB_RES_STATS	bool	native
 BB_RE_GX_QUERY	bool	native
 BB_RING_CONSTANTS	string	native
+BB_ROBUST2	bool	native
 BB_RUMBLE_FILE	string	native,shell
 BB_SAMPLER_MEMO	bool	native
 BB_SAMPLE_THREAD	string	native

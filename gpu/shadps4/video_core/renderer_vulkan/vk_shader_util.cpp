@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +19,8 @@
 namespace Vulkan {
 
 namespace {
+
+std::atomic<bool> g_pipeline_stats_enabled{false};
 
 struct ModuleSpirv {
     std::vector<u32> code;
@@ -162,6 +166,63 @@ vk::UniquePipeline CreateComputePipeline(vk::Device device, vk::ShaderModule mod
     ReportPipelineFailure(fmt::format("compute_{}", ShortName(loc)), result.result,
                           std::span{&stage, 1});
     return Check(std::move(result), loc);
+}
+
+bool PipelineStatsRequested() {
+    static const bool requested = [] {
+        const char* env = std::getenv("BB_PIPELINE_STATS");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return requested;
+}
+
+void SetPipelineStatsEnabled(bool enabled) {
+    g_pipeline_stats_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+vk::PipelineCreateFlags PipelineStatsFlag() {
+    return g_pipeline_stats_enabled.load(std::memory_order_relaxed)
+               ? vk::PipelineCreateFlags{vk::PipelineCreateFlagBits::eCaptureStatisticsKHR}
+               : vk::PipelineCreateFlags{};
+}
+
+void LogPipelineStats(vk::Device device, vk::Pipeline pipeline, std::string_view pipeline_name) {
+    if (!g_pipeline_stats_enabled.load(std::memory_order_relaxed) || !pipeline) {
+        return;
+    }
+    const auto [props_result, executables] =
+        device.getPipelineExecutablePropertiesKHR(vk::PipelineInfoKHR{.pipeline = pipeline});
+    if (props_result != vk::Result::eSuccess) {
+        return;
+    }
+    for (u32 i = 0; i < executables.size(); ++i) {
+        const auto [stats_result, stats] = device.getPipelineExecutableStatisticsKHR(
+            vk::PipelineExecutableInfoKHR{.pipeline = pipeline, .executableIndex = i});
+        if (stats_result != vk::Result::eSuccess) {
+            continue;
+        }
+        std::string line;
+        for (const auto& stat : stats) {
+            std::string value;
+            switch (stat.format) {
+            case vk::PipelineExecutableStatisticFormatKHR::eBool32:
+                value = stat.value.b32 ? "1" : "0";
+                break;
+            case vk::PipelineExecutableStatisticFormatKHR::eInt64:
+                value = std::to_string(stat.value.i64);
+                break;
+            case vk::PipelineExecutableStatisticFormatKHR::eUint64:
+                value = std::to_string(stat.value.u64);
+                break;
+            default:
+                value = std::to_string(stat.value.f64);
+                break;
+            }
+            line += std::string{" ["} + stat.name.data() + "]=" + value;
+        }
+        std::printf("PipeStat %.*s | %s |%s\n", int(pipeline_name.size()), pipeline_name.data(),
+                    executables[i].name.data(), line.c_str());
+    }
 }
 
 } // namespace Vulkan

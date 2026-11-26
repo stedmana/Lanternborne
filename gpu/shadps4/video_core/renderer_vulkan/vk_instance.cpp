@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -16,6 +18,7 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #include <vk_mem_alloc.h>
 
@@ -245,7 +248,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
-        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     features = feature_chain.get().features;
     std::printf("GPU sparse features: sparseBinding=%u sparseResidencyBuffer=%u\n",
                 features.sparseBinding, features.sparseResidencyBuffer);
@@ -334,6 +338,24 @@ bool Instance::CreateDevice() {
                    "Required Vulkan feature unavailable: robustBufferAccess2");
         ASSERT_MSG(robustness2_features.robustImageAccess2,
                    "Required Vulkan feature unavailable: robustImageAccess2");
+    }
+    // bbport (shadercg): BB_ROBUST2=buf|img|0|all (unset or 1: all on) drops robustBufferAccess2,
+    // robustImageAccess2, both, or both plus the core robustBufferAccess and Vulkan 1.3
+    // robustImageAccess. An A/B of what the driver spends on bounds checks; out-of-range reads
+    // become undefined, so it stays an experiment.
+    bool robust_core_off = false;
+    if (const char* robust = std::getenv("BB_ROBUST2"); robust && robust[0] && robust[0] != '1') {
+        const std::string_view mode{robust};
+        if (mode != "img") {
+            enable_robust_buffer_access2 = false;
+        }
+        if (mode != "buf") {
+            enable_robust_image_access2 = false;
+        }
+        robust_core_off = mode == "all";
+        std::printf("BB_ROBUST2=%s: robustBufferAccess2 %u robustImageAccess2 %u core robustness %u\n",
+                    robust, enable_robust_buffer_access2, enable_robust_image_access2,
+                    !robust_core_off);
     }
     ASSERT_MSG(robustness2_features.nullDescriptor,
                "Required Vulkan feature unavailable: nullDescriptor");
@@ -447,6 +469,13 @@ bool Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
     }
     shader_clock = add_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+    // bbport (shadercg): BB_PIPELINE_STATS=1, ir3 statistics per pipeline (vk_shader_util.h).
+    if (PipelineStatsRequested()) {
+        pipeline_executable_info = add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) &&
+                                   feature_chain.get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()
+                                       .pipelineExecutableInfo;
+        SetPipelineStatsEnabled(pipeline_executable_info);
+    }
     if (shader_clock) {
         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
         LOG_INFO(Render_Vulkan, "- shaderSubgroupClock: {}",
@@ -527,7 +556,7 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceFeatures2{
             .features{
-                .robustBufferAccess = features.robustBufferAccess,
+                .robustBufferAccess = features.robustBufferAccess && !robust_core_off,
                 .imageCubeArray = features.imageCubeArray,
                 .independentBlend = features.independentBlend,
                 .geometryShader = features.geometryShader,
@@ -584,7 +613,7 @@ bool Instance::CreateDevice() {
             .shaderOutputLayer = vk12_features.shaderOutputLayer,
         },
         vk::PhysicalDeviceVulkan13Features{
-            .robustImageAccess = vk13_features.robustImageAccess,
+            .robustImageAccess = vk13_features.robustImageAccess && !robust_core_off,
             .shaderDemoteToHelperInvocation = vk13_features.shaderDemoteToHelperInvocation,
             .subgroupSizeControl = vk13_features.subgroupSizeControl,
             .computeFullSubgroups = vk13_features.computeFullSubgroups,
@@ -664,6 +693,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceImageViewMinLodFeaturesEXT{
             .minLod = true,
         },
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
+            .pipelineExecutableInfo = true,
+        },
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
@@ -730,6 +762,9 @@ bool Instance::CreateDevice() {
     }
     if (!image_view_min_lod) {
         device_chain.unlink<vk::PhysicalDeviceImageViewMinLodFeaturesEXT>();
+    }
+    if (!pipeline_executable_info) {
+        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
     if (!shader_clock) {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
