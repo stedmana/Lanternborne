@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <thread>
 
@@ -83,6 +84,10 @@ struct State {
         return std::int64_t(env ? std::atof(env) * 1e9 : 0.0);
     }();
     std::atomic<bool> written{false};
+    /// BB_TIMELINE_WINDOWS=all|lap1|input: record only while that benchmark window is open (BbBench), and write
+    /// the file when the run ends (synchronously, after the window: no hitch inside it).
+    const char* windows = std::getenv("BB_TIMELINE_WINDOWS");
+    std::atomic<bool> window_open{false};
     std::unique_ptr<Entry[], FreeDeleter> entries{path ? static_cast<Entry*>(std::calloc(Capacity, sizeof(Entry))) : nullptr};
 };
 
@@ -122,16 +127,19 @@ inline void Note(Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {
     if (!s.path) {
         return;
     }
+    if (s.windows && !s.window_open.load(std::memory_order_relaxed)) {
+        return;
+    }
     const std::int64_t now = Now();
     std::int64_t first = s.first_ns.load(std::memory_order_relaxed);
     if (first == 0) {
         s.first_ns.compare_exchange_strong(first, now);
         first = s.first_ns.load(std::memory_order_relaxed);
     }
-    if (now - first < s.start_ns) {
+    if (!s.windows && now - first < s.start_ns) {
         return;
     }
-    if (s.secs_ns && now - first > s.start_ns + s.secs_ns) {
+    if (!s.windows && s.secs_ns && now - first > s.start_ns + s.secs_ns) {
         Write(s);
         return;
     }
@@ -141,6 +149,27 @@ inline void Note(Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {
         if (index == Capacity - 1) {
             Write(s);
         }
+    }
+}
+
+/// The benchmark opens and closes its measuring windows (label: lap1.., input).
+inline void WindowOpen(const char* label, bool open) {
+    auto& s = Get();
+    if (!s.path || !s.windows) {
+        return;
+    }
+    const bool wanted = !std::strcmp(s.windows, "all") || !std::strcmp(s.windows, "1") || !std::strcmp(s.windows, label);
+    if (wanted) {
+        s.window_open.store(open, std::memory_order_relaxed);
+    }
+}
+
+/// The benchmark is over: write the file now (BB_TIMELINE_WINDOWS only).
+inline void WindowsFinish() {
+    auto& s = Get();
+    if (s.path && s.windows && !s.written.exchange(true)) {
+        s.window_open.store(false);
+        WriteNow(s);
     }
 }
 

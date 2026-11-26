@@ -17,6 +17,7 @@
 #include "bbport_bench.h"
 #include "bbport_bench_path.h"
 #include "bbport_hook_sites.h"
+#include "bbport_timeline.h"
 #include "lantern_meter.h"
 #include "../bbgpu.h"
 #include "../../src/guest_cpu.h"
@@ -339,6 +340,7 @@ void WindowBegin(const std::string& label) {
     win.busy_wall_ms = 0;
     win.busy_ns = 0;
     win.gpu_valid = true;
+    BbTimeline::WindowOpen(label.c_str(), true);
 }
 
 void WindowPause(bool paused) {
@@ -349,12 +351,15 @@ void WindowPause(bool paused) {
 /// Closes the window and waits (up to 1.5 s) for the flip thread to print its summary, so "bench: done" comes after it.
 void WindowEnd() {
     u32 ticket;
+    std::string label;
     {
         std::lock_guard<std::mutex> lock(win.mu);
         if (!win.open) return;
         win.end_req = true;
         ticket = ++win.end_ticket;
+        label = win.label;
     }
+    BbTimeline::WindowOpen(label.c_str(), false);
     for (int i = 0; i < 750; ++i) {
         {
             std::lock_guard<std::mutex> lock(win.mu);
@@ -446,6 +451,7 @@ void FinishRun(u64 director) {
     run.phase = Phase::Done;
     g_hud_play.store(0, std::memory_order_relaxed);
     g_hud_done.store(true, std::memory_order_relaxed);
+    BbTimeline::WindowsFinish(); // BB_TIMELINE_WINDOWS: the file is written once the last window is over
     Say("bench: done\n");
 }
 
