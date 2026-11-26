@@ -69,6 +69,7 @@ BB_CLEAR_LAYERS	string	native
 BB_CLOTH_FACTOR	bool	native
 BB_CLOTH_STIFFNESS	float	native
 BB_COMMUNITY_SERVER	string	shell
+BB_COND_SKIP_IDLE	bool	native
 BB_CONFIG	string	native,shell
 BB_CONSTANTS_IN_PLACE	bool	native
 BB_CONSTANT_RING_MB	int	native
@@ -80,6 +81,7 @@ BB_COPY_SHADER_TRACE	string	native
 BB_COPY_SKIP_SAME	bool	native
 BB_COPY_THREADS	int	native
 BB_COPY_WHERE	string	native
+BB_CPU_ID_CACHE_US	int	native
 BB_CP_DECODER	bool	native
 BB_CP_SHADOW	bool	native
 BB_DCB_STATS	string	native
@@ -459,6 +461,9 @@ BB_SCENE_WITHOUT_UI	bool	native
 BB_SCREEN_H	string	native,shell,app
 BB_SCREEN_W	string	native,shell,app
 BB_SECTIONS	bool	native
+BB_SEMA_LOCK_PER_SEMA	bool	native
+BB_SEMA_SPIN_US	int	native
+BB_SEMA_WAKE_AFTER_UNLOCK	bool	native
 BB_SHADER_STATES	bool	native
 BB_SHADER_TIMING	string	native
 BB_SHADNET_	string	shell
