@@ -274,12 +274,19 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci_in) {
 /// bbport BB_IMAGE_FORMAT_LIST: Mesa Turnip turns UBWC (the lossless framebuffer compression of
 /// Adreno) off on every mutable-format image created without a VkImageFormatListCreateInfo,
 /// and on the A740 even with the colour-format-compatible lists only when the list is given.
-/// 1 (broad): every view the format class of the guest can name (same channels and width, any
-/// numeric type; the default); 2 (narrow): the UNORM/SRGB pair only (misses views, not for use); 0: no list.
+/// Turnip keeps UBWC only when every listed format is UBWC-compatible (UNORM with SRGB, a
+/// format alone); UINT/SINT/SNORM views of a UNORM image are not.
+/// 5 (the default): RGBA8/BGRA8 images of render-target size (a side not a power of two, 100k
+/// pixels and more) get the UNORM/SRGB pair, so the scene targets keep UBWC; the other RGBA8/BGRA8
+/// images (textures, which the game views as UINT) the broad list of mode 1 (no UBWC); every other
+/// colour format a list of itself (the log run saw them viewed only as themselves). A view outside
+/// a list is logged as an ERROR (image_view.cpp).
+/// 1: the broad per-class list for every image. 2: the UNORM/SRGB pairs for all RGBA8 images (the
+/// textures' UINT views leave their lists: not for use). 3, 4, 6: experiments, not for use. 0: no list.
 static u32 FormatListMode() {
     static const u32 mode = [] {
         const char* v = std::getenv("BB_IMAGE_FORMAT_LIST");
-        return v ? u32(std::strtoul(v, nullptr, 10)) : 1u;
+        return v ? u32(std::strtoul(v, nullptr, 10)) : 5u;
     }();
     return mode;
 }
