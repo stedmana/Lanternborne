@@ -185,11 +185,11 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci_in) {
 /// Adreno) off on every mutable-format image created without a VkImageFormatListCreateInfo,
 /// and on the A740 even with the colour-format-compatible lists only when the list is given.
 /// 1 (broad): every view the format class of the guest can name (same channels and width, any
-/// numeric type); 2 (narrow): the UNORM/SRGB pair only; 0 (default): no list.
+/// numeric type; the default); 2 (narrow): the UNORM/SRGB pair only (misses views, not for use); 0: no list.
 static u32 FormatListMode() {
     static const u32 mode = [] {
         const char* v = std::getenv("BB_IMAGE_FORMAT_LIST");
-        return v ? u32(std::strtoul(v, nullptr, 10)) : 0u;
+        return v ? u32(std::strtoul(v, nullptr, 10)) : 1u;
     }();
     return mode;
 }
