@@ -50,8 +50,7 @@ inline void RaiseRenderThread(const char* what) {
     const int result = setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), nice);
     static std::atomic<int> said{0};
     if (said.fetch_add(1) < 4) {
-        std::printf("Threads: %s at nice %d (BB_RENDER_NICE)%s
-", what, nice,
+        std::printf("Threads: %s at nice %d (BB_RENDER_NICE)%s\n", what, nice,
                     result == 0 ? "" : ": refused");
     }
 }
