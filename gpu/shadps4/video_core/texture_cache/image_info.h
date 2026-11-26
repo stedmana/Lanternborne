@@ -79,6 +79,7 @@ struct ImageInfo {
     } meta_info{};
 
     ImageProperties props{};
+    bool from_color_buffer = false; ///< bbport: described by a colour buffer (a render target)
     vk::Format pixel_format = vk::Format::eUndefined;
     AmdGpu::ImageType type;
     SubresourceExtent resources;

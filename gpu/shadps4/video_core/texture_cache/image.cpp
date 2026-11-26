@@ -284,7 +284,8 @@ static u32 FormatListMode() {
     return mode;
 }
 
-void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool group_only) {
+void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool group_only,
+                     bool render_target) {
     using F = vk::Format;
     const u32 mode = FormatListMode();
     if (mode == 0) {
@@ -321,8 +322,20 @@ void FillViewFormats(UniqueImage& image, vk::Format base, bool is_depth, bool gr
                                   F::eA2R10G10B10SnormPack32, F::eA2R10G10B10SintPack32};
     static constexpr F rgba8_narrow[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb};
     static constexpr F bgra8_narrow[] = {F::eB8G8R8A8Unorm, F::eB8G8R8A8Srgb};
+    static constexpr F rgba8_bgra_quad[] = {F::eR8G8B8A8Unorm, F::eR8G8B8A8Srgb, F::eB8G8R8A8Unorm,
+                                            F::eB8G8R8A8Srgb};
     if (!is_depth) {
-        if (mode == 1) {
+        // Modes 3 and 4: images made for a render target get the compatible lists (3: the
+        // UNORM/SRGB pairs; 4: also the RGBA8 <-> BGRA8 views of one image); every other image the
+        // broad list of mode 1 (the game views its textures as UINT and the like).
+        if (mode >= 3 && render_target) {
+            if (mode == 3) {
+                set(rgba8_narrow);
+                set(bgra8_narrow);
+            } else {
+                set(rgba8_bgra_quad);
+            }
+        } else if (mode == 1 || mode >= 3) {
             for (const auto g : {std::span<const F>(rgba8), std::span<const F>(bgra8),
                                  std::span<const F>(r8), std::span<const F>(rg8),
                                  std::span<const F>(r16), std::span<const F>(rg16),
@@ -431,7 +444,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing = &backing_images.emplace_back();
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
-    FillViewFormats(backing->image, supported_format, info.props.is_depth);
+    FillViewFormats(backing->image, supported_format, info.props.is_depth, false,
+                    info.from_color_buffer);
     backing->image.Create(image_ci);
 
     // Lantern Engine: the name is formatted only when debug utils is loaded.
