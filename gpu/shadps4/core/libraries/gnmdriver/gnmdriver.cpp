@@ -209,7 +209,9 @@ static void WaitGpuIdle() {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
+    BbTimeline::Note(BbTimeline::GuestWaitBegin, u64(frames_submitted), 1); // arg2 1: the submission lock
     cv_lock.wait(lock, [] { return submission_lock == 0; });
+    BbTimeline::Note(BbTimeline::GuestWaitEnd, u64(frames_submitted), 1);
     BbStats::gnm_frame_waits.fetch_add(1, std::memory_order_relaxed);
     BbStats::gnm_frame_wait_ns.fetch_add(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
