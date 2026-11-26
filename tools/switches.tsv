@@ -397,6 +397,7 @@ BB_PIPELINE_THREADS	int	native
 BB_PIPE_SIGNALS	bool	native
 BB_PIPE_SPIN_US	int	native
 BB_PIPE_VERIFY	int	native
+BB_PIPE_WAKE_TARGET	bool	native
 BB_PM4_SELFTEST	bool	native
 BB_PM4_SELFTEST_STEPS	int	native
 BB_POST_BLOOM	string	native
