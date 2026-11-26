@@ -49,7 +49,7 @@ namespace {
 bool SharpenFuse() {
     static const bool on = [] {
         const char* v = std::getenv("BB_SHARPEN_FUSE");
-        return v && v[0] == '1';
+        return !v || v[0] != '0'; // default on; BB_SHARPEN_FUSE=0: the scratch copy and blits
     }();
     return on;
 }
