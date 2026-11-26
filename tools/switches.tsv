@@ -131,6 +131,7 @@ BB_FIX_OWN_WORLD	bool	native
 BB_FIX_PLAY_TIME	string	native
 BB_FIX_RENDER_GUARD	string	native
 BB_FIX_RESPAWN_DELAY	string	native
+BB_FLIP_EARLY	bool	native
 BB_FOG_DENSITY	string	native
 BB_FPS	int	native
 BB_FPS_LIMIT	int	native,shell

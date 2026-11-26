@@ -33,6 +33,11 @@ enum Event : std::uint32_t {
     QueueSubmit,       ///< vkQueueSubmit about to be called: arg: tick, arg2: command buffers
     GpuSpanBegin,      ///< the GPU started the submission of `arg` (tick): arg2: device ns
     GpuSpanEnd,        ///< the GPU finished it: arg2: device ns
+    FlipSubmit,        ///< the guest's sceVideoOutSubmitFlip: arg: flips pending, arg2: flip arg
+    FlipEvent,         ///< the flip done, its event triggered: arg: flip count, arg2: flip arg
+    EqueueWaitBegin,   ///< the guest waits on an event queue: arg: 1 FlipEventQueue, else 0
+    EqueueWaitEnd,     ///< arg: as above, arg2: events returned
+    FlipStatusRead,    ///< sceVideoOutGetFlipStatus: arg: count, arg2: pending
 };
 
 struct Entry {

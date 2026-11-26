@@ -34,6 +34,7 @@
 #include "lantern_pacing_stats.h"
 #include "lantern_vblank_watch.h"
 #include "bbport_vblank_lock.h"
+#include "bbport_timeline.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "common/debug.h"
@@ -1116,32 +1117,23 @@ void VideoOutDriver::FlipDone(const Request& req) {
         presenter->WaitRendered(req.frame);
     }
 
-    // Update flip status.
     auto* port = req.port;
-    {
+    // bbport BB_FLIP_EARLY: the count, pending number and event went to the guest at its submit.
+    if (!req.eop && port->early_reports.load(std::memory_order_acquire) > 0) {
+        port->early_reports.fetch_sub(1, std::memory_order_acq_rel);
         std::unique_lock lock{port->port_mutex};
-        auto& flip_status = port->flip_status;
-        flip_status.count++;
-        flip_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-        flip_status.tsc = Libraries::Kernel::sceKernelReadTsc();
-        flip_status.flip_arg = req.flip_arg;
-        flip_status.current_buffer = req.index;
-        if (req.eop) {
-            --flip_status.gc_queue_num;
+        port->flip_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        port->flip_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        port->flip_status.current_buffer = req.index;
+    } else {
+        {
+            std::unique_lock lock{port->port_mutex};
+            auto& flip_status = port->flip_status;
+            flip_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+            flip_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+            flip_status.current_buffer = req.index;
         }
-        --flip_status.flip_pending_num;
-    }
-
-    // Trigger flip events for the port.
-    for (auto event : port->flip_events) {
-        auto equeue = Kernel::GetEqueue(event);
-        if (equeue != nullptr) {
-            equeue->TriggerEvent(
-                static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
-                Kernel::OrbisKernelEvent::Filter::VideoOut,
-                reinterpret_cast<void*>(static_cast<u64>(OrbisVideoOutInternalEventId::Flip) |
-                                        (req.flip_arg << 16)));
-        }
+        ReportFlip(port, req.flip_arg, req.eop);
     }
 
     // bbport: this flip is processed, no longer in flight.
@@ -1158,6 +1150,31 @@ void VideoOutDriver::FlipDone(const Request& req) {
     }
     // save to prev buf index
     port->prev_index = req.index;
+}
+
+void VideoOutDriver::ReportFlip(VideoOutPort* port, s64 flip_arg, bool eop) {
+    {
+        std::unique_lock lock{port->port_mutex};
+        auto& flip_status = port->flip_status;
+        flip_status.count++;
+        flip_status.flip_arg = flip_arg;
+        if (eop) {
+            --flip_status.gc_queue_num;
+        }
+        --flip_status.flip_pending_num;
+        BbTimeline::Note(BbTimeline::FlipEvent, flip_status.count, u64(flip_arg));
+    }
+    // Trigger flip events for the port.
+    for (auto event : port->flip_events) {
+        auto equeue = Kernel::GetEqueue(event);
+        if (equeue != nullptr) {
+            equeue->TriggerEvent(
+                static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
+                Kernel::OrbisKernelEvent::Filter::VideoOut,
+                reinterpret_cast<void*>(static_cast<u64>(OrbisVideoOutInternalEventId::Flip) |
+                                        (flip_arg << 16)));
+        }
+    }
 }
 
 void VideoOutDriver::DrawBlankFrame() {
@@ -1196,8 +1213,21 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
     }
 
     if (!is_eop) {
+        // bbport BB_FLIP_EARLY=1 (experiment, off): the guest is told the flip is done (count,
+        // pending number, event) when it submits it, not when the frame has been decoded and
+        // queued, so its next frame's work overlaps the decoder's tail. See gpu.md (iteration 2).
+        static const bool early = [] {
+            const char* env = std::getenv("BB_FLIP_EARLY");
+            return env && env[0] == '1';
+        }();
+        if (early) {
+            port->early_reports.fetch_add(1, std::memory_order_acq_rel);
+        }
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
         liverpool->SendCommand([=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop); });
+        if (early) {
+            ReportFlip(port, flip_arg, false);
+        }
     } else {
         SubmitFlipInternal(port, index, flip_arg, is_eop);
     }

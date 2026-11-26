@@ -11,6 +11,7 @@
 #include <vector>
 #include <magic_enum/magic_enum.hpp>
 
+#include "bbport_timeline.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/logging/log.h"
@@ -513,7 +514,10 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
     }
 
     const auto wait_start = std::chrono::steady_clock::now();
+    const u64 timeline_id = equeue->GetName() == "FlipEventQueue" ? 1 : 0;
+    BbTimeline::Note(BbTimeline::EqueueWaitBegin, timeline_id);
     *out = equeue->WaitForEvents(ev, num, timo);
+    BbTimeline::Note(BbTimeline::EqueueWaitEnd, timeline_id, u64(*out));
     {
         const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - wait_start)

@@ -41,6 +41,9 @@ struct VideoOutPort {
     // label of a buffer may only be reset while no newer flip of that buffer is in flight,
     // otherwise (A,B,A) resets the label the GPU already wrote for the second A flip.
     std::array<std::atomic<u32>, MaxDisplayBuffers> flips_in_flight{};
+    /// bbport BB_FLIP_EARLY: flips whose count and event were reported when the guest submitted
+    /// them; FlipDone skips that part once for each.
+    std::atomic<s32> early_reports{0};
     bool is_open = false;
     bool is_hdr = false;
 
@@ -117,6 +120,8 @@ private:
     void Flip(const Request& req);
     /// The flip's status and events for the guest (after its present with low latency).
     void FlipDone(const Request& req);
+    /// The count, pending number and event of a flip (the part BB_FLIP_EARLY moves forward).
+    void ReportFlip(VideoOutPort* port, s64 flip_arg, bool eop);
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
