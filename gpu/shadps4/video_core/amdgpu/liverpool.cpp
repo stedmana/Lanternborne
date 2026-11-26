@@ -769,8 +769,11 @@ void RunCopyData(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
+    BbTimeline::Note(BbTimeline::FlipTaskBegin);
     rasterizer.WaitDeferredSignals();
+    BbTimeline::Note(BbTimeline::FlipTaskWaited);
     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+    BbTimeline::Note(BbTimeline::FlipTaskEnd);
 }
 
 // bbport: COPY_DATA of the GPU clock (64-bit, to memory) in stream order: the GPU's own clock when

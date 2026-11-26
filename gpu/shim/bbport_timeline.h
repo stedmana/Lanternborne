@@ -38,6 +38,9 @@ enum Event : std::uint32_t {
     EqueueWaitBegin,   ///< the guest waits on an event queue: arg: 1 FlipEventQueue, else 0
     EqueueWaitEnd,     ///< arg: as above, arg2: events returned
     FlipStatusRead,    ///< sceVideoOutGetFlipStatus: arg: count, arg2: pending
+    FlipTaskBegin,     ///< the draw recording thread reached the frame's flip task (every draw before it recorded)
+    FlipTaskWaited,    ///< ... its WaitDeferredSignals returned (the recording thread signalled every fence)
+    FlipTaskEnd,       ///< ... the GfxFlip interrupt returned
 };
 
 struct Entry {
