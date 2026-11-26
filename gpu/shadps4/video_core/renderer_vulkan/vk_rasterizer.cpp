@@ -2472,7 +2472,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     if (PassLogOn()) {
-        LogAttachLess(pipeline, state, regs);
+        LogAttachLess(pipeline, state, Regs());
     }
     if (occlusion) {
         occlusion->SetPassScale(push_data.scene_size); // Lantern Engine F65 (BB_OCCLUSION_STEADY)
