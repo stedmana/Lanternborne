@@ -52,8 +52,11 @@ inline thread_local bool defer_scope = false;
 /// them before it hands recorded commands over or runs a copy at once. So stage B going idle does not apply them.
 inline void (*flush_hook)() = nullptr;
 inline std::atomic<bool> deferred_any{false};
-inline void FlushDeferred() {
+/// Flushes by site (0 hand-over, 1 small copy run at once, 2 twin check, 3 big or synchronous upload).
+inline std::array<std::atomic<std::uint64_t>, 4> flush_sites{};
+inline void FlushDeferred(unsigned site = 0) {
     if (deferred_any.load(std::memory_order_acquire) && flush_hook) {
+        flush_sites[site & 3].fetch_add(1, std::memory_order_relaxed);
         flush_hook();
     }
 }
@@ -159,7 +162,7 @@ inline void FlushMisses(std::uint32_t frame) {
     if (frame >= last + 600 && last_summary.compare_exchange_strong(last, frame)) {
         std::printf("WT verify: frame %u: %llu pages recorded, %llu checked, %llu misses, %llu unreadable, "
                     "%llu sabotaged (selftest), %llu read directly; deferred %llu, flushes %llu, regions "
-                    "applied %llu\n",
+                    "applied %llu (flush sites: hand-over %llu, small copy %llu, twins %llu, upload %llu)\n",
                     frame, static_cast<unsigned long long>(verify_recorded.load()),
                     static_cast<unsigned long long>(verify_checked.load()),
                     static_cast<unsigned long long>(verify_misses.load()),
@@ -168,7 +171,11 @@ inline void FlushMisses(std::uint32_t frame) {
                     static_cast<unsigned long long>(verify_direct.load()),
                     static_cast<unsigned long long>(defer_deferred.load()),
                     static_cast<unsigned long long>(defer_flushes.load()),
-                    static_cast<unsigned long long>(defer_applied_regions.load()));
+                    static_cast<unsigned long long>(defer_applied_regions.load()),
+                    static_cast<unsigned long long>(flush_sites[0].load()),
+                    static_cast<unsigned long long>(flush_sites[1].load()),
+                    static_cast<unsigned long long>(flush_sites[2].load()),
+                    static_cast<unsigned long long>(flush_sites[3].load()));
     }
 }
 
