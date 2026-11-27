@@ -169,8 +169,21 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
-typedef struct { pthread_cond_t native; } GuestCond;
-static size_t conds, waits, wakeups;
+/* waiters: threads inside a guest wait on this cond (counted always). BB_COND_SKIP_IDLE=1: a signal or broadcast that finds
+ * none returns without the host call (bionic makes a futex syscall for every signal and broadcast, waiter or not).
+ * Why that loses no wakeup: a waiter adds itself (seq_cst) before the host wait reads the cond's state, while it holds the
+ * mutex. A signal that reads 0 is therefore ordered before that read of the state, so the host wait would not have
+ * seen a host signal sent at that point either (it waits for a change after its own read): the waiter blocks in both cases.
+ * A signaller that changed the predicate under the mutex is ordered after every waiter that checked it before, so it
+ * sees their counts. */
+typedef struct { pthread_cond_t native; uint32_t waiters; } GuestCond;
+static size_t conds, waits, wakeups, skipped;
+static int cond_skip_idle(void) {
+    static int enabled=-1;
+    int v=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
+    if (v<0) { const char *e=getenv("BB_COND_SKIP_IDLE"); v=e && *e && *e!='0'; __atomic_store_n(&enabled,v,__ATOMIC_RELAXED); }
+    return v;
+}
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
@@ -178,6 +191,7 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
+    c->waiters = 0;
     *out = c; __atomic_fetch_add(&conds, 1, __ATOMIC_RELAXED); return 0;
 }
 /* Handles 0/1 are static initializers, 2 marks a destroyed cond (EINVAL, as on
@@ -222,7 +236,14 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
  * here, the last by the host wait, atomically with the wait) and taken back to the same depth after; the host
  * wait returns holding one level in every case (also on timeout or error), so the depth is always restored.
  * Other types go straight to the host wait. */
+static int host_cond_wait_counted(GuestCond *c, GuestMutex *m, const struct timespec *end);
 static int host_cond_wait(GuestCond *c, GuestMutex *m, const struct timespec *end) {
+    __atomic_add_fetch(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    const int e = host_cond_wait_counted(c, m, end);
+    __atomic_sub_fetch(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    return e;
+}
+static int host_cond_wait_counted(GuestCond *c, GuestMutex *m, const struct timespec *end) {
     if (m->type != MUTEX_RECURSIVE)
         return end ? pthread_cond_timedwait(&c->native, &m->native, end) : pthread_cond_wait(&c->native, &m->native);
     const pid_t self = self_tid();
@@ -272,12 +293,14 @@ static ABI int32_t cond_signal(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
+    if (cond_skip_idle() && !__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST)) { COUNT_OP(skipped); return 0; }
     COUNT_OP(wakeups); return orbis_error(pthread_cond_signal(&c->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     GuestCond *c;
     int32_t e = ensure_cond(cond, &c);
     if (e) return e;
+    if (cond_skip_idle() && !__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST)) { COUNT_OP(skipped); return 0; }
     COUNT_OP(wakeups); return orbis_error(pthread_cond_broadcast(&c->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
@@ -340,8 +363,9 @@ void runtime_mutex_report(void) {
     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu%s\n", __atomic_load_n(&created, __ATOMIC_RELAXED),
            __atomic_load_n(&locks, __ATOMIC_RELAXED), __atomic_load_n(&unlocks, __ATOMIC_RELAXED),
            runtime_wait_profiling() ? "" : " (lock operations are counted with BB_WAIT_PROFILE=1)");
-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", __atomic_load_n(&conds, __ATOMIC_RELAXED),
-           __atomic_load_n(&waits, __ATOMIC_RELAXED), __atomic_load_n(&wakeups, __ATOMIC_RELAXED));
+    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu, idle signals skipped=%zu (BB_COND_SKIP_IDLE %s)\n",
+           __atomic_load_n(&conds, __ATOMIC_RELAXED), __atomic_load_n(&waits, __ATOMIC_RELAXED), __atomic_load_n(&wakeups, __ATOMIC_RELAXED),
+           __atomic_load_n(&skipped, __ATOMIC_RELAXED), cond_skip_idle() ? "on" : "off");
 }
 #else
 static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }

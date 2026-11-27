@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -821,10 +822,33 @@ BBR_EXPORT CpuidResult bbr_cpuid(GuestState*, uint64_t leaf, uint64_t subleaf) {
 }
 BBR_EXPORT uint64_t bbr_rdtsc(void) { return bbnative::Tsc(); }
 BBR_EXPORT uint64_t bbr_xgetbv(uint64_t function) { return bbnative::Xgetbv(function); }
+// rdtscp / rdpid: the host cpu and node. BB_CPU_ID_CACHE_US=<us> (default 0: a getcpu syscall every time) keeps the answer per
+// thread for that long. Any answer may be stale by the time the guest uses it (the thread can move right after the
+// instruction), so a cached one is as valid; it saves the syscall the game's one rdtscp site (+0x457cb0) makes ~300 times/s.
+namespace {
+int CpuIdCacheUs() {
+    static const int us = [] { const char* v = std::getenv("BB_CPU_ID_CACHE_US"); const int n = v ? std::atoi(v) : 0; return n > 0 ? n : 0; }();
+    return us;
+}
+uint64_t MonotonicNs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return uint64_t(t.tv_sec) * 1000000000u + uint64_t(t.tv_nsec);
+}
+}  // namespace
 BBR_EXPORT uint64_t bbr_processor_id(void) {
+    static thread_local uint64_t cached_value, cached_until;
+    const int cache_us = CpuIdCacheUs();
+    uint64_t now = 0;
+    if (cache_us) {
+        now = MonotonicNs();
+        if (now < cached_until) return cached_value;
+    }
     unsigned cpu = 0, node = 0;
     if (syscall(SYS_getcpu, &cpu, &node, nullptr) != 0) cpu = node = 0;
-    return uint64_t(node) << 12 | cpu;
+    const uint64_t value = uint64_t(node) << 12 | cpu;
+    if (cache_us) { cached_value = value; cached_until = now + uint64_t(cache_us) * 1000u; }
+    return value;
 }
 #if defined(__x86_64__)
 // The lowering's round mode value (the x86-64 front end's convention): x86 MXCSR.RC in bits 1:0, flush-to-zero in bit 2.
