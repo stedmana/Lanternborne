@@ -5134,8 +5134,29 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             // GPU's data in the arena; twin bytes the guest wrote since are uploaded and no
             // longer GPU-modified.
             if (TwinsEnabled() && !copies.empty()) {
-                BbWriteTrack::FlushDeferred(2); // BB_WT_DEFER: the twin check reads guest memory now
-                std::scoped_lock lk{twins_mutex};
+                std::unique_lock lk{twins_mutex};
+                // bbport writetrack BB_WT_DEFER: the twin check below reads the guest bytes under
+                // twins now: where a twin lies under a copy, the deferred protections go first
+                // (applied without twins_mutex: the region locks come before it elsewhere).
+                const auto twin_under_copies = [&] {
+                    for (const auto& copy : copies) {
+                        const VAddr begin = copy.dstOffset, end = copy.dstOffset + copy.size;
+                        auto it = twins.upper_bound(begin);
+                        if (it != twins.begin() && std::prev(it)->first + std::prev(it)->second.size() > begin) {
+                            return true;
+                        }
+                        if (it != twins.end() && it->first < end) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                while (BbWriteTrack::deferred_any.load(std::memory_order_acquire) && !twins.empty() &&
+                       twin_under_copies()) {
+                    lk.unlock();
+                    BbWriteTrack::FlushDeferred(2);
+                    lk.lock();
+                }
                 if (!twins.empty()) {
                     boost::container::small_vector<vk::BufferCopy, 4> kept;
                     boost::container::small_vector<std::pair<VAddr, VAddr>, 4> changed;
