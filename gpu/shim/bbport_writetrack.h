@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport writetrack: switches of the write-tracking lane (analysis/progress/writetrack.md), all off by default.
-//   BB_WT_MERGE=1          a write fault / write announcement un-protects its page(s) and the fault window around
+// bbport writetrack: switches of the write-tracking lane (analysis/progress/writetrack.md). MERGE and DEFER are on by
+// default (=0 turns each off: the old behaviour); VERIFY, its SELFTEST and BB_PROTECT_TRACE are debug switches, off.
+//   BB_WT_MERGE (default 1) a write fault / write announcement un-protects its page(s) and the fault window around
 //                          them in one region-state change: one mprotect per run instead of two.
 //   BB_WT_VERIFY=1         (debug, slow) the buffer cache hashes every page it protects again after an upload; each
 //                          binding hashes the pages it does not upload (neither CPU- nor GPU-modified, protected) again
 //                          and counts a page whose bytes changed as a missed write (a stale upload).
-//   BB_WT_DEFER=1          the draw recording thread's upload re-protects are collected per region and applied merged
+//   BB_WT_DEFER (default 1) the draw recording thread's upload re-protects are collected per region and applied merged
 //                          (one mprotect per run of pages) before anything can read the uploaded guest memory: when
 //                          it hands recorded commands (with their guest copies) to the recording threads, before a
 //                          copy it runs at once, when it runs out of packets, and before any other protection change
@@ -34,12 +35,19 @@ inline bool EnvOn(const char* name) {
     const char* env = std::getenv(name);
     return env && env[0] == '1';
 }
+/// On unless the variable is set to "0".
+inline bool EnvDefaultOn(const char* name) {
+    const char* env = std::getenv(name);
+    return !(env && env[0] == '0');
+}
+/// Default on (2026-11-27: A/B vs base, 0 missed writes in every VERIFY run, soak, user playtest); BB_WT_MERGE=0 off.
 inline bool Merge() {
-    static const bool on = EnvOn("BB_WT_MERGE");
+    static const bool on = EnvDefaultOn("BB_WT_MERGE");
     return on;
 }
+/// Default on (as Merge); BB_WT_DEFER=0 off.
 inline bool Defer() {
-    static const bool on = EnvOn("BB_WT_DEFER");
+    static const bool on = EnvDefaultOn("BB_WT_DEFER");
     return on;
 }
 /// BB_WT_DEFER: set on the draw recording thread (the only thread that defers); defer_scope while it runs an
