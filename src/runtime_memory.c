@@ -84,6 +84,14 @@ static int lock_timing(void) {
     if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
     return on;
 }
+/* A promotion or demotion's frozen time by phase (alias protection frozen, data copy, remaps, protection restored): printed
+ * when it took 2 ms or more, at most 300 lines (the spikes lane's measurement). */
+static void phase_report(const char *what, int aliases, uint64_t len, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3, uint64_t t4) {
+    static _Atomic int printed;
+    if (t4-t0>=2000000 && atomic_fetch_add_explicit(&printed,1,memory_order_relaxed)<300)
+        printf("UMA %s frozen %.2f ms: freeze %.2f copy %.2f remap %.2f restore %.2f; %d aliases, %" PRIu64 " KiB""\n",what,(double)(t4-t0)/1e6,
+               (double)(t1-t0)/1e6,(double)(t2-t1)/1e6,(double)(t3-t2)/1e6,(double)(t4-t3)/1e6,aliases,len>>10);
+}
 static void write_lock_at(const char *who) {
     if (!exclusive_depth++) {
         pthread_rwlock_wrlock(&lock);
@@ -2040,11 +2048,14 @@ static int promote_granule(uint64_t g) {
     }
     /* Frozen: no guest thread writes the granule, the runtime's own writers wait for the lock. */
     const uint64_t started=runtime_wait_clock();
+    const uint64_t ph0=lock_timing() ? lock_mono_ns() : 0;
     freezing=1;
     for (int i=0;i<n;++i) alias_protect(&a[i],1);
+    const uint64_t ph1=ph0 ? lock_mono_ns() : 0;
     dmabuf_sync(fd,0);
     copy_granule(scratch,gs,len);
     dmabuf_sync(fd,1);
+    const uint64_t ph2=ph0 ? lock_mono_ns() : 0;
     int mapped=mmap(backing_base+gs,len,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)!=MAP_FAILED, done=0;
     for (;mapped && done<n;++done) /* PROT_NONE until all views are switched: no thread sees only some of them */
         mapped=mmap((void *)a[done].va,a[done].length,PROT_NONE,MAP_SHARED|MAP_FIXED,fd,(off_t)a[done].offset)!=MAP_FAILED;
@@ -2054,10 +2065,12 @@ static int promote_granule(uint64_t g) {
     } else {
         views_to_memfd(gs,len,a,done); /* done: the pieces mapped, and the one that failed */
     }
+    const uint64_t ph3=ph0 ? lock_mono_ns() : 0;
     for (int i=0;i<n;++i) alias_protect(&a[i],0); /* the protection each page had */
     const uint64_t frozen_ns=runtime_wait_clock()-started;
     freezing=0;
     freeze_thaw();
+    if (ph0) phase_report("promote",n,len,ph0,ph1,ph2,ph3,lock_mono_ns());
     write_unlock();
     munmap(scratch,len);
     if (!mapped) { hand_back(gs,len,fd); UMA_ADD(promotion_failures,1); return 0; }
@@ -2448,8 +2461,10 @@ static int demote_granule(uint64_t g) {
     /* Frozen: no guest thread writes the granule, the runtime's own writers wait for the lock, and the GPU
      * never writes shared memory (written bindings take copies; DMA into it is done by the CPU). */
     const uint64_t started=runtime_wait_clock();
+    const uint64_t ph0=lock_timing() ? lock_mono_ns() : 0;
     freezing=1;
     for (int i=0;i<n;++i) alias_protect(&a[i],1);
+    const uint64_t ph1=ph0 ? lock_mono_ns() : 0;
     const int allocated=range_any_allocated(gs,gs+len);
     fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)gs,(off_t)len); /* holes since the promotion */
     uint64_t kept=0;
@@ -2458,15 +2473,18 @@ static int demote_granule(uint64_t g) {
         kept=copy_nonzero(scratch,backing_base+gs,len);
         dmabuf_sync_flags(fd,1|4 /* READ, END */);
     }
+    const uint64_t ph2=ph0 ? lock_mono_ns() : 0;
     int ok=mmap(backing_base+gs,len,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)gs)!=MAP_FAILED, done=0;
     for (;ok && done<n;++done) /* PROT_NONE until all views are switched: no thread sees only some of them */
         ok=mmap((void *)a[done].va,a[done].length,PROT_NONE,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)(gs+a[done].offset))!=MAP_FAILED;
     if (ok) atomic_store_explicit(&granule_fd[g],-1,memory_order_release);
     else views_to_dmabuf(fd,gs,len,a,done);
+    const uint64_t ph3=ph0 ? lock_mono_ns() : 0;
     for (int i=0;i<n;++i) alias_protect(&a[i],0); /* the protection each page had */
     const uint64_t frozen_ns=runtime_wait_clock()-started;
     freezing=0;
     freeze_thaw();
+    if (ph0) phase_report("demote",n,len,ph0,ph1,ph2,ph3,lock_mono_ns());
     write_unlock();
     munmap(scratch,len);
     if (!ok) {
