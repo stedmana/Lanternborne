@@ -69,6 +69,7 @@ BB_CLEAR_LAYERS	string	native
 BB_CLOTH_FACTOR	bool	native
 BB_CLOTH_STIFFNESS	float	native
 BB_COMMUNITY_SERVER	string	shell
+BB_COND_SKIP_IDLE	bool	native
 BB_CONFIG	string	native,shell
 BB_CONSTANTS_IN_PLACE	bool	native
 BB_CONSTANT_RING_MB	int	native
@@ -80,6 +81,7 @@ BB_COPY_SHADER_TRACE	string	native
 BB_COPY_SKIP_SAME	bool	native
 BB_COPY_THREADS	int	native
 BB_COPY_WHERE	string	native
+BB_CPU_ID_CACHE_US	int	native
 BB_CP_DECODER	bool	native
 BB_CP_SHADOW	bool	native
 BB_DCB_STATS	string	native
@@ -351,6 +353,7 @@ BB_MODS_DIR	bool	native,shell
 BB_MOD_TRACE	bool	native,shell
 BB_MOTION_INSTANCE_HASH	bool	native
 BB_MOTION_SELECT_LOG	bool	native
+BB_MOTION_VS_LITE	bool	native
 BB_NATIVE_SHADERS	string	native
 BB_NATIVE_TABLES	bool	native
 BB_NET_BACKEND	string	native,shell
@@ -393,6 +396,7 @@ BB_PASS_LOG	bool	native
 BB_PC_MODEL_ANY_GPU	string	native
 BB_PEER_WAKE	bool	native
 BB_PIPELINE_CACHE	string	native
+BB_PIPELINE_STATS	bool	native
 BB_PIPELINE_TAKE	bool	native
 BB_PIPELINE_THREADS	int	native
 BB_PIPE_SIGNALS	bool	native
@@ -446,6 +450,7 @@ BB_RESIDENCY_VRAM_LIMIT_MB	int	native
 BB_RES_STATS	bool	native
 BB_RE_GX_QUERY	bool	native
 BB_RING_CONSTANTS	string	native
+BB_ROBUST2	bool	native
 BB_RUMBLE_FILE	string	native,shell
 BB_SAMPLER_MEMO	bool	native
 BB_SAMPLE_THREAD	string	native
@@ -460,6 +465,9 @@ BB_SCENE_WITHOUT_UI	bool	native
 BB_SCREEN_H	string	native,shell,app
 BB_SCREEN_W	string	native,shell,app
 BB_SECTIONS	bool	native
+BB_SEMA_LOCK_PER_SEMA	bool	native
+BB_SEMA_SPIN_US	int	native
+BB_SEMA_WAKE_AFTER_UNLOCK	bool	native
 BB_SHADER_STATES	bool	native
 BB_SHADER_TIMING	string	native
 BB_SHADNET_	string	shell

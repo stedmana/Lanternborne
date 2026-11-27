@@ -545,6 +545,7 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
+        .flags = PipelineStatsFlag(), // bbport: BB_PIPELINE_STATS
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -662,6 +663,7 @@ GraphicsPipeline::GraphicsPipeline(
                            vk::to_string(result));
                 pipeline = std::move(created);
                 SetObjectName(device, *pipeline, "Graphics Pipeline {}", name);
+                LogPipelineStats(device, *pipeline, name);
                 MarkReady();
             });
             return;
@@ -676,6 +678,7 @@ GraphicsPipeline::GraphicsPipeline(
                 if (result == vk::Result::eSuccess) {
                     pipeline = std::move(created);
                     SetObjectName(device, *pipeline, "Graphics Pipeline {}", name);
+                    LogPipelineStats(device, *pipeline, name);
                 }
                 MarkReady();
                 return result == vk::Result::eSuccess;
@@ -698,6 +701,7 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    LogPipelineStats(device, *pipeline, debug_str);
 }
 
 GraphicsPipeline::~GraphicsPipeline() {

@@ -20,6 +20,18 @@ inline bool FragmentExactFpDefault() {
     return exact;
 }
 
+/// bbport (shadercg): BB_MOTION_VS_LITE=1 emits the object-motion vertex epilogue with one aligned
+/// vec4 store instead of four atomic exchanges and with 32-bit index arithmetic (identical bits
+/// written and read; the draws of one vertex all store the same position). Default off until
+/// measured; read from the environment so the profile the shader cache is checked against sees it.
+inline bool MotionVsLiteDefault() {
+    static const bool lite = [] {
+        const char* v = std::getenv("BB_MOTION_VS_LITE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return lite;
+}
+
 struct Profile {
     u32 max_viewport_width{};
     u32 max_viewport_height{};
@@ -106,6 +118,8 @@ struct Profile {
     /// runs after the depth and stencil tests, as on the console (EarlyFragmentTests). Off unless
     /// BB_EARLY_Z=1 (Lantern measured it slower on NVIDIA; unmeasured on Adreno).
     bool early_fragment_tests{};
+    /// bbport (shadercg): BB_MOTION_VS_LITE, see MotionVsLiteDefault.
+    bool motion_vs_lite = MotionVsLiteDefault();
 
     bool operator==(const Profile&) const = default;
 };
