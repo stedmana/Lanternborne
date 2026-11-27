@@ -5,6 +5,11 @@
 //   BB_WT_VERIFY=1         (debug, slow) the buffer cache hashes every page it protects again after an upload; each
 //                          binding hashes the pages it does not upload (neither CPU- nor GPU-modified, protected) again
 //                          and counts a page whose bytes changed as a missed write (a stale upload).
+//   BB_WT_DEFER=1          the draw recording thread's upload re-protects are collected per region and applied merged
+//                          (one mprotect per run of pages) before anything can read the uploaded guest memory: when
+//                          it hands recorded commands (with their guest copies) to the recording threads, before a
+//                          copy it runs at once, when it runs out of packets, and before any other protection change
+//                          of that region. A write between the upload and the protection lands in the copy.
 //   BB_WT_VERIFY_SELFTEST=N (debug, needs BB_WT_VERIFY) every Nth upload re-protect leaves its first page writable
 //                          behind the tracker's back: VERIFY must report misses (proves the check works).
 #pragma once
@@ -20,6 +25,8 @@
 #include <xxhash.h>
 
 extern "C" void runtime_memory_gpu_protect(std::uintptr_t address, std::uint64_t size, int read, int write);
+extern "C" unsigned runtime_memory_trap_reasons(std::uintptr_t address);
+extern "C" int runtime_memory_vma_info(std::uintptr_t address, int* prot, int* type, std::uintptr_t* end);
 
 namespace BbWriteTrack {
 
@@ -31,6 +38,23 @@ inline bool Merge() {
     static const bool on = EnvOn("BB_WT_MERGE");
     return on;
 }
+inline bool Defer() {
+    static const bool on = EnvOn("BB_WT_DEFER");
+    return on;
+}
+/// BB_WT_DEFER: set on the draw recording thread (the only thread that defers); defer_scope while it runs an
+/// upload's re-protect.
+inline thread_local bool defer_thread = false;
+inline thread_local bool defer_scope = false;
+/// The thread's deferred protections, applied (MemoryTracker::FlushDeferred, registered by the buffer cache).
+inline void (*flush_hook)() = nullptr;
+inline thread_local bool deferred_any = false;
+inline void FlushDeferred() {
+    if (deferred_any && flush_hook) {
+        flush_hook();
+    }
+}
+inline std::atomic<std::uint64_t> defer_deferred{0}, defer_flushes{0}, defer_applied_regions{0};
 inline bool Verify() {
     static const bool on = EnvOn("BB_WT_VERIFY");
     return on;
@@ -50,17 +74,31 @@ inline void LogSwitches() {
     if (logged.exchange(true)) {
         return;
     }
-    std::printf("Write tracking lane: merged fault un-protect %s (BB_WT_MERGE), verify %s (BB_WT_VERIFY%s)\n",
-                Merge() ? "on" : "off", Verify() ? "on" : "off",
+    std::printf("Write tracking lane: merged fault un-protect %s (BB_WT_MERGE), deferred upload re-protect %s "
+                "(BB_WT_DEFER), verify %s (BB_WT_VERIFY%s)\n",
+                Merge() ? "on" : "off", Defer() ? "on" : "off", Verify() ? "on" : "off",
                 SelfTest() ? ", SELFTEST: misses are made on purpose" : "");
 }
 
 inline std::atomic<std::uint64_t> verify_recorded{0}, verify_checked{0}, verify_misses{0}, verify_unreadable{0},
-    verify_sabotaged{0};
+    verify_sabotaged{0}, verify_direct{0};
+
+/// A page process_vm_readv cannot read (dma-buf mappings: UMA granules are not reachable for the kernel's
+/// page walk) is read directly when that cannot fault: mapped and readable for the guest, no trap that denies
+/// reads (homed textures, VRAM data), and the caller knows the page manager does not deny reads (no GPU data).
+inline bool DirectReadable(std::uintptr_t page) {
+    if (runtime_memory_trap_reasons(page) & 0xf0u) {
+        return false;
+    }
+    int prot = 0, type = 0;
+    std::uintptr_t end = 0;
+    return runtime_memory_vma_info(page, &prot, &type, &end) && (prot & 1) && end >= page + 4096;
+}
 
 /// Hashes `pages` 4 KiB pages from `address` into out[i] (never 0; 0 = unreadable: denied reads or unmapped).
-/// Read with process_vm_readv: a protected or missing page is an error, never a fault on this thread.
-inline void HashPages(std::uintptr_t address, std::size_t pages, std::uint64_t* out) {
+/// Read with process_vm_readv: a protected or missing page is an error, never a fault on this thread; then
+/// directly where DirectReadable allows it and `direct` (the caller: no GPU data on the page) does.
+inline void HashPages(std::uintptr_t address, std::size_t pages, std::uint64_t* out, bool direct = true) {
     constexpr std::size_t Chunk = 16;
     thread_local std::array<std::uint8_t, Chunk * 4096> buffer;
     for (std::size_t done = 0; done < pages;) {
@@ -75,7 +113,11 @@ inline void HashPages(std::uintptr_t address, std::size_t pages, std::uint64_t* 
                 h = XXH3_64bits(buffer.data() + i * 4096, 4096);
                 h = h ? h : 1;
             } else if (n > 1) {
-                HashPages(address + (done + i) * 4096, 1, &h); // past a hole: page by page
+                HashPages(address + (done + i) * 4096, 1, &h, direct); // past a hole: page by page
+            } else if (direct && DirectReadable(address + done * 4096)) {
+                h = XXH3_64bits(reinterpret_cast<const void*>(address + done * 4096), 4096);
+                h = h ? h : 1;
+                verify_direct.fetch_add(1, std::memory_order_relaxed);
             }
             if (!h) {
                 verify_unreadable.fetch_add(1, std::memory_order_relaxed);
@@ -113,12 +155,17 @@ inline void FlushMisses(std::uint32_t frame) {
     std::uint32_t last = last_summary.load(std::memory_order_relaxed);
     if (frame >= last + 600 && last_summary.compare_exchange_strong(last, frame)) {
         std::printf("WT verify: frame %u: %llu pages recorded, %llu checked, %llu misses, %llu unreadable, "
-                    "%llu sabotaged (selftest)\n",
+                    "%llu sabotaged (selftest), %llu read directly; deferred %llu, flushes %llu, regions "
+                    "applied %llu\n",
                     frame, static_cast<unsigned long long>(verify_recorded.load()),
                     static_cast<unsigned long long>(verify_checked.load()),
                     static_cast<unsigned long long>(verify_misses.load()),
                     static_cast<unsigned long long>(verify_unreadable.load()),
-                    static_cast<unsigned long long>(verify_sabotaged.load()));
+                    static_cast<unsigned long long>(verify_sabotaged.load()),
+                    static_cast<unsigned long long>(verify_direct.load()),
+                    static_cast<unsigned long long>(defer_deferred.load()),
+                    static_cast<unsigned long long>(defer_flushes.load()),
+                    static_cast<unsigned long long>(defer_applied_regions.load()));
     }
 }
 

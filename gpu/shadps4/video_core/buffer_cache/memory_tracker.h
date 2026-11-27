@@ -24,7 +24,45 @@ public:
     static constexpr size_t MANAGER_POOL_SIZE = 32;
 
 public:
-    explicit MemoryTracker(PageManager& tracker_) : tracker{&tracker_} {}
+    explicit MemoryTracker(PageManager& tracker_) : tracker{&tracker_} {
+        BbWriteTrack::flush_hook = &FlushDeferred;
+    }
+
+    /// bbport writetrack BB_WT_DEFER: the regions whose locks this thread holds while it calls out
+    /// (an upload's copies, a download): FlushDeferred applies theirs without locking again.
+    inline static thread_local std::vector<RegionManager*> held_regions;
+    static bool HeldByMe(RegionManager* manager) {
+        return std::find(held_regions.begin(), held_regions.end(), manager) != held_regions.end();
+    }
+    static void Held(RegionManager* manager, bool held) {
+        if (held) {
+            held_regions.push_back(manager);
+        } else if (auto it = std::find(held_regions.begin(), held_regions.end(), manager);
+                   it != held_regions.end()) {
+            held_regions.erase(it);
+        }
+    }
+    /// Applies this thread's deferred protections (BbWriteTrack::FlushDeferred).
+    static void FlushDeferred() {
+        auto& list = RegionManager::deferred_regions;
+        BbWriteTrack::deferred_any = false;
+        if (list.empty()) {
+            return;
+        }
+        BbWriteTrack::defer_flushes.fetch_add(1, std::memory_order_relaxed);
+        for (RegionManager* manager : list) {
+            const bool held = HeldByMe(manager);
+            if (!held) {
+                manager->lock.lock();
+            }
+            manager->ApplyPending();
+            manager->pending_listed = false;
+            if (!held) {
+                manager->lock.unlock();
+            }
+        }
+        list.clear();
+    }
     ~MemoryTracker() = default;
 
     /// Returns true if a region has been modified from the CPU
@@ -190,10 +228,17 @@ public:
                                    return;
                                }
                                manager->lock.lock();
+                               // bbport writetrack BB_WT_DEFER: on the draw recording thread the
+                               // re-protect waits for FlushDeferred (before the copies can run).
+                               const bool defer = BbWriteTrack::Defer() && BbWriteTrack::defer_thread;
+                               BbWriteTrack::defer_scope = defer;
                                manager->template ForEachModifiedRange<Type::CPU, true>(
                                    manager->GetCpuAddr() + offset, size, func);
+                               BbWriteTrack::defer_scope = false;
                                if (!is_written) {
                                    manager->lock.unlock();
+                               } else if (defer) {
+                                   Held(manager, true);
                                }
                            });
         on_upload();
@@ -204,6 +249,9 @@ public:
                             [&func, is_written](RegionManager* manager, u64 offset, size_t size) {
                                 manager->template ChangeRegionState<Type::GPU, true>(
                                     manager->GetCpuAddr() + offset, size);
+                                if (BbWriteTrack::Defer() && BbWriteTrack::defer_thread) {
+                                    Held(manager, false);
+                                }
                                 manager->lock.unlock();
                             });
     }
@@ -214,8 +262,15 @@ public:
         IteratePages<false>(query_cpu_range, query_size,
                             [&func](RegionManager* manager, u64 offset, size_t size) {
                                 std::scoped_lock lk{manager->lock};
+                                const bool track = BbWriteTrack::Defer() && BbWriteTrack::defer_thread;
+                                if (track) {
+                                    Held(manager, true);
+                                }
                                 manager->template ForEachModifiedRange<Type::GPU, clear>(
                                     manager->GetCpuAddr() + offset, size, func);
+                                if (track) {
+                                    Held(manager, false);
+                                }
                             });
     }
 

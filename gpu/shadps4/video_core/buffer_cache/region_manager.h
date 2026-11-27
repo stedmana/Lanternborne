@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <vector>
 
 #include "bbport_toggles.h"
 #include "bbport_fault.h"
@@ -202,7 +203,8 @@ public:
         const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
         const auto eligible = [&](size_t p) {
             return verify_hash[p] != 0 && verify_checked_frame[p] != frame && !cpu.Get(p) &&
-                   !gpu.Get(p) && !writeable.Get(p) && !hot.Get(p);
+                   !gpu.Get(p) && !writeable.Get(p) && !hot.Get(p) &&
+                   !(pending_any && pending_track.Get(p));
         };
         std::array<u64, 64> now{};
         for (size_t p = start_page; p < end_page;) {
@@ -275,7 +277,9 @@ public:
         for (const auto& [start, end] : mask) {
             if constexpr (type == Type::CPU && clear) {
                 // bbport writetrack BB_WT_VERIFY: the bytes at the moment they are protected again.
-                if (BbWriteTrack::Verify()) {
+                if (BbWriteTrack::Verify() && pending_any && pending_track.Get(start)) {
+                    VerifyForget(start, end); // recorded when the deferred protection is applied
+                } else if (BbWriteTrack::Verify()) {
                     VerifyRecord(start, end);
                     if (BbWriteTrack::SabotageNow() && !writeable.Get(start)) {
                         // SELFTEST: the first page left writable behind the tracker's back.
@@ -398,6 +402,10 @@ private:
     template <bool track, bool is_read>
     void UpdateProtection() {
         RENDERER_TRACE;
+        // bbport writetrack BB_WT_DEFER: protections deferred by an upload go first (in order).
+        if (pending_any) {
+            ApplyPending();
+        }
         // Hot pages are always writable: the write side protects what is neither CPU-modified nor hot.
         RegionBits mask = is_read ? (~gpu ^ readable) : ((cpu | hot) ^ writeable);
         if (mask.None()) {
@@ -408,8 +416,48 @@ private:
         } else {
             writeable = cpu | hot;
         }
+        if constexpr (track && !is_read) {
+            if (BbWriteTrack::defer_scope) {
+                pending_track |= mask;
+                pending_any = true;
+                BbWriteTrack::defer_deferred.fetch_add(1, std::memory_order_relaxed);
+                if (!pending_listed) {
+                    pending_listed = true;
+                    deferred_regions.push_back(this);
+                    BbWriteTrack::deferred_any = true;
+                }
+                return;
+            }
+        }
         tracker->UpdatePageWatchersForRegion<track, is_read>(cpu_addr, mask);
     }
+
+public:
+    /// bbport writetrack BB_WT_DEFER (lock held): the deferred protections, one update (one mprotect
+    /// per run of pages), then their bytes recorded for BB_WT_VERIFY.
+    void ApplyPending() {
+        if (!pending_any) {
+            return;
+        }
+        RegionBits apply = pending_track;
+        pending_track.Clear();
+        pending_any = false;
+        BbProtectTrace::Scope trace_site{BbProtectTrace::Upload};
+        tracker->UpdatePageWatchersForRegion<true, false>(cpu_addr, apply);
+        BbWriteTrack::defer_applied_regions.fetch_add(1, std::memory_order_relaxed);
+        if (BbWriteTrack::Verify()) {
+            for (const auto& [start, end] : apply) {
+                VerifyRecord(start, end);
+            }
+        }
+    }
+    /// The regions with protections the draw recording thread deferred (only it defers).
+    inline static thread_local std::vector<RegionManager*> deferred_regions;
+    bool pending_listed = false; ///< in its deferring thread's deferred_regions (lock held)
+
+private:
+    RegionBits pending_track{};
+    bool pending_any = false;
 
     // bbport: hot pages. Pages the guest writes again and again (per-frame constants, skinning
     // output) cost a protection fault in the writing thread plus an mprotect with TLB shootdowns on
@@ -637,8 +685,10 @@ private:
             verify_checked_frame = std::make_unique<u32[]>(NUM_PAGES_PER_REGION);
         }
         end = std::min<size_t>(end, NUM_PAGES_PER_REGION);
+        // Pages with GPU data may be denied reads (readbacks): never read directly.
+        const bool any_gpu = gpu.AnyInRange(start, end);
         BbWriteTrack::HashPages(cpu_addr + start * TRACKER_BYTES_PER_PAGE, end - start,
-                                &verify_hash[start]);
+                                &verify_hash[start], !any_gpu);
         BbWriteTrack::verify_recorded.fetch_add(end - start, std::memory_order_relaxed);
         const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
         for (size_t p = start; p < end; ++p) {

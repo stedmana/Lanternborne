@@ -604,6 +604,7 @@ BB_WORK_RETIRED	bool	native
 BB_WRITE_LOG	int	native
 BB_WRITE_TRACKING	bool	native,shell
 BB_WRITE_VERIFY	bool	native
+BB_WT_DEFER	string	native
 BB_WT_MERGE	string	native
 BB_WT_VERIFY	string	native
 BB_WT_VERIFY_SELFTEST	int	native

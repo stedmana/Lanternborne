@@ -22,6 +22,7 @@
 #include <memory>
 #include <thread>
 #include "bbport_cpu.h"
+#include "bbport_writetrack.h"
 #include "bbport_wait.h"
 
 #include "common/assert.h"
@@ -267,6 +268,7 @@ private:
         on_stage_b = true;
         BbThreads::RaiseRenderThread("the draw recording thread");
         BbSections::recording_thread = true;
+        BbWriteTrack::defer_thread = true; // BB_WT_DEFER: only this thread defers its re-protects
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
         u64 at = 0;
         while (true) {
@@ -321,8 +323,14 @@ private:
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(BbCpu::Cycles() - start, std::memory_order_relaxed);
             at += header->size;
+            // bbport writetrack BB_WT_DEFER: out of packets: nothing stays deferred while stage A
+            // may take over (it hands the recorded commands over after this thread is idle).
+            const bool drained = published.load(std::memory_order_acquire) == at;
+            if (drained) {
+                BbWriteTrack::FlushDeferred();
+            }
             if (const IdleHook hook = idle_hook.load(std::memory_order_acquire);
-                hook && published.load(std::memory_order_acquire) == at) {
+                hook && drained) {
                 hook(idle_context);
             }
             consumed_packets.fetch_add(1, std::memory_order_release);

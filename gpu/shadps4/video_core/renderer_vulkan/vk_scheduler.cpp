@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <thread>
+#include "bbport_writetrack.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -1182,6 +1183,9 @@ void Scheduler::HandOver() {
                    std::strcmp(inside, "RetireChunk") == 0)) {
         ReportProducer("REENTERED recording", u32(gettid()), inside, "HandOver");
     }
+    // bbport writetrack BB_WT_DEFER: the upload re-protects this thread deferred are applied before
+    // the guest copies recorded with them can run.
+    BbWriteTrack::FlushDeferred();
     ProducerScope producer{*this, "HandOver"};
     // bbport: whatever hands chunks over (a submission, a cut, a wait for the recording threads)
     // ends the hoist window first: the prepass joins the chunks handed over, in front of the

@@ -969,6 +969,11 @@ void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
 void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
     // bbport BB_TEX_HOME: the copy may run on another thread, which must not meet homed pages.
     BbTexHome::BeforeAccess(item.source, item.size);
+    // bbport writetrack BB_WT_DEFER: a copy that may run before the next hand-over reads the guest
+    // memory only after the deferred protections are in force.
+    if (!scheduler.IsRecordingDeferred() || BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
+        BbWriteTrack::FlushDeferred();
+    }
     if (!scheduler.IsRecordingDeferred()) {
         // bbport: commands recorded on this thread (direct mode: the draw or dispatch after the
         // upscaler's passes; or BB_VK_RECORD_THREAD=0): the copy runs now, before the commands
@@ -5129,6 +5134,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             // GPU's data in the arena; twin bytes the guest wrote since are uploaded and no
             // longer GPU-modified.
             if (TwinsEnabled() && !copies.empty()) {
+                BbWriteTrack::FlushDeferred(); // BB_WT_DEFER: the twin check reads guest memory now
                 std::scoped_lock lk{twins_mutex};
                 if (!twins.empty()) {
                     boost::container::small_vector<vk::BufferCopy, 4> kept;
@@ -5220,6 +5226,11 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
         for (const auto& copy : copies) {
             BbTexHome::BeforeAccess(copy.dstOffset, copy.size);
         }
+    }
+    // bbport writetrack BB_WT_DEFER: copies that do not wait for the next hand-over (copy threads,
+    // this thread) read guest memory only after the deferred protections are in force.
+    if (BbToggle::Disabled(BbToggle::DeferredUploads) || total_size_bytes >= 1_MB) {
+        BbWriteTrack::FlushDeferred();
     }
     const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
     // bbport: the guest memory is copied into staging on the copy threads, started now in
