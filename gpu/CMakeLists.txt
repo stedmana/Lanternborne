@@ -118,6 +118,7 @@ add_host_shader(taa_sharpen.comp taa_sharpen_fuse_srgb_comp LDR_OUTPUT=1 SCRATCH
 add_host_shader(fsr4_color.comp fsr4_decode_comp)
 add_host_shader(fsr4_color.comp fsr4_encode_comp ENCODE=1)
 add_host_shader(fsr4_reactive.comp fsr4_reactive_comp)
+add_host_shader(fsr_depth_copy.comp fsr_depth_copy_comp)
 add_host_shader(gsr2_convert.comp gsr2_convert_comp)
 add_host_shader(gsr2_upscale.comp gsr2_upscale_comp)
 add_host_shader(frame_gen.comp frame_gen_capture_comp CAPTURE=1)

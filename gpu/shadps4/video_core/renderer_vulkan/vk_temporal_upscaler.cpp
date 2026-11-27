@@ -27,6 +27,7 @@
 #include "video_core/host_shaders/taa_sharpen_ldr_h16_comp.h"
 #include "video_core/host_shaders/taa_sharpen_fuse_srgb_comp.h"
 #include "video_core/host_shaders/fsr4_decode_comp.h"
+#include "video_core/host_shaders/fsr_depth_copy_comp.h"
 #include "video_core/host_shaders/fsr4_encode_comp.h"
 #include "video_core/host_shaders/fsr4_reactive_comp.h"
 #include "video_core/host_shaders/frame_gen_capture_comp.h"
@@ -65,6 +66,38 @@ bool SharpenH16() {
 bool UiFormatList() {
     static const bool on = [] {
         const char* v = std::getenv("BB_UI_FORMAT_LIST");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// bbport (upscaler lane) BB_FSR_FP32=1: FSR 3.1 is created without shaderFloat16, so FFX picks its
+/// FP32 shader permutations (A/B for the blocky corruption seen on Turnip; it chooses FP16 there).
+bool FsrFp32() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_FSR_FP32");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// bbport (upscaler lane) BB_FSR_RCAS=0: FSR 3.1's own RCAS off on the scaled presets; FSR writes
+/// the RGBA16F output image and the port's fused RCAS (as GSR 2) sharpens it into the UI image.
+bool FsrRcasOff() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_FSR_RCAS");
+        return v && v[0] == '0';
+    }();
+    return on;
+}
+
+/// bbport (upscaler lane) BB_FSR_DEPTH_COPY=1: FSR 3.1 gets a D32_SFLOAT copy of the scene depth.
+/// FFX 1.1.4's Vulkan backend makes every view of a depth resource as D32_SFLOAT; the game's depth
+/// is D32_SFLOAT_S8_UINT, and such a view of it is not valid Vulkan (D/S formats are not compatible
+/// with any other), so what FSR reads is up to the driver.
+bool FsrDepthCopy() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_FSR_DEPTH_COPY");
         return v && v[0] == '1';
     }();
     return on;
@@ -741,7 +774,12 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     device_info.getDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
     device_info.queue = instance.GetGraphicsQueue();
     device_info.queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex();
-    device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled();
+    device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled() && !FsrFp32();
+    if (!use_fsr4 && !use_taa) {
+        std::printf("Upscaler: FSR 3 shaders %s\n",
+                    device_info.shaderFloat16Enabled ? "FP16 (BB_FSR_FP32=1: FP32)"
+                                                     : "FP32 (BB_FSR_FP32 or no shaderFloat16)");
+    }
     device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
     device_info.synchronization2Enabled = VK_TRUE;
     device_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
@@ -978,6 +1016,8 @@ void TemporalUpscaler::CreatePipelines() {
             .setLayoutCount = 1, .pSetLayouts = &*fsr4_decode_desc_layout,
             .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
         fsr4_decode_pipeline = compute(FSR4_DECODE_COMP, *fsr4_decode_pipeline_layout);
+        // bbport BB_FSR_DEPTH_COPY: the same layout (sampled source, storage result, one u32).
+        fsr_depth_copy_pipeline = compute(FSR_DEPTH_COPY_COMP, *fsr4_decode_pipeline_layout);
     }
     {
         std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
@@ -2474,18 +2514,150 @@ void TemporalUpscaler::RunScaled() {
     info.color = Describe(color_image, color.info.pixel_format, source_width, source_height,
                           color.usage_flags, vk::ImageAspectFlagBits::eColor,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
-                          vk::ImageAspectFlagBits::eDepth,
-                          FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    // bbport BB_FSR_DEPTH_COPY=1: an R32_SFLOAT copy of the depth (see FsrDepthCopy).
+    const bool depth_copy = FsrDepthCopy() && depth_format != vk::Format::eD32Sfloat &&
+                            fsr_depth_copy_pipeline;
+    if (depth_copy) {
+        if (!fsr_depth_image || fsr_depth_width != source_width ||
+            fsr_depth_height != source_height) {
+            scheduler.DeferOperation([image = std::move(fsr_depth_image),
+                                      view = std::move(fsr_depth_view)]() mutable {
+                view.reset();
+                image.Destroy();
+            });
+            const auto device = instance.GetDevice();
+            fsr_depth_image = VideoCore::UniqueImage(device, instance.GetAllocator());
+            fsr_depth_image.Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR32Sfloat,
+                .extent = {source_width, source_height, 1},
+                .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            fsr_depth_view = Check(device.createImageViewUnique({
+                .image = vk::Image(fsr_depth_image), .viewType = vk::ImageViewType::e2D,
+                .format = vk::Format::eR32Sfloat,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            }));
+            fsr_depth_width = source_width;
+            fsr_depth_height = source_height;
+            std::printf("Upscaler: FSR 3 reads an R32_SFLOAT copy of the %s depth (BB_FSR_DEPTH_COPY)\n",
+                        vk::to_string(depth_format).c_str());
+        }
+        scheduler.RecordCrumb({.name = "FSR depth copy"},
+            [target = vk::Image(fsr_depth_image), target_view = *fsr_depth_view, depth_view,
+             pipeline = *fsr_depth_copy_pipeline, layout = *fsr4_decode_pipeline_layout,
+             sw = source_width, sh = source_height](vk::CommandBuffer cmdbuf) {
+                const vk::MemoryBarrier2 source_ready{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead};
+                // The previous frame's FSR read it: all commands before.
+                const vk::ImageMemoryBarrier2 to_write{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .srcAccessMask = vk::AccessFlagBits2::eNone,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral,
+                    .image = target,
+                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &source_ready,
+                                         .imageMemoryBarrierCount = 1,
+                                         .pImageMemoryBarriers = &to_write});
+                const vk::DescriptorImageInfo src{.imageView = depth_view,
+                                                  .imageLayout = vk::ImageLayout::eGeneral};
+                const vk::DescriptorImageInfo dst{.imageView = target_view,
+                                                  .imageLayout = vk::ImageLayout::eGeneral};
+                const std::array<vk::WriteDescriptorSet, 2> writes{{
+                    {.dstBinding = 0, .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &src},
+                    {.dstBinding = 1, .descriptorCount = 1,
+                     .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &dst},
+                }};
+                const u32 unused = 0;
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+                cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+                cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(unused),
+                                     &unused);
+                cmdbuf.dispatch((sw + 7) / 8, (sh + 7) / 8, 1);
+                const vk::MemoryBarrier2 written{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                    .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead};
+                cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+            });
+        info.depth = Describe(vk::Image(fsr_depth_image), vk::Format::eR32Sfloat, source_width,
+                              source_height,
+                              vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+                              vk::ImageAspectFlagBits::eColor,
+                              FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    } else {
+        info.depth = Describe(depth_image, depth_format, source_width, source_height,
+                              depth.usage_flags, vk::ImageAspectFlagBits::eDepth,
+                              FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    }
     info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
                                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                   vk::ImageAspectFlagBits::eColor,
                                   FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.output = Describe(vk::Image(ui_image), vk::Format::eR8G8B8A8Unorm, ow, oh,
-                           vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                               vk::ImageUsageFlagBits::eColorAttachment,
-                           vk::ImageAspectFlagBits::eColor,
-                           FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
+    // bbport BB_FSR_RCAS=0 (with sharpening on, no frame generation): FSR writes the RGBA16F output
+    // image without its RCAS, and the fused RCAS writes the UI image (FusedSharpenToUi).
+    const bool own_rcas_off = FsrRcasOff() && settings.sharpen && settings.sharpness > 0.0f &&
+                              !FrameGenerationOn();
+    if (own_rcas_off) {
+        barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+                vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
+                vk::ImageLayout::eGeneral, all, rw);
+        info.output = Describe(vk::Image(output_image), vk::Format::eR16G16B16A16Sfloat, ow, oh,
+                               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                                   vk::ImageUsageFlagBits::eTransferSrc,
+                               vk::ImageAspectFlagBits::eColor,
+                               FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else {
+        info.output = Describe(vk::Image(ui_image), vk::Format::eR8G8B8A8Unorm, ow, oh,
+                               vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                                   vk::ImageUsageFlagBits::eColorAttachment,
+                               vk::ImageAspectFlagBits::eColor,
+                               FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    // bbport (upscaler lane): FSR 3.1's scaled inputs once in the log, with what FSR's Vulkan
+    // backend makes of them (it views a depth format as D32_SFLOAT, a colour one in its own format,
+    // samples what it is given and writes the output as storage).
+    if (!fsr_inputs_logged) {
+        fsr_inputs_logged = true;
+        const auto describe = [](const char* name, const FfxVkPortableImage& image, u32 need_w,
+                                 u32 need_h) {
+            const auto format = vk::Format(image.format);
+            const auto usage = vk::ImageUsageFlags(image.usage);
+            std::string problems;
+            if (image.extent.width < need_w || image.extent.height < need_h) {
+                problems += " SMALLER THAN THE RENDER SIZE;";
+            }
+            if (!(usage & vk::ImageUsageFlagBits::eSampled)) problems += " not sampled;";
+            if (format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
+                format == vk::Format::eD16UnormS8Uint) {
+                problems += " depth/stencil format: FFX views it as D32_SFLOAT (invalid Vulkan; "
+                            "BB_FSR_DEPTH_COPY=1);";
+            }
+            std::printf("Upscaler: FSR 3 input %s: %s %ux%u, usage %s%s%s\n", name,
+                        vk::to_string(format).c_str(), image.extent.width, image.extent.height,
+                        vk::to_string(usage).c_str(), problems.empty() ? "" : " -- PROBLEM:",
+                        problems.c_str());
+        };
+        describe("color", info.color, w, h);
+        describe("depth", info.depth, w, h);
+        describe("motion", info.motionVectors, w, h);
+        describe("output", info.output, ow, oh);
+        std::printf("Upscaler: FSR 3 render %ux%u -> %ux%u, near %.4f far 3000, vfov %.3f, own "
+                    "RCAS %s, reactive %s\n",
+                    w, h, ow, oh, camera_motion.Near(), camera_motion.VerticalFov(),
+                    own_rcas_off ? "off (fused RCAS, BB_FSR_RCAS=0)" : "as the setting",
+                    mask_ready && ReactiveOn() ? "on" : "off");
+    }
     info.exposure.structSize = sizeof(info.exposure);
     info.reactiveMask.structSize = sizeof(info.reactiveMask);
     if (mask_ready && ReactiveOn()) {
@@ -2507,7 +2679,7 @@ void TemporalUpscaler::RunScaled() {
     info.cameraVerticalFovRadians = camera_motion.VerticalFov();
     info.viewSpaceToMeters = 1.0f;
     info.sharpness = std::min(settings.sharpness.load(), 1.0f);
-    info.enableSharpening = settings.sharpen ? VK_TRUE : VK_FALSE;
+    info.enableSharpening = settings.sharpen && !own_rcas_off ? VK_TRUE : VK_FALSE;
     info.reset = reset ? VK_TRUE : VK_FALSE;
     info.frameId = frame_id++;
 
@@ -2536,7 +2708,11 @@ void TemporalUpscaler::RunScaled() {
         ok = true;
         reset = false;
         dispatched_last_frame = true;
-        ExtraSharpen(vk::Image(ui_image), true, ow, oh);
+        if (own_rcas_off) {
+            FusedSharpenToUi(ow, oh); // all of the sharpness, from the output into the UI image
+        } else {
+            ExtraSharpen(vk::Image(ui_image), true, ow, oh);
+        }
         if (FrameGenerationOn()) {
             CaptureFrameGenerationInputs(depth_image, w, h, ow, oh, frame_ms);
         }

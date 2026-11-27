@@ -167,6 +167,9 @@ BB_FSR4_LINEAR	bool	native
 BB_FSR4_OPT	bool	native
 BB_FSR4_PROFILE	bool	native
 BB_FSR_DEBUG	bool	native
+BB_FSR_DEPTH_COPY	bool	native
+BB_FSR_FP32	bool	native
+BB_FSR_RCAS	bool	native
 BB_FSR_SHARPNESS	string	native
 BB_FS_CONTRACT	bool	native
 BB_FULLSCREEN	bool	native,shell
@@ -218,6 +221,8 @@ BB_GPU_WRITES_IN_PLACE	bool	native
 BB_GPU_WRITE_TWINS	bool	native,shell
 BB_GPU_WRITE_TWINS_MAX	int	native,shell
 BB_GROUND_TRACE	string	native
+BB_GSR2_BOX	float	native
+BB_GSR2_DILATE	bool	native
 BB_GSR2_HISTORY	string	native
 BB_GSR2_MIN_LERP	float	native
 BB_GSR2_NINE_TAP	bool	native

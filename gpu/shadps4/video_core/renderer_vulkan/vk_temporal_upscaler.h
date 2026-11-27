@@ -365,6 +365,13 @@ private:
     bool dlss_failed = false;
     VideoCore::UniqueImage motion_image;
     VideoCore::UniqueImage output_image;
+    /// bbport BB_FSR_DEPTH_COPY=1: FSR 3.1's D32_SFLOAT copy of the scene depth (scaled presets).
+    VideoCore::UniqueImage fsr_depth_image;
+    vk::UniqueImageView fsr_depth_view;
+    vk::UniquePipeline fsr_depth_copy_pipeline; ///< fsr4_decode_pipeline_layout
+    u32 fsr_depth_width = 0, fsr_depth_height = 0;
+    /// bbport: FSR 3.1's scaled inputs were described in the log once (formats, sizes, usage).
+    bool fsr_inputs_logged = false;
     vk::UniqueImageView motion_view;
     vk::UniqueImageView output_view;
     VideoCore::UniqueImage opaque_image;   ///< scene color before the blended draws

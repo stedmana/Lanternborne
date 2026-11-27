@@ -34,8 +34,10 @@ struct Params {
     u32 same_camera;
     u32 reset;
     u32 history_filter; ///< gsr2_upscale.comp only: 1 = Catmull-Rom history, 0 = bilinear
+    u32 dilate;         ///< gsr2_convert.comp only: BB_GSR2_DILATE (nearest-depth motion)
+    float box_cap;      ///< gsr2_upscale.comp only: BB_GSR2_BOX (upstream 20)
 };
-static_assert(sizeof(Params) == 64);
+static_assert(sizeof(Params) == 72);
 
 constexpr u32 kSlices = 4;     ///< profile results are read this many frames later
 constexpr u32 kQueries = 3;    ///< start, after convert, after upscale
@@ -84,6 +86,20 @@ struct GsrUpscaler::Impl {
     const bool history_catmull_rom = [] {
         const char* env = std::getenv("BB_GSR2_HISTORY");
         return !(env && (std::strcmp(env, "bilinear") == 0 || std::strcmp(env, "0") == 0));
+    }();
+    // bbport BB_GSR2_DILATE=1 (off): the convert pass reads each pixel's motion at the
+    // nearest-depth texel of its 3x3 (upstream's camera motion and FSR's dilation do the same), so
+    // a silhouette's edge moves with the foreground.
+    const bool dilate = [] {
+        const char* env = std::getenv("BB_GSR2_DILATE");
+        return env && env[0] == '1';
+    }();
+    // bbport BB_GSR2_BOX=<1..20> (20, upstream's): the cap of the colour box's variance scale. At
+    // 2x per axis the scale is 20 unless the pixel moves fast or sits on a depth edge, so history
+    // fetched with a wrong motion vector (a character without object motion) is hardly clamped.
+    const float box_cap = [] {
+        const char* env = std::getenv("BB_GSR2_BOX");
+        return env && env[0] ? std::clamp(float(std::atof(env)), 1.0f, 20.0f) : 20.0f;
     }();
     vk::UniqueQueryPool pool;
     double period_ns = 1.0;
@@ -223,6 +239,9 @@ struct GsrUpscaler::Impl {
         std::printf(force_nine_tap
                         ? "Upscaler: GSR 2 9-sample kernel always (BB_GSR2_NINE_TAP=0: only with the camera still)\n"
                         : "Upscaler: GSR 2 9-sample kernel only with the camera still (upstream's)\n");
+        std::printf("Upscaler: GSR 2 motion %s, colour box cap %.1f%s\n",
+                    dilate ? "dilated to the nearest depth of 3x3 (BB_GSR2_DILATE)" : "per pixel",
+                    box_cap, box_cap < 20.0f ? " (BB_GSR2_BOX)" : " (upstream's)");
     }
 
     void CollectProfile(u32 slice) {
@@ -351,6 +370,8 @@ struct GsrUpscaler::Impl {
         params.same_camera = frame.camera_still || force_nine_tap ? 1u : 0u;
         params.reset = clear ? 1u : 0u;
         params.history_filter = history_catmull_rom ? 1u : 0u;
+        params.dilate = dilate ? 1u : 0u;
+        params.box_cap = box_cap;
 
         const auto image = [](vk::Sampler sampler, vk::ImageView view) {
             return vk::DescriptorImageInfo{.sampler = sampler, .imageView = view,

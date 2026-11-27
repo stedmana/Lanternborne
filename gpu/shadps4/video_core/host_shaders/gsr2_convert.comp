@@ -16,7 +16,10 @@
 //    static clipToPrevClip reconstruction and the velocity decode are gone;
 //  - the depth gathers are scaled by the depth texture's own size and clamped to the scene's
 //    render size (the game's targets can be a few pixels larger than the scene);
-//  - bounds check for the dispatch's edge groups.
+//  - bounds check for the dispatch's edge groups;
+//  - bbport BB_GSR2_DILATE=1: the motion is read at the nearest-depth texel of the 3x3 around the
+//    pixel (upstream rebuilds its camera motion at that depth, FSR dilates the same way), so the
+//    pixels on a silhouette's edge take the foreground's motion, not the background's.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -38,6 +41,9 @@ layout(push_constant) uniform Params
     float minLerpContribution;
     uint  bSameCamera;
     uint  reset;
+    uint  historyFilter; // gsr2_upscale.comp only
+    uint  dilate;        // BB_GSR2_DILATE
+    float boxCap;        // gsr2_upscale.comp only
 } params;
 
 void main()
@@ -80,8 +86,28 @@ void main()
         depthclip = clamp(1.0f - Wdepth*0.25, 0.0, 1.0);
     }
 
+    ivec2 motionPos = InputPos;
+    if (params.dilate != 0u)
+    {
+        // Depth 0 is the near plane: the smallest depth is the nearest surface. Ties keep the centre.
+        ivec2 lastPos = ivec2(params.renderSize) - 1;
+        float nearest = texelFetch(InputDepth, InputPos, 0).r;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                ivec2 p = clamp(InputPos + ivec2(dx, dy), ivec2(0), lastPos);
+                float d = texelFetch(InputDepth, p, 0).r;
+                if (d < nearest)
+                {
+                    nearest = d;
+                    motionPos = p;
+                }
+            }
+        }
+    }
     // Render pixels, previous - current  ->  clip units (2 per render size), current - previous.
-    vec2 motion = -texelFetch(InputMotion, InputPos, 0).xy * 2.0 * params.renderSizeRcp;
+    vec2 motion = -texelFetch(InputMotion, motionPos, 0).xy * 2.0 * params.renderSizeRcp;
 
     ////////////compute luma
     vec3 Colorrgb = texelFetch(InputColor, InputPos, 0).xyz;
