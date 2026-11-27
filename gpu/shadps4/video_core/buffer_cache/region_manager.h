@@ -402,8 +402,9 @@ private:
     template <bool track, bool is_read>
     void UpdateProtection() {
         RENDERER_TRACE;
-        // bbport writetrack BB_WT_DEFER: protections deferred by an upload go first (in order).
-        if (pending_any) {
+        // bbport writetrack BB_WT_DEFER: protections deferred by an upload go first (in order), except
+        // for another deferred upload re-protect: those only add watchers, in any order, and join them.
+        if (pending_any && !(track && !is_read && BbWriteTrack::defer_scope)) {
             ApplyPending();
         }
         // Hot pages are always writable: the write side protects what is neither CPU-modified nor hot.
