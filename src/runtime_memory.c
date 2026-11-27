@@ -72,15 +72,35 @@ static __thread unsigned exclusive_depth;
  * write_lock and write_unlock, so a lookup that saw the same even value before and after it read a consistent
  * table. The release fence after the odd increment keeps the table's stores from being seen before it. */
 static uint64_t table_generation;
-static void write_lock(void) {
+/* bbport (spikes lane): with BB_FRAME_LOG / BB_FRAME_STATS / BB_TIMELINE set, an exclusive hold of the region table lock
+ * over 1 ms is printed with the function that took it ("Runtime lock: held N ms by f"), at most 300 lines: every GPU
+ * protection call and every write-fault handler of every guest thread waits behind it. */
+static __thread const char *excl_who; static __thread uint64_t excl_t0;
+static uint64_t lock_mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec; }
+static int lock_timing(void) {
+    static int on=-1;
+    if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
+    return on;
+}
+static void write_lock_at(const char *who) {
     if (!exclusive_depth++) {
         pthread_rwlock_wrlock(&lock);
         __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
         __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (lock_timing()) { excl_who=who; excl_t0=lock_mono_ns(); }
     }
 }
 static void write_unlock(void) {
-    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
+    if (!--exclusive_depth) {
+        if (excl_t0) {
+            const uint64_t d=lock_mono_ns()-excl_t0;
+            static _Atomic int printed;
+            if (d>=1000000 && atomic_fetch_add_explicit(&printed,1,memory_order_relaxed)<300)
+                printf("Runtime lock: held %.2f ms by %s\n",(double)d/1e6,excl_who ? excl_who : "?");
+            excl_t0=0;
+        }
+        __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
+    }
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
 static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
@@ -340,7 +360,7 @@ static void queue_hook(int kind, uintptr_t address, uint64_t size) {
 /* Runs queued GPU notifications; callers invoke it after dropping the lock. */
 static void flush_hooks(void) {
     for (;;) {
-        write_lock();
+        write_lock_at(__func__);
         if (!pending_count) { write_unlock(); return; }
         PendingHook h=pending[0];
         memmove(pending,pending+1,--pending_count*sizeof(*pending));
@@ -525,7 +545,7 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
         return INVALID;
     uint64_t end = (uint64_t)high < POOL_SIZE ? (uint64_t)high : POOL_SIZE;
     if ((uint64_t)low >= end || size > end - (uint64_t)low) return NO_SPACE;
-    write_lock();
+    write_lock_at(__func__);
     if (pool() || block_reserve(block_count+1)) { allocation_failed(low,high,size,alignment,NO_MEMORY); write_unlock(); return NO_MEMORY; }
     /* First fit from low: skip the blocks ending at or before the candidate; the next one either leaves room
      * before it or moves the candidate past its end. */
@@ -553,7 +573,7 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     return result;
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
-    write_lock();
+    write_lock_at(__func__);
     int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
@@ -585,7 +605,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
     if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
-    write_lock();
+    write_lock_at(__func__);
     size_t before=pending_count;
     int32_t result=unmap_locked((uintptr_t)address,size);
     pending_count=before; /* already notified above */
@@ -595,7 +615,7 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
 static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
-    write_lock();
+    write_lock_at(__func__);
     if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
     /* Releasing the middle of a block splits it: one more block at most. */
     if (block_reserve(block_count+1)) { write_unlock(); return NO_MEMORY; }
@@ -638,7 +658,7 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
-    write_lock();
+    write_lock_at(__func__);
     int32_t result=map_flexible_locked(inout,size,prot,flags);
     write_unlock();
     flush_hooks();
@@ -674,7 +694,7 @@ static ABI void *posix_mmap(void *addr, uint64_t size, int prot, int flags, int 
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
-    write_lock();
+    write_lock_at(__func__);
     if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)*inout,(uintptr_t)*inout+size,0)) {
         write_unlock(); return NO_MEMORY;
     }
@@ -700,7 +720,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     return 0;
 }
 static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
-    write_lock();
+    write_lock_at(__func__);
     int32_t result=protect_locked((uintptr_t)address,size,prot,-1);
     write_unlock();
     flush_hooks();
@@ -754,7 +774,7 @@ static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, vo
 static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
     if (!entries || count<0) return INVALID;
     int32_t result=0; int done=0;
-    write_lock();
+    write_lock_at(__func__);
     for (; done<count; ++done) {
         BatchEntry *e=&entries[done];
         switch (e->operation) {
@@ -838,7 +858,7 @@ static void low_record(uintptr_t start, uintptr_t end, int prot) {
 /* bbport: the loader changed the protection of part of the low region (mmap PROT_ bits). */
 void runtime_low_protect(uintptr_t start, size_t size, int prot) {
     if (start<LOW_MIN || start>=USER_MIN || !size) return;
-    write_lock();
+    write_lock_at(__func__);
     low_record(start,start+align_up(size,PAGE),prot);
     write_unlock();
 }
@@ -864,7 +884,7 @@ int runtime_memory_low_info(uintptr_t address, int *prot, uintptr_t *end) {
 }
 void *runtime_low_map(size_t size, int prot) {
     size=align_up(size,PAGE);
-    write_lock();
+    write_lock_at(__func__);
     void *p=MAP_FAILED;
     while (low_next+size<=USER_MIN) {
         p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
@@ -918,7 +938,7 @@ void runtime_memory_set_guest_chunk_whole(int whole) { whole_chunks=whole; }
 /* bbport: the host address of direct memory phys in the backing view (host memory import). */
 void *runtime_memory_backing_pointer(uint64_t phys) { return backing_base ? backing_base+phys : NULL; }
 void runtime_memory_set_guest_chunk_allocator(int (*alloc)(uint64_t phys, uint64_t size)) {
-    write_lock();
+    write_lock_at(__func__);
     chunk_alloc=alloc;
     write_unlock();
 }
@@ -926,7 +946,7 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
     const char *toggles=getenv("BB_TOGGLE_FILE");
     static pthread_t watcher;
     if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
-    write_lock();
+    write_lock_at(__func__);
     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
     for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
     write_unlock();
@@ -1581,7 +1601,7 @@ int runtime_memory_home(uintptr_t address, uint64_t size, const void *expected, 
     if (!size || address%hp || size%hp || !expected || !ticket || address>=TRAP_LIMIT || size>TRAP_LIMIT-address)
         return RUNTIME_HOME_ARGS;
     if (!trap_table() || home_tables()) return RUNTIME_HOME_ARGS;
-    write_lock();
+    write_lock_at(__func__);
     int rc=RUNTIME_HOME_OK;
     uint64_t phys=0;
     const size_t i=vma_index(address);
@@ -1989,7 +2009,7 @@ static int promote_granule(uint64_t g) {
     const uint64_t deadline=runtime_wait_clock()+UMA_IO_WAIT_NS;
     int waited=0, locked=0;
     for (;;) {
-        write_lock();
+        write_lock_at(__func__);
         if (uma_fd(g)>=0) { write_unlock(); munmap(scratch,len); hand_back(gs,len,fd); return 1; }
         /* bbport BB_TEX_HOME: homed pages (their data is in a texture only) are not copied in */
         if (atomic_load_explicit(&home_pages,memory_order_relaxed) && home_any_phys(gs,len)) { write_unlock(); refusal=3; break; }
@@ -2088,7 +2108,7 @@ static int compact_one(uint64_t g, int remap_backing, uint64_t *runs, uint64_t *
     Alias a[UMA_COMPACT_ALIASES], grp[UMA_COMPACT_ALIASES];
     int n=0, m=0;
     *runs=*groups=0;
-    write_lock();
+    write_lock_at(__func__);
     const int fd=uma_fd(g);
     if (fd<0) { write_unlock(); return 0; }
     for (size_t i=0;i<vma_count;++i) { /* the aliases, in address order */
@@ -2404,7 +2424,7 @@ static int demote_granule(uint64_t g) {
     int n=0, too_many=0, locked=0, waited=0, fd=-1;
     const uint64_t deadline=runtime_wait_clock()+UMA_IO_WAIT_NS;
     for (;;) {
-        write_lock();
+        write_lock_at(__func__);
         fd=uma_fd(g);
         if (fd<0) { write_unlock(); munmap(scratch,len); return 1; }
         n=demote_aliases(gs,gs+len,a,&too_many);
@@ -2497,7 +2517,7 @@ void runtime_memory_uma_demote_stats(RuntimeUmaDemoteStats *out) {
 int runtime_memory_set_granule_allocator(int (*alloc)(uint64_t phys, uint64_t size),
                                          void (*release)(uint64_t phys, uint64_t size), uint64_t granule) {
     if (!alloc || granule<(UINT64_C(256)<<10) || granule>(UINT64_C(64)<<20) || (granule & (granule-1)) || granule%65536) return -1;
-    write_lock();
+    write_lock_at(__func__);
     if (granule_fd || chunk_alloc) { write_unlock(); return -1; }
     const uint64_t count=(POOL_SIZE+granule-1)/granule;
     _Atomic(int) *fds=malloc(count*sizeof(*fds));
