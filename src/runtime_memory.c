@@ -85,7 +85,8 @@ static int lock_timing(void) {
     if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
     return on;
 }
-/* The reports are formatted under the lock but printed after it: stdio's lock may be held by a thread that waits for this one. */
+/* The reports are formatted under the lock but written after it with write(2): write_unlock also runs in fault handlers, and stdio's
+ * lock may be held by a thread that waits for this one. */
 static __thread char pend_buf[1024]; static __thread size_t pend_len;
 static void pend_add(const char *fmt, ...) __attribute__((format(printf,1,2)));
 static void pend_add(const char *fmt, ...) {
@@ -125,7 +126,7 @@ static void write_unlock(void) {
             excl_t0=0;
         }
         __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
-        if (pend_len) { fwrite(pend_buf,1,pend_len,stdout); pend_len=0; }
+        if (pend_len) { const int saved=errno; ssize_t w=write(STDOUT_FILENO,pend_buf,pend_len); (void)w; errno=saved; pend_len=0; } /* write(2): async-signal-safe, no stdio lock */
     }
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
