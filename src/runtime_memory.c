@@ -76,6 +76,8 @@ static uint64_t table_generation;
  * over 1 ms is printed with the function that took it ("Runtime lock: held N ms by f"), at most 300 lines: every GPU
  * protection call and every write-fault handler of every guest thread waits behind it. */
 static __thread const char *excl_who; static __thread uint64_t excl_t0;
+/* exclusive holds over 0.3 ms: [0,1] count, ms*1e6 of the promote_granule holds, [2,3] demote_granule, [4,5] compact_one, [6,7] the rest */
+uint64_t runtime_excl_stats[8];
 static uint64_t lock_mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec; }
 static int lock_timing(void) {
     static int on=-1;
@@ -94,6 +96,12 @@ static void write_unlock(void) {
     if (!--exclusive_depth) {
         if (excl_t0) {
             const uint64_t d=lock_mono_ns()-excl_t0;
+            if (d>=300000) {
+                const char *w=excl_who ? excl_who : "";
+                const int k=!strcmp(w,"promote_granule") ? 0 : !strcmp(w,"demote_granule") ? 1 : !strcmp(w,"compact_one") ? 2 : 3;
+                __atomic_fetch_add(&runtime_excl_stats[2*k],1,__ATOMIC_RELAXED);
+                __atomic_fetch_add(&runtime_excl_stats[2*k+1],d,__ATOMIC_RELAXED);
+            }
             static _Atomic int printed;
             if (d>=1000000 && atomic_fetch_add_explicit(&printed,1,memory_order_relaxed)<300)
                 printf("Runtime lock: held %.2f ms by %s\n",(double)d/1e6,excl_who ? excl_who : "?");
