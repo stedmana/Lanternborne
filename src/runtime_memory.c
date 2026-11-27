@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "runtime.h"
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -84,13 +85,21 @@ static int lock_timing(void) {
     if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
     return on;
 }
+/* The reports are formatted under the lock but printed after it: stdio's lock may be held by a thread that waits for this one. */
+static __thread char pend_buf[1024]; static __thread size_t pend_len;
+static void pend_add(const char *fmt, ...) __attribute__((format(printf,1,2)));
+static void pend_add(const char *fmt, ...) {
+    va_list ap; va_start(ap,fmt);
+    if (pend_len<sizeof(pend_buf)-160) { const int n=vsnprintf(pend_buf+pend_len,sizeof(pend_buf)-pend_len,fmt,ap); if (n>0) pend_len+=(size_t)n; }
+    va_end(ap);
+}
 /* A promotion or demotion's frozen time by phase (alias protection frozen, data copy, remaps, protection restored): printed
  * when it took 2 ms or more, at most 300 lines (the spikes lane's measurement). */
 static void phase_report(const char *what, int aliases, uint64_t len, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3, uint64_t t4) {
     static _Atomic int printed;
     if (t4-t0>=2000000 && atomic_fetch_add_explicit(&printed,1,memory_order_relaxed)<300)
-        printf("UMA %s frozen %.2f ms: freeze %.2f copy %.2f remap %.2f restore %.2f; %d aliases, %" PRIu64 " KiB""\n",what,(double)(t4-t0)/1e6,
-               (double)(t1-t0)/1e6,(double)(t2-t1)/1e6,(double)(t3-t2)/1e6,(double)(t4-t3)/1e6,aliases,len>>10);
+        pend_add("UMA %s frozen %.2f ms: freeze %.2f copy %.2f remap %.2f restore %.2f; %d aliases, %" PRIu64 " KiB""\n",what,(double)(t4-t0)/1e6,
+                 (double)(t1-t0)/1e6,(double)(t2-t1)/1e6,(double)(t3-t2)/1e6,(double)(t4-t3)/1e6,aliases,len>>10);
 }
 static void write_lock_at(const char *who) {
     if (!exclusive_depth++) {
@@ -112,10 +121,11 @@ static void write_unlock(void) {
             }
             static _Atomic int printed;
             if (d>=1000000 && atomic_fetch_add_explicit(&printed,1,memory_order_relaxed)<300)
-                printf("Runtime lock: held %.2f ms by %s\n",(double)d/1e6,excl_who ? excl_who : "?");
+                pend_add("Runtime lock: held %.2f ms by %s\n",(double)d/1e6,excl_who ? excl_who : "?");
             excl_t0=0;
         }
         __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
+        if (pend_len) { fwrite(pend_buf,1,pend_len,stdout); pend_len=0; }
     }
 }
 static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
