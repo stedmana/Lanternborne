@@ -12,6 +12,7 @@
 
 #include "bbport_toggles.h"
 #include "bbport_fault.h"
+#include "bbport_protect_trace.h"
 #include "common/div_ceil.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -91,6 +92,9 @@ public:
     template <Type type, bool enable>
     void ChangeRegionState(u64 dirty_addr, u64 size) noexcept(type == Type::GPU) {
         RENDERER_TRACE;
+        BbProtectTrace::Scope trace_site{type == Type::GPU ? BbProtectTrace::GpuData
+                                         : enable         ? BbProtectTrace::FaultPage
+                                                          : BbProtectTrace::Other};
         const size_t offset = dirty_addr - cpu_addr;
         const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
         const size_t end_page =
@@ -139,6 +143,7 @@ public:
     /// bbport: after a guest write fault, also unprotects the other pages of the window that
     /// are protected for CPU writes and hold no GPU-modified data (see MarkFaultWindow).
     void ExtendWriteFault(VAddr window_addr, u64 size) {
+        BbProtectTrace::Scope trace_site{BbProtectTrace::Window};
         const size_t offset = window_addr - cpu_addr;
         const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
         const size_t end_page =
@@ -165,6 +170,8 @@ public:
     template <Type type, bool clear>
     void ForEachModifiedRange(VAddr query_cpu_range, s64 size, auto&& func) {
         RENDERER_TRACE;
+        BbProtectTrace::Scope trace_site{type == Type::CPU ? BbProtectTrace::Upload
+                                                           : BbProtectTrace::GpuData};
         if constexpr (type == Type::CPU) {
             RefreshHot(); // before the early exit below: hot pages count as modified once per epoch
         }
@@ -418,6 +425,7 @@ private:
     /// The hot pages go back to normal pages: modified now (the guest wrote them untrapped), and
     /// protected again by the next upload (the target no longer includes them).
     void ExpireHot() {
+        BbProtectTrace::Scope trace_site{BbProtectTrace::Hot};
         cpu |= hot;
         // Lock-free readers that find the hot bits gone must find the CPU bits set.
         std::atomic_thread_fence(std::memory_order_release);
@@ -513,6 +521,7 @@ private:
             hot_epoch_seen.store(BbStats::hot_epoch.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
         }
+        BbProtectTrace::Scope trace_site{BbProtectTrace::Hot};
         hot |= added;
         cpu |= added; // writable and untrapped from now on: assumed modified
         ++hot_windows;

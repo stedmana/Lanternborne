@@ -80,6 +80,22 @@ static __thread const char *excl_who; static __thread uint64_t excl_t0;
 /* exclusive holds over 0.3 ms: [0,1] count, ms*1e6 of the promote_granule holds, [2,3] demote_granule, [4,5] compact_one, [6,7] the rest */
 uint64_t runtime_excl_stats[8];
 static uint64_t lock_mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec; }
+/* bbport writetrack (diagnostic, BB_PROTECT_TRACE=1 with BB_TIMELINE): every mprotect of the write tracking is reported to
+ * the GPU library (BbProtectTrace::Callback, a store into its timeline buffer: async-signal-safe, no locks) with its
+ * site: 0 runtime_memory_gpu_protect (the GPU side's per-thread scope names the caller), 10 write traps, 11 UMA alias
+ * protection, 12 UMA compaction, 13 texture homes, 14 restore access, 15 the game's own mprotect. No hook: plain mprotect. */
+typedef void (*ProtectTrace)(unsigned site, uintptr_t address, uint64_t size, int prot, uint64_t start_ns, uint64_t ns);
+static ProtectTrace protect_trace;
+void runtime_memory_set_protect_trace(ProtectTrace trace) { __atomic_store_n(&protect_trace,trace,__ATOMIC_RELEASE); }
+static int traced_mprotect(unsigned site, uintptr_t start, size_t length, int prot) {
+    const ProtectTrace trace=__atomic_load_n(&protect_trace,__ATOMIC_ACQUIRE);
+    if (!trace) return mprotect((void *)start,length,prot);
+    const uint64_t t0=lock_mono_ns();
+    const int failed=mprotect((void *)start,length,prot);
+    trace(site,start,length,prot,t0,lock_mono_ns()-t0);
+    return failed;
+}
+enum { PT_GPU=0, PT_TRAP=10, PT_ALIAS=11, PT_COMPACT=12, PT_HOME=13, PT_RESTORE=14, PT_GUEST=15 };
 static int lock_timing(void) {
     static int on=-1;
     if (on<0) on=(getenv("BB_FRAME_LOG") || getenv("BB_FRAME_STATS") || getenv("BB_TIMELINE")) ? 1 : 0;
@@ -491,7 +507,7 @@ static void home_map(uintptr_t address, uint64_t size, uint64_t phys);
 static void home_release(uint64_t phys, uint64_t size);
 static int home_collect_va(uintptr_t address, uint64_t size, uint32_t *out, int max);
 static void home_rehydrate_va(uintptr_t address, uint64_t size);
-static int home_mprotect(uintptr_t start, uintptr_t end, int prot);
+static int home_mprotect(uintptr_t start, uintptr_t end, int prot, unsigned site);
 static int home_any_phys(uint64_t phys, uint64_t size);
 static void home_va_forget(uintptr_t start, uintptr_t end);
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. */
@@ -735,8 +751,8 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     start&=~(uintptr_t)(PAGE-1);
     if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
     /* bbport BB_TEX_HOME: homed pages (holes in the memfd) never readable, not even until trap_reapply */
-    if (atomic_load_explicit(&home_pages,memory_order_relaxed) ? home_mprotect(start,end,host_prot(prot))
-                                                               : mprotect((void *)start,end-start,host_prot(prot))) return INVALID;
+    if (atomic_load_explicit(&home_pages,memory_order_relaxed) ? home_mprotect(start,end,host_prot(prot),PT_GUEST)
+                                                               : traced_mprotect(PT_GUEST,start,end-start,host_prot(prot))) return INVALID;
     gpu_forget(start,end); /* the game's protection replaced the page manager's */
     trap_reapply(start,end); /* pages with write traps stay read-only */
     int error; size_t i=carve(start,end,&error);
@@ -1096,7 +1112,7 @@ static void trap_apply(uintptr_t a, uintptr_t b, int level) {
         if (vmas[i].kind==KIND_RESERVED) continue;
         const uintptr_t s=vmas[i].start>a ? vmas[i].start : a, e=vmas[i].end<b ? vmas[i].end : b;
         const int prot=host_prot(vmas[i].prot);
-        mprotect((void *)s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
+        traced_mprotect(PT_TRAP,s,e-s,level==2 ? PROT_NONE : level ? (prot & ~PROT_WRITE) : prot);
         gpu_forget(s,e); /* the trap level is what is in force now */
     }
 }
@@ -1421,8 +1437,8 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
         /* bbport BB_TEX_HOME: homed pages (holes) keep no access whatever the page manager wants */
         const uint64_t m0=timed ? mono_ns() : 0;
-        const int failed=atomic_load_explicit(&home_pages,memory_order_relaxed) ? home_mprotect(a,b,guest & want)
-                                                                                 : mprotect((void *)a,b-a,guest & want);
+        const int failed=atomic_load_explicit(&home_pages,memory_order_relaxed) ? home_mprotect(a,b,guest & want,PT_GPU)
+                                                                                 : traced_mprotect(PT_GPU,a,b-a,guest & want);
         if (timed) {
             const uint64_t d=mono_ns()-m0;
             __atomic_fetch_add(&runtime_protect_stats[2],d,__ATOMIC_RELAXED);
@@ -1531,10 +1547,10 @@ static void home_trap(uintptr_t a, uintptr_t b, int on) {
             const int want=level==2 ? PROT_NONE : (level || guarded) ? (prot & ~PROT_WRITE) : prot;
             if (gpu_state && p<GPU_STATE_LIMIT) gpu_state[p>>12]=guarded ? (uint8_t)(4|1) : 0; /* the restriction in force */
             if (want==run_prot) continue;
-            if (run_prot>=0) mprotect((void *)run,p-run,run_prot);
+            if (run_prot>=0) traced_mprotect(PT_HOME,run,p-run,run_prot);
             run=p; run_prot=want;
         }
-        if (run_prot>=0) mprotect((void *)run,e-run,run_prot);
+        if (run_prot>=0) traced_mprotect(PT_HOME,run,e-run,run_prot);
     }
     pthread_mutex_unlock(&trap_mutex);
 }
@@ -1549,17 +1565,17 @@ static void home_trap_phys(uint64_t phys, uint64_t size, int on) {
     }
 }
 /* mprotect of [start, end) to prot, homed pages left as they are (no access) (runtime lock held). */
-static int home_mprotect(uintptr_t start, uintptr_t end, int prot) {
+static int home_mprotect(uintptr_t start, uintptr_t end, int prot, unsigned site) {
     const uint8_t *t=__atomic_load_n(&trap_reasons,__ATOMIC_ACQUIRE);
-    if (!t || start>=TRAP_LIMIT) return mprotect((void *)start,end-start,prot);
+    if (!t || start>=TRAP_LIMIT) return traced_mprotect(site,start,end-start,prot);
     int failed=0;
     uintptr_t run=0;
     for (uintptr_t p=start;p<end;p+=4096) {
         const int homed=p<TRAP_LIMIT && (__atomic_load_n(&t[p>>12],__ATOMIC_ACQUIRE) & HOME_TRAP);
         if (!homed && !run) run=p;
-        if (homed && run) { failed|=mprotect((void *)run,p-run,prot); run=0; }
+        if (homed && run) { failed|=traced_mprotect(site,run,p-run,prot); run=0; }
     }
-    if (run) failed|=mprotect((void *)run,end-run,prot);
+    if (run) failed|=traced_mprotect(site,run,end-run,prot);
     return failed ? -1 : 0;
 }
 /* A new mapping of direct memory phys at address: its homed pages get the trap (runtime lock held). */
@@ -1952,10 +1968,10 @@ static void alias_protect(const Alias *a, int freeze) {
         int prot=page_prot(a->prot,p>>12);
         if (freeze) prot&=~PROT_WRITE;
         if (prot==run_prot) continue;
-        if (run_prot>=0) mprotect((void *)run,p-run,run_prot);
+        if (run_prot>=0) traced_mprotect(PT_ALIAS,run,p-run,run_prot);
         run=p; run_prot=prot;
     }
-    if (run_prot>=0) mprotect((void *)run,end-run,run_prot);
+    if (run_prot>=0) traced_mprotect(PT_ALIAS,run,end-run,run_prot);
 }
 /* The direct mappings of granule [gs,ge) (runtime lock held): *refusal 1 if one is executable (code in
  * a dma-buf mapping is not what the GPU wants shared), 2 if there are too many to freeze. */
@@ -2182,10 +2198,10 @@ static int compact_one(uint64_t g, int remap_backing, uint64_t *runs, uint64_t *
             for (uintptr_t p=a[i].va;p<a[i].va+a[i].length;p+=4096) {
                 const int prot=page_prot(a[i].prot,p>>12);
                 if (prot==run_prot) continue;
-                if (run_prot!=base) mprotect((void *)run,p-run,run_prot);
+                if (run_prot!=base) traced_mprotect(PT_COMPACT,run,p-run,run_prot);
                 run=p; run_prot=prot; ++count;
             }
-        if (run_prot!=base) mprotect((void *)run,gend-run,run_prot);
+        if (run_prot!=base) traced_mprotect(PT_COMPACT,run,gend-run,run_prot);
         *runs+=count;
     }
     *groups=(uint64_t)m;
@@ -2619,7 +2635,7 @@ int runtime_memory_restore_access(uintptr_t address, int is_write, int repeated)
         const int guest=host_prot(vmas[i].prot);
         if (guest & (is_write ? PROT_WRITE : PROT_READ)) {
             const uintptr_t a=page>vmas[i].start ? page : vmas[i].start, b=page+hp<vmas[i].end ? page+hp : vmas[i].end;
-            usable=!mprotect((void *)a,b-a,guest);
+            usable=!traced_mprotect(PT_RESTORE,a,b-a,guest);
         }
     }
     read_unlock();

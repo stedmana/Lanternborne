@@ -427,6 +427,7 @@ BB_PRESET_FILE	string	native
 BB_PREUPLOAD	string	native,shell
 BB_PREUPLOAD_MB	int	native
 BB_PRODUCER_CHECK	bool	native
+BB_PROTECT_TRACE	bool	native
 BB_PROXY_POINT_NATIVE	bool	native
 BB_PUSH_DESCRIPTORS	string	native
 BB_RCAS	string	native
@@ -540,6 +541,7 @@ BB_UBO_EXACT	string	native
 BB_UBO_FLATBUF	string	native
 BB_UBO_STAGES	string	native
 BB_UFFD	bool	native,shell
+BB_UFFD_PROBE	bool	native
 BB_UI_FORMAT_LIST	bool	native
 BB_UI_TRACE	string	native
 BB_UI_TRIGGER_VS	int	native

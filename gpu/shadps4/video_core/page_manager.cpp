@@ -5,6 +5,7 @@
 #include "bbport_toggles.h"
 #include "bbport_cpu.h"
 #include "bbport_fault.h"
+#include "bbport_protect_trace.h"
 #include "bbport_uma.h"
 #include "bbport_tex_home.h"
 #include "bblayer_write_traps.h"
@@ -53,6 +54,10 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <cerrno>
+#include <cstring>
+#include <linux/dma-heap.h>
 #endif
 // bbport: Bionic has no PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP: LockType falls back to a lock that spins
 // briefly and then sleeps (Common::SleepMutex).
@@ -61,6 +66,9 @@
 extern "C" void runtime_memory_set_write_watch(uintptr_t address, uint64_t size, int watch);
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
 extern "C" void runtime_memory_set_page_protected(uintptr_t address, uint64_t size, int is_protected);
+// bbport writetrack (BB_PROTECT_TRACE): weak, the renderer tests link without a runtime.
+extern "C" __attribute__((weak)) void runtime_memory_set_protect_trace(
+    void (*trace)(unsigned site, uintptr_t address, uint64_t size, int prot, uint64_t start_ns, uint64_t ns));
 
 namespace VideoCore {
 
@@ -428,6 +436,7 @@ struct PageManager::Impl {
     /// was not: pages that were denied reads when armed); in dynamic ones it is lifted first.
     void UmaProtect(VAddr address, size_t size, Core::MemoryPermission perms) {
         using BbLayer::WriteTraps::Reason;
+        BbProtectTrace::Scope trace_site{BbProtectTrace::UmaSplit};
         const auto flush = [&](VAddr from, VAddr to, bool keep) {
             if (from >= to) {
                 return;
@@ -1024,6 +1033,7 @@ public:
             }
             const VAddr addr = msg.arg.pagefault.address;
             const auto ptid = msg.arg.pagefault.feat.ptid;
+            BbProtectTrace::ContextScope trace_context{BbProtectTrace::InUffd};
             {
                 BbStats::Timer timer{BbStats::t_write_faults};
                 rasterizer->OnWriteFault(addr, rasterizer->IsGpuSideThreadId(ptid));
@@ -1071,8 +1081,174 @@ struct SignalImpl : public PageManager::Impl {
 
 };
 
+#ifdef __linux__
+// bbport writetrack BB_UFFD_PROBE=1 (diagnostic, at start-up, no other effect): what userfaultfd
+// write-protection this kernel and the process's SELinux domain allow, for the three kinds of guest
+// memory: anonymous (private), memfd (shmem: guest memory) and dma-buf (UMA granules). Per kind: the
+// registration, the write-protect ioctl, and whether a write from another thread arrives as a WP fault.
+namespace {
+void UffdProbeKind(int uffd, const char* kind, void* mem, size_t len) {
+    if (mem == MAP_FAILED || mem == nullptr) {
+        std::printf("UFFD probe: %s: no memory (errno %d)\n", kind, errno);
+        return;
+    }
+    static_cast<volatile char*>(mem)[0] = 0; // populated
+    uffdio_register reg{};
+    reg.range.start = reinterpret_cast<u64>(mem);
+    reg.range.len = len;
+    reg.mode = UFFDIO_REGISTER_MODE_WP;
+    if (ioctl(uffd, UFFDIO_REGISTER, &reg) != 0) {
+        std::printf("UFFD probe: %s: register WP failed: errno %d (%s)\n", kind, errno,
+                    std::strerror(errno));
+        return;
+    }
+    const bool wp_ioctl = (reg.ioctls >> _UFFDIO_WRITEPROTECT) & 1;
+    uffdio_writeprotect wp{};
+    wp.range = reg.range;
+    wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
+    const int wp_ret = ioctl(uffd, UFFDIO_WRITEPROTECT, &wp);
+    const int wp_errno = wp_ret ? errno : 0;
+    std::atomic<bool> written{false};
+    std::thread writer([mem, &written] {
+        static_cast<volatile char*>(mem)[1] = 1;
+        written.store(true);
+    });
+    pollfd pfd{uffd, POLLIN, 0};
+    const int polled = poll(&pfd, 1, 1000);
+    uffd_msg msg{};
+    bool wp_fault = false;
+    if (polled > 0 && read(uffd, &msg, sizeof(msg)) == sizeof(msg)) {
+        wp_fault = msg.event == UFFD_EVENT_PAGEFAULT &&
+                   (msg.arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WP);
+    }
+    const bool early = written.load(); // the write landed before any un-protect: no WP fault
+    wp.mode = 0;                       // un-protect and wake the writer
+    const int clear_ret = ioctl(uffd, UFFDIO_WRITEPROTECT, &wp);
+    uffdio_range range = reg.range;
+    ioctl(uffd, UFFDIO_UNREGISTER, &range); // wakes a writer still blocked
+    writer.join();
+    const char* outcome = wp_fault ? "WP fault delivered (works)"
+                          : early  ? "landed without a fault (not protected)"
+                          : polled > 0 ? "another event"
+                                       : "no event in 1 s";
+    std::printf("UFFD probe: %s: register ok (WRITEPROTECT ioctl offered: %s), write-protect %s "
+                "(errno %d), write from another thread: %s, un-protect %s\n",
+                kind, wp_ioctl ? "yes" : "no", wp_ret ? "failed" : "ok", wp_errno, outcome,
+                clear_ret ? "failed" : "ok");
+}
+} // namespace
+
+static void UffdProbe() {
+    char sysctl[64] = "unreadable";
+    if (FILE* f = std::fopen("/proc/sys/vm/unprivileged_userfaultfd", "r")) {
+        if (!std::fgets(sysctl, sizeof(sysctl), f)) {
+            std::snprintf(sysctl, sizeof(sysctl), "empty");
+        }
+        std::fclose(f);
+        sysctl[std::strcspn(sysctl, "\n")] = 0;
+    } else {
+        std::snprintf(sysctl, sizeof(sysctl), "unreadable (errno %d)", errno);
+    }
+    utsname name{};
+    uname(&name);
+    std::printf("UFFD probe: kernel %s %s, vm.unprivileged_userfaultfd %s, page size %ld\n",
+                name.release, name.machine, sysctl, sysconf(_SC_PAGESIZE));
+    const int plain = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK));
+    const int plain_errno = plain < 0 ? errno : 0;
+    if (plain >= 0) {
+        close(plain);
+    }
+    const int uffd =
+        static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+    std::printf("UFFD probe: userfaultfd(): %s (errno %d); userfaultfd(UFFD_USER_MODE_ONLY): %s (errno %d)\n",
+                plain >= 0 ? "ok" : "failed", plain_errno, uffd >= 0 ? "ok" : "failed",
+                uffd >= 0 ? 0 : errno);
+    if (uffd < 0) {
+        return;
+    }
+    uffdio_api api{};
+    api.api = UFFD_API;
+    if (ioctl(uffd, UFFDIO_API, &api) != 0) {
+        std::printf("UFFD probe: UFFDIO_API failed: errno %d (%s)\n", errno, std::strerror(errno));
+        close(uffd);
+        return;
+    }
+    close(uffd);
+    const u64 features = api.features;
+    std::printf("UFFD probe: features %#llx (WP_HUGETLBFS_SHMEM %d, WP_UNPOPULATED %d, THREAD_ID %d, "
+                "MINOR_SHMEM %d), ioctls %#llx\n",
+                static_cast<unsigned long long>(features),
+                (features & UFFD_FEATURE_WP_HUGETLBFS_SHMEM) ? 1 : 0,
+                (features & UFFD_FEATURE_WP_UNPOPULATED) ? 1 : 0,
+                (features & UFFD_FEATURE_THREAD_ID) ? 1 : 0,
+                (features & UFFD_FEATURE_MINOR_SHMEM) ? 1 : 0,
+                static_cast<unsigned long long>(api.ioctls));
+    // A second descriptor with every write-protect feature this kernel has (UFFDIO_API once per fd).
+    const int fd =
+        static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+    if (fd < 0) {
+        return;
+    }
+    uffdio_api want{};
+    want.api = UFFD_API;
+    want.features = features & (UFFD_FEATURE_THREAD_ID | UFFD_FEATURE_WP_HUGETLBFS_SHMEM |
+                                UFFD_FEATURE_WP_UNPOPULATED);
+    if (ioctl(fd, UFFDIO_API, &want) != 0) {
+        std::printf("UFFD probe: UFFDIO_API with features %#llx failed: errno %d\n",
+                    static_cast<unsigned long long>(want.features), errno);
+        close(fd);
+        return;
+    }
+    constexpr size_t Len = 64 * 1024;
+    void* anon = mmap(nullptr, Len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    UffdProbeKind(fd, "anonymous private", anon, Len);
+    void* memfd_mem = MAP_FAILED;
+    const int mfd = static_cast<int>(syscall(SYS_memfd_create, "bb-uffd-probe", 0u));
+    if (mfd >= 0 && ftruncate(mfd, Len) == 0) {
+        memfd_mem = mmap(nullptr, Len, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    }
+    UffdProbeKind(fd, "memfd shared (guest memory)", memfd_mem, Len);
+    void* dmabuf_mem = MAP_FAILED;
+    int buf_fd = -1;
+    const int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heap >= 0) {
+        dma_heap_allocation_data alloc{};
+        alloc.len = Len;
+        alloc.fd_flags = O_RDWR | O_CLOEXEC;
+        if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc) == 0) {
+            buf_fd = static_cast<int>(alloc.fd);
+            dmabuf_mem = mmap(nullptr, Len, PROT_READ | PROT_WRITE, MAP_SHARED, buf_fd, 0);
+        }
+        close(heap);
+    }
+    UffdProbeKind(fd, "dma-buf (UMA granules)", dmabuf_mem, Len);
+    for (void* m : {anon, memfd_mem, dmabuf_mem}) {
+        if (m != MAP_FAILED) {
+            munmap(m, Len);
+        }
+    }
+    if (mfd >= 0) {
+        close(mfd);
+    }
+    if (buf_fd >= 0) {
+        close(buf_fd);
+    }
+    close(fd);
+}
+#endif
+
 PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
     BbFault::LogSwitches();
+    if (BbProtectTrace::Enabled() && runtime_memory_set_protect_trace) {
+        runtime_memory_set_protect_trace(&BbProtectTrace::Callback);
+        std::printf("Write tracking: every protection change and write fault in the timeline "
+                    "(BB_PROTECT_TRACE)\n");
+    }
+#ifdef __linux__
+    if (const char* probe = std::getenv("BB_UFFD_PROBE"); probe && probe[0] == '1') {
+        UffdProbe();
+    }
+#endif
 #ifdef __linux__
     // bbport: dma-buf guest memory (BB_GUEST_GPU_MEMORY=1) cannot be write-protected by userfaultfd
     // (anonymous and shmem only): its registration would fail and writes go unseen.
@@ -1122,6 +1298,7 @@ void PageManager::UmaNoteWrite(VAddr addr, u64 size) const {
 
 template <bool track>
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size) const {
+    BbProtectTrace::Scope trace_site{track ? BbProtectTrace::TexTrack : BbProtectTrace::TexUntrack};
     impl->UpdatePageWatchers<track, false>(addr, size);
     // bbport: only the texture cache comes here (the buffer cache: UpdatePageWatchersForRegion).
     if (ImageTraps()) {

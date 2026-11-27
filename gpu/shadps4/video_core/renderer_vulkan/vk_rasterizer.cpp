@@ -16,6 +16,7 @@
 #include "bbport_ce_stats.h"
 #include "bbport_toggles.h"
 #include "bbport_fault.h"
+#include "bbport_protect_trace.h"
 #include "bbport_write_log.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
@@ -5406,6 +5407,19 @@ bool Rasterizer::FaultSkipsTextureCache() {
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     BbFault::FaultScope fault_scope;
+    // bbport writetrack (BB_PROTECT_TRACE): the fault's protection changes are marked, the fault timed.
+    BbProtectTrace::ContextScope trace_context{BbProtectTrace::context == BbProtectTrace::InUffd
+                                                   ? BbProtectTrace::InUffd
+                                                   : BbProtectTrace::InFault};
+    struct FaultTimer {
+        VAddr addr;
+        std::int64_t start = BbProtectTrace::Enabled() ? BbTimeline::Now() : 0;
+        ~FaultTimer() {
+            if (start != 0) {
+                BbProtectTrace::NoteFault(1, addr, 4096, start, BbTimeline::Now() - start);
+            }
+        }
+    } fault_timer{addr};
     DrainForCpuWrite(Common::AlignDown(addr, 4_KB), 4_KB);
     // bbport: within the faulting page. 8 bytes from a write to the last bytes of a mapping
     // reached past its end: IsMapped failed and the fault went unhandled (the game ended).
@@ -5432,6 +5446,7 @@ void Rasterizer::OnCpuWritePrepare(VAddr addr, u64 size) {
     }
     const auto start_time = std::chrono::steady_clock::now();
     BbFault::FaultScope fault_scope;
+    BbProtectTrace::ContextScope trace_context{BbProtectTrace::InPrepare};
     constexpr u64 Page = 4_KB;
     const VAddr first = Common::AlignDown(addr, Page);
     const VAddr end = Common::AlignUp(addr + size, Page);
@@ -5497,6 +5512,11 @@ void Rasterizer::OnCpuWritePrepare(VAddr addr, u64 size) {
     }
     flush_run();
     close_window();
+    if (pages != 0 && BbProtectTrace::Enabled()) {
+        const std::int64_t start_ns = start_time.time_since_epoch().count();
+        BbProtectTrace::NoteFault(2, first_protected, last_protected_end - first_protected, start_ns,
+                                  BbTimeline::Now() - start_ns);
+    }
     if (pages != 0) {
         BbFault::prepare_ranges.fetch_add(1, std::memory_order_relaxed);
         BbFault::prepare_pages.fetch_add(pages, std::memory_order_relaxed);

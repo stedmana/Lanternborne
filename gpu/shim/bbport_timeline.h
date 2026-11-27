@@ -52,6 +52,9 @@ enum Event : std::uint32_t {
     Flip,              ///< the video-out flip (the frame the benchmark counts): arg: bench window id (0 none)
     TimerSlow,         ///< a BbStats::Timer section over 0.3 ms: arg: which (1 protect, 2 write fault, 3 read fault, 4 resident, 5 refresh, 6 other), arg2: tid << 40 | ns
     LockWait,          ///< a region/page lock wait over 0.3 ms: arg: the caller's address (low 32 bits), arg2: tid << 40 | ns
+    // writetrack (BB_PROTECT_TRACE=1, diagnostic; ns = the start of the call, see bbport_protect_trace.h):
+    Protect,           ///< one mprotect: arg: site | ctx << 4 | prot << 6 | pages << 9; arg2: page | us << 28 | tid << 48
+    Fault,             ///< a write fault (kind 1) or write announcement (kind 2): arg: kind | pages << 4 | us << 16; arg2: page | tid << 48
 };
 
 struct Entry {
@@ -168,6 +171,29 @@ inline void Note(Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {
     const std::uint64_t index = s.next.fetch_add(1, std::memory_order_relaxed);
     if (index < Capacity) {
         s.entries[index] = {std::uint64_t(now), std::uint32_t(event), std::uint32_t(arg), arg2};
+        if (index == Capacity - 1) {
+            Write(s);
+        }
+    }
+}
+
+/// Note with the caller's own time stamp (steady_clock ns: the clock of Now() and of the runtime's
+/// CLOCK_MONOTONIC), for events noted after the section they time.
+inline void NoteAt(std::int64_t ns, Event event, std::uint64_t arg = 0, std::uint64_t arg2 = 0) {
+    auto& s = Get();
+    if (!s.path) {
+        return;
+    }
+    if (s.windows && !s.window_open.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const std::int64_t first = s.first_ns.load(std::memory_order_relaxed);
+    if (!s.windows && (first == 0 || ns - first < s.start_ns)) {
+        return;
+    }
+    const std::uint64_t index = s.next.fetch_add(1, std::memory_order_relaxed);
+    if (index < Capacity) {
+        s.entries[index] = {std::uint64_t(ns), std::uint32_t(event), std::uint32_t(arg), arg2};
         if (index == Capacity - 1) {
             Write(s);
         }
