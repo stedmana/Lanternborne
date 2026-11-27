@@ -6,6 +6,7 @@
 #include "bbport_cpu.h"
 #include "bbport_fault.h"
 #include "bbport_protect_trace.h"
+#include "bbport_writetrack.h"
 #include "bbport_uma.h"
 #include "bbport_tex_home.h"
 #include "bblayer_write_traps.h"
@@ -1239,6 +1240,7 @@ static void UffdProbe() {
 
 PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
     BbFault::LogSwitches();
+    BbWriteTrack::LogSwitches();
     if (BbProtectTrace::Enabled() && runtime_memory_set_protect_trace) {
         runtime_memory_set_protect_trace(&BbProtectTrace::Callback);
         std::printf("Write tracking: every protection change and write fault in the timeline "

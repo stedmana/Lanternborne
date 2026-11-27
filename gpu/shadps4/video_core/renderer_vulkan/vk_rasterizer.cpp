@@ -17,6 +17,9 @@
 #include "bbport_toggles.h"
 #include "bbport_fault.h"
 #include "bbport_protect_trace.h"
+#include "bbport_writetrack.h"
+#include "video_core/buffer_cache/memory_tracker.h"
+#include <optional>
 #include "bbport_write_log.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
@@ -5428,6 +5431,15 @@ bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     // needs nothing from the texture cache, whose lock the draw recording thread holds while it
     // creates or uploads an image (0.6 s with memory short). Images learn of CPU writes through
     // their own page protection only (WatchedPages).
+    // bbport writetrack BB_WT_MERGE: the fault window un-protected with the page (one mprotect);
+    // ExtendWriteFault below then finds nothing left to do there.
+    std::optional<VideoCore::MemoryTracker::WindowScope> merge;
+    if (BbWriteTrack::Merge()) {
+        if (const u64 window = VideoCore::BufferCache::FaultWindowBytes();
+            window > 4_KB && !BbToggle::Disabled(BbToggle::FaultWindow)) {
+            merge.emplace(Common::AlignDown(addr, window), window);
+        }
+    }
     if (FaultSkipsTextureCache() && !texture_cache.WatchesPages(addr, size)) {
         if (!IsMapped(addr, size)) {
             return false;
@@ -5436,6 +5448,7 @@ bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks, u64 guest_rip) {
     } else if (!InvalidateMemoryUndrained(addr, size, assume_locks)) {
         return false;
     }
+    merge.reset();
     buffer_cache.ExtendWriteFault(addr, guest_rip);
     return true;
 }
@@ -5471,8 +5484,16 @@ void Rasterizer::OnCpuWritePrepare(VAddr addr, u64 size) {
     VAddr run_begin = 0, run_end = 0;
     VAddr window_base = ~VAddr{0};
     bool window_touched = false;
+    // bbport writetrack BB_WT_MERGE: a run's invalidation un-protects its window too (one mprotect);
+    // close_window's ExtendWriteFault then finds nothing left there.
+    const bool merge = BbWriteTrack::Merge() && window > Page &&
+                       !BbToggle::Disabled(BbToggle::FaultWindow);
     const auto flush_run = [&] {
         if (run_end > run_begin) {
+            std::optional<VideoCore::MemoryTracker::WindowScope> scope;
+            if (merge) {
+                scope.emplace(window_base, window);
+            }
             InvalidateMemoryUndrained(run_begin, run_end - run_begin, assume_locks);
         }
         run_begin = run_end = 0;

@@ -13,6 +13,7 @@
 #include "bbport_toggles.h"
 #include "bbport_fault.h"
 #include "bbport_protect_trace.h"
+#include "bbport_writetrack.h"
 #include "common/div_ceil.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -128,8 +129,13 @@ public:
         } else {
             bits.UnsetRange(start_page, end_page);
         }
+        if constexpr (type == Type::GPU) {
+            VerifyForget(start_page, end_page); // the GPU's data lands in guest memory later (readback)
+        }
         if constexpr (type == Type::CPU) {
-            UpdateProtection<!enable, false>();
+            if (!defer_protection_update) {
+                UpdateProtection<!enable, false>();
+            }
         } else {
             if (hot_dropped) {
                 UpdateProtection<true, false>();
@@ -157,6 +163,70 @@ public:
         }
         cpu |= add;
         UpdateProtection<false, false>();
+    }
+
+    /// bbport writetrack BB_WT_MERGE: ChangeRegionState<CPU, true> of the written bytes and
+    /// ExtendWriteFault of their fault window (same region) in one protection update: the page and
+    /// the window are one run, one mprotect, where they were two (and two lock rounds).
+    void MarkCpuWriteWithWindow(u64 dirty_addr, u64 size, VAddr window_addr, u64 window_size) {
+        defer_protection_update = true;
+        ChangeRegionState<Type::CPU, true>(dirty_addr, size);
+        defer_protection_update = false;
+        BbProtectTrace::Scope trace_site{BbProtectTrace::Window};
+        const size_t offset = window_addr - cpu_addr;
+        const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
+        const size_t end_page = std::min<size_t>(
+            Common::DivCeil(SanitizeAddress(offset + window_size), TRACKER_BYTES_PER_PAGE),
+            NUM_PAGES_PER_REGION);
+        if (start_page < end_page) {
+            // As ExtendWriteFault: the window's pages that are protected and hold no GPU data.
+            RegionBits add(~(gpu | writeable), start_page, end_page);
+            cpu |= add;
+        }
+        UpdateProtection<false, false>();
+    }
+
+    /// bbport writetrack BB_WT_VERIFY (lock held): pages of [query, query + size) the tracking
+    /// says are unchanged since their upload (neither CPU- nor GPU-modified, protected, not hot)
+    /// are hashed again; changed bytes there are a write the tracking missed. Each page at most
+    /// once a frame.
+    void VerifyCheck(VAddr query, u64 size) {
+        if (!verify_hash) {
+            return;
+        }
+        const size_t offset = query - cpu_addr;
+        const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
+        const size_t end_page = std::min<size_t>(
+            Common::DivCeil(SanitizeAddress(offset + size), TRACKER_BYTES_PER_PAGE),
+            NUM_PAGES_PER_REGION);
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        const auto eligible = [&](size_t p) {
+            return verify_hash[p] != 0 && verify_checked_frame[p] != frame && !cpu.Get(p) &&
+                   !gpu.Get(p) && !writeable.Get(p) && !hot.Get(p);
+        };
+        std::array<u64, 64> now{};
+        for (size_t p = start_page; p < end_page;) {
+            if (!eligible(p)) {
+                ++p;
+                continue;
+            }
+            size_t run_end = p + 1;
+            while (run_end < end_page && run_end - p < now.size() && eligible(run_end)) {
+                ++run_end;
+            }
+            BbWriteTrack::HashPages(cpu_addr + p * TRACKER_BYTES_PER_PAGE, run_end - p, now.data());
+            BbWriteTrack::verify_checked.fetch_add(run_end - p, std::memory_order_relaxed);
+            for (size_t q = p; q < run_end; ++q) {
+                verify_checked_frame[q] = frame;
+                const u64 h = now[q - p];
+                if (h != 0 && h != verify_hash[q]) {
+                    BbWriteTrack::NoteMiss(cpu_addr + q * TRACKER_BYTES_PER_PAGE,
+                                           verify_recorded_frame[q], frame);
+                }
+                verify_hash[q] = h; // a miss is counted once per change
+            }
+            p = run_end;
+        }
     }
 
     /**
@@ -203,6 +273,21 @@ public:
         }
 
         for (const auto& [start, end] : mask) {
+            if constexpr (type == Type::CPU && clear) {
+                // bbport writetrack BB_WT_VERIFY: the bytes at the moment they are protected again.
+                if (BbWriteTrack::Verify()) {
+                    VerifyRecord(start, end);
+                    if (BbWriteTrack::SabotageNow() && !writeable.Get(start)) {
+                        // SELFTEST: the first page left writable behind the tracker's back.
+                        BbWriteTrack::verify_sabotaged.fetch_add(1, std::memory_order_relaxed);
+                        runtime_memory_gpu_protect(cpu_addr + start * TRACKER_BYTES_PER_PAGE,
+                                                   TRACKER_BYTES_PER_PAGE, 1, 1);
+                    }
+                }
+            }
+            if constexpr (type == Type::GPU && clear) {
+                VerifyForget(start, end);
+            }
             if constexpr (type == Type::CPU && clear) {
                 if (BbFlipCheck::Enabled()) {
                     for (size_t page = start; page < end; ++page) {
@@ -542,6 +627,35 @@ private:
     std::atomic<u32> hot_epoch_seen{0};
     u32 hot_windows = 0; ///< promoted windows still counted in the region (for BbStats::hot_expired)
     std::chrono::steady_clock::time_point hot_since{};
+
+    /// bbport writetrack BB_WT_VERIFY: per page, the hash of its bytes when protected again after an
+    /// upload (0: none), that frame, and the frame it was last checked.
+    void VerifyRecord(size_t start, size_t end) {
+        if (!verify_hash) {
+            verify_hash = std::make_unique<u64[]>(NUM_PAGES_PER_REGION);
+            verify_recorded_frame = std::make_unique<u32[]>(NUM_PAGES_PER_REGION);
+            verify_checked_frame = std::make_unique<u32[]>(NUM_PAGES_PER_REGION);
+        }
+        end = std::min<size_t>(end, NUM_PAGES_PER_REGION);
+        BbWriteTrack::HashPages(cpu_addr + start * TRACKER_BYTES_PER_PAGE, end - start,
+                                &verify_hash[start]);
+        BbWriteTrack::verify_recorded.fetch_add(end - start, std::memory_order_relaxed);
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        for (size_t p = start; p < end; ++p) {
+            verify_recorded_frame[p] = frame;
+            verify_checked_frame[p] = frame; // the copy reads them after this: check from the next frame
+        }
+    }
+    void VerifyForget(size_t start, size_t end) {
+        if (verify_hash) {
+            std::fill(&verify_hash[start], &verify_hash[std::min<size_t>(end, NUM_PAGES_PER_REGION)], u64{0});
+        }
+    }
+    std::unique_ptr<u64[]> verify_hash;
+    std::unique_ptr<u32[]> verify_recorded_frame;
+    std::unique_ptr<u32[]> verify_checked_frame;
+    /// BB_WT_MERGE: ChangeRegionState leaves the protection update to MarkCpuWriteWithWindow.
+    bool defer_protection_update = false;
 
     PageManager* tracker;
     VAddr cpu_addr = 0;

@@ -98,10 +98,39 @@ public:
                             });
     }
 
+    /// bbport writetrack BB_WT_MERGE: the fault window the next InvalidateRegion of this thread also
+    /// un-protects in the same update (consumed by it; WindowScope sets it).
+    inline static thread_local VAddr merge_window_addr = 0;
+    inline static thread_local u64 merge_window_size = 0;
+    struct WindowScope {
+        WindowScope(VAddr addr, u64 size) {
+            merge_window_addr = addr;
+            merge_window_size = size;
+        }
+        ~WindowScope() {
+            merge_window_size = 0;
+        }
+    };
+
+    /// bbport writetrack BB_WT_VERIFY: see RegionManager::VerifyCheck.
+    void VerifyRange(VAddr query_cpu_range, u64 query_size) {
+        IteratePages<false>(query_cpu_range, query_size,
+                            [](RegionManager* manager, u64 offset, size_t size) {
+                                std::scoped_lock lk{manager->lock};
+                                manager->VerifyCheck(manager->GetCpuAddr() + offset, size);
+                            });
+        BbWriteTrack::FlushMisses(BbStats::frame_number.load(std::memory_order_relaxed));
+    }
+
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+        // BB_WT_MERGE: taken once, by the region that holds the window (nested calls, e.g. from a
+        // readback, see none).
+        const VAddr window_addr = merge_window_addr;
+        const u64 window_size = merge_window_size;
+        merge_window_size = 0;
         IteratePages<false>(
-            cpu_addr, size, [&on_flush](RegionManager* manager, u64 offset, size_t size) {
+            cpu_addr, size, [&on_flush, window_addr, window_size](RegionManager* manager, u64 offset, size_t size) {
                 const bool should_flush = [&] {
                     // Perform both the GPU modification check and CPU state change with the lock
                     // in case we are racing with GPU thread trying to mark the page as GPU
@@ -112,8 +141,13 @@ public:
                         manager->template IsRegionModified<Type::GPU>(offset, size)) {
                         return true;
                     }
-                    manager->template ChangeRegionState<Type::CPU, true>(
-                        manager->GetCpuAddr() + offset, size);
+                    const VAddr base = manager->GetCpuAddr();
+                    if (window_size != 0 && window_addr >= base &&
+                        window_addr + window_size <= base + TRACKER_HIGHER_PAGE_SIZE) {
+                        manager->MarkCpuWriteWithWindow(base + offset, size, window_addr, window_size);
+                    } else {
+                        manager->template ChangeRegionState<Type::CPU, true>(base + offset, size);
+                    }
                     return false;
                 }();
                 if (should_flush) {
@@ -125,6 +159,9 @@ public:
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
     void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, bool is_written, auto&& func,
                             auto&& on_upload) {
+        if (BbWriteTrack::Verify()) {
+            VerifyRange(query_cpu_range, query_size);
+        }
         // bbport: a write binding over pages the CPU did not change and the GPU already owns
         // needs neither an upload nor a state change (it ran under the region lock for every
         // GPU write binding, twice per page). Racing guest writes are as in the read path.
