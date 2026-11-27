@@ -45,7 +45,7 @@ public:
     /// Applies this thread's deferred protections (BbWriteTrack::FlushDeferred).
     static void FlushDeferred() {
         auto& list = RegionManager::deferred_regions;
-        BbWriteTrack::deferred_any = false;
+        BbWriteTrack::deferred_any.store(false, std::memory_order_relaxed);
         if (list.empty()) {
             return;
         }

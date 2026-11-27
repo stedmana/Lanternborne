@@ -46,11 +46,14 @@ inline bool Defer() {
 /// upload's re-protect.
 inline thread_local bool defer_thread = false;
 inline thread_local bool defer_scope = false;
-/// The thread's deferred protections, applied (MemoryTracker::FlushDeferred, registered by the buffer cache).
+/// The deferred protections, applied (MemoryTracker::FlushDeferred, registered by the buffer cache). They belong
+/// to the command stream's producer: the draw recording thread defers while it records, and whichever thread
+/// records next (it, or the GPU command thread once stage B is idle: the two never record at the same time) applies
+/// them before it hands recorded commands over or runs a copy at once. So stage B going idle does not apply them.
 inline void (*flush_hook)() = nullptr;
-inline thread_local bool deferred_any = false;
+inline std::atomic<bool> deferred_any{false};
 inline void FlushDeferred() {
-    if (deferred_any && flush_hook) {
+    if (deferred_any.load(std::memory_order_acquire) && flush_hook) {
         flush_hook();
     }
 }

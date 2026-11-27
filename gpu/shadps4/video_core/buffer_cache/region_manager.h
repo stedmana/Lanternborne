@@ -424,7 +424,7 @@ private:
                 if (!pending_listed) {
                     pending_listed = true;
                     deferred_regions.push_back(this);
-                    BbWriteTrack::deferred_any = true;
+                    BbWriteTrack::deferred_any.store(true, std::memory_order_release);
                 }
                 return;
             }
@@ -451,9 +451,10 @@ public:
             }
         }
     }
-    /// The regions with protections the draw recording thread deferred (only it defers).
-    inline static thread_local std::vector<RegionManager*> deferred_regions;
-    bool pending_listed = false; ///< in its deferring thread's deferred_regions (lock held)
+    /// The regions with protections the draw recording thread deferred (only it defers; only the producer of
+    /// the command stream, which it is while it defers, reads and empties the list).
+    inline static std::vector<RegionManager*> deferred_regions;
+    bool pending_listed = false; ///< in deferred_regions (lock held)
 
 private:
     RegionBits pending_track{};

@@ -323,14 +323,8 @@ private:
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(BbCpu::Cycles() - start, std::memory_order_relaxed);
             at += header->size;
-            // bbport writetrack BB_WT_DEFER: out of packets: nothing stays deferred while stage A
-            // may take over (it hands the recorded commands over after this thread is idle).
-            const bool drained = published.load(std::memory_order_acquire) == at;
-            if (drained) {
-                BbWriteTrack::FlushDeferred();
-            }
             if (const IdleHook hook = idle_hook.load(std::memory_order_acquire);
-                hook && drained) {
+                hook && published.load(std::memory_order_acquire) == at) {
                 hook(idle_context);
             }
             consumed_packets.fetch_add(1, std::memory_order_release);
