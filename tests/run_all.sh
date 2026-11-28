@@ -40,6 +40,11 @@ for d in "$HOME"/bbtools/cmake-*/bin; do [[ -d $d ]] && PATH=$d:$PATH; done
 export PATH
 [[ -e .local-deps || ! -d $HOME/bbdeps/local-deps ]] || ln -sfn "$HOME/bbdeps/local-deps" .local-deps
 
+# ---- known bugs: a failing test listed here is reported XFAIL (not a failure of the run); if it passes, XPASS (remove it) ----
+declare -A XFAIL=(
+    [thd_resend]="Lantern removed the resend of a request on a new connection (thd_session.cpp Perform); Android's copy still resends: see analysis/progress/tests.md"
+)
+
 # ---- the registry ----
 TESTS=()
 declare -A DESC
@@ -149,6 +154,59 @@ t_prepare_sync() {
     bash tools/android/check_prepare_sync.sh
 }
 
+# ---- tests ported from Lantern Engine (engine/tests): decision logic headers shared with Android, with Lantern's mutant builds ----
+# (a mutant build compiles the header with deliberately wrong decisions and the test must catch every one)
+LT=(-std=c++20 -O1 -Wall -Wextra -Werror -pthread -include tests/no_dialog.h -I.)
+lt_run() { # name source [extra flags...]: plain + mutants build of a Lantern test, both must pass
+    local name=$1 src=$2 mut=$3; shift 3
+    "$CXX" "${LT[@]}" "$@" "$src" -o "$(bin $name)" && timeout 300 "$(bin $name)" || return 1
+    if [[ -n $mut ]]; then
+        "$CXX" "${LT[@]}" "-D$mut" "$@" "$src" -o "$(bin $name-mutants)" && timeout 300 "$(bin $name-mutants)" || return 1
+    fi
+}
+reg lt_frame_gen_cap   "Lantern: frame-generation cap decisions (gpu/shim/lantern_frame_gen_cap.h)"
+t_lt_frame_gen_cap() { lt_run lt_frame_gen_cap tests/test_frame_gen_cap.cpp ""; }
+reg lt_frame_gen_pacing "Lantern: frame-generation pacing, plain and 15+ mutants (gpu/shim/lantern_frame_gen_pacing.h)"
+t_lt_frame_gen_pacing() { lt_run lt_frame_gen_pacing tests/test_frame_gen_pacing.cpp LANTERN_FG_PACING_MUTANTS; }
+reg lt_vblank_watch    "Lantern: vblank watch (refresh-rate follow, loading bursts), plain and mutants (gpu/shim/lantern_vblank_watch.h)"
+t_lt_vblank_watch() { lt_run lt_vblank_watch tests/test_vblank_watch.cpp LANTERN_VBLANK_WATCH_MUTANTS; }
+reg lt_upscaler_skips  "Lantern: when the upscaler/post passes are skipped, plain and mutants (renderer_vulkan/upscaler_skips.h)"
+t_lt_upscaler_skips() { lt_run lt_upscaler_skips tests/test_upscaler_skips.cpp LANTERN_UPSCALER_SKIPS_MUTANTS; }
+reg lt_driver_cache_save "Lantern: driver pipeline-cache save decisions + wiring in vk_pipeline_cache.cpp, plain and mutants"
+t_lt_driver_cache_save() { lt_run lt_driver_cache_save tests/test_driver_cache_save.cpp LANTERN_DECISION_MUTANTS; }
+reg lt_submit_failures "Lantern: Vulkan submit failure classification (vk_submit_result.h), plain and mutants"
+t_lt_submit_failures() {
+    lt_run lt_submit_failures tests/test_submit_failures.cpp "" || return 1
+    "$CXX" "${LT[@]}" -DLANTERN_TEST_MUTANTS tests/test_submit_failures.cpp -o "$(bin lt_submit_failures_mut)" &&
+        timeout 300 "$(bin lt_submit_failures_mut)" --mutants
+}
+reg lt_scene_proxy     "Lantern: scene proxy release (renderer_vulkan/scene_proxy_release.h)"
+t_lt_scene_proxy() { lt_run lt_scene_proxy tests/test_scene_proxy_release.cpp ""; }
+reg lt_pipeline_blob   "Lantern: driver pipeline-cache blob container BPBC (renderer_vulkan/pipeline_cache_blob.h)"
+t_lt_pipeline_blob() { lt_run lt_pipeline_blob tests/test_pipeline_cache_blob.cpp "" -UNDEBUG; }
+reg lt_ring_constants  "Lantern: GX ring constants (gpu/shim/gx/ring_constants.h), plain and mutants"
+t_lt_ring_constants() { lt_run lt_ring_constants tests/test_ring_constants.cpp LANTERN_RING_MUTANTS; }
+reg lt_gx_records      "Lantern: GX record cache and record hash (gpu/shim/gx/gx_bindings.cpp, gx_record_hash.h)"
+t_lt_gx_records() { lt_run lt_gx_records tests/test_gx_records.cpp "" gpu/shim/gx/gx_bindings.cpp; }
+reg lt_pacing_stats    "Lantern: frame pacing statistics and frame clock (gpu/shim/lantern_pacing_stats.h, lantern_frame_clock.h)"
+t_lt_pacing_stats() { "$CXX" -std=c++23 -O2 -Wall -Wextra -Werror -pthread -include tests/no_dialog.h -I. -Igpu/shim tests/test_pacing_stats.cpp -o "$(bin lt_pacing_stats)" && timeout 300 "$(bin lt_pacing_stats)"; }
+reg lt_crash_markers   "Lantern: crash-marker breadcrumbs file (vk_breadcrumbs_note.cpp), plain and mutants (fmt header-only, temp user dir)"
+t_lt_crash_markers() {
+    local fmt=${BB_FMT_INCLUDE:-$HOME/bbdeps/local-deps/android/bionic-prefix/include}
+    [[ -f $fmt/fmt/core.h ]] || { skip "no fmt headers (BB_FMT_INCLUDE, or build-check --setup's deps)"; return; }
+    local src=(tests/test_crash_markers.cpp gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs_note.cpp gpu/shadps4/common/io_file.cpp
+               gpu/shadps4/common/path_util.cpp gpu/shadps4/common/error.cpp gpu/shim/common/logging/log.cpp gpu/shim/common/assert.cpp)
+    local mode def
+    mkdir -p "$OUT/xdg" "$OUT/crash-markers-user"
+    for mode in test mutants; do
+        def=(); [[ $mode == mutants ]] && def=(-DBB_MARKER_MUTANTS)
+        "$CXX" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter -pthread -include tests/no_dialog.h "${def[@]}" -I. -Igpu/shim -Igpu/shadps4             -I"$fmt" -DFMT_HEADER_ONLY "${src[@]}" -o "$(bin lt_crash_markers-$mode)" || return 1
+        BB_GPU_USER_DIR=$OUT/crash-markers-user XDG_DATA_HOME=$OUT/xdg timeout 300 "$(bin lt_crash_markers-$mode)" || return 1
+    done
+}
+reg thd_resend         "Lantern: The Hunter's Dream requests go out once, no resend (gpu/bbnet20/thd/thd_session.cpp)"
+t_thd_resend() { lt_run thd_resend tests/test_thd_resend.cpp ""; }
+
 # Python (unittest): patches, mods, settings, game check, link_libc, content/runtime wrappers ...
 reg python          "Python unit tests (scripts/*.py, run.sh restart logic, mods, patches, settings, game check)"
 t_python() {
@@ -188,12 +246,16 @@ for n in "${TESTS[@]}"; do
     case $rc in
         0)  status=PASS; ((pass++)) ;;
         77) status=SKIP; ((skipped++)) ;;
-        *)  status=FAIL; ((fail++)); failed+=("$n") ;;
+        *)  if [[ -n ${XFAIL[$n]:-} ]]; then status=XFAIL; ((xfail++)); else status=FAIL; ((fail++)); failed+=("$n"); fi ;;
     esac
+    [[ $rc == 0 && -n ${XFAIL[$n]:-} ]] && { status=XPASS; ((xpass++)); }
     note=
     [[ $n == python ]] && note=$(grep -E '^(Ran |OK|FAILED)' "$LOGS/python-verbose.log" | tr '
 ' ' ')
     [[ $status == SKIP ]] && note=$SKIP_REASON
+    [[ $status == XFAIL ]] && note="known bug: ${XFAIL[$n]}"
+    [[ $status == XPASS ]] && note="passes again: remove it from XFAIL in tests/run_all.sh"
+    [[ $status == XFAIL && $verbose == 1 ]] && tail -n 8 "$log" | sed 's/^/        | /'
     printf '%-5s %-20s %4ss  %s\n' "$status" "$n" "$dt" "${note:-${DESC[$n]}}"
     if [[ $status == FAIL ]]; then
         tail -n 25 "$log" | sed 's/^/        | /'
@@ -202,6 +264,6 @@ for n in "${TESTS[@]}"; do
         tail -n 5 "$log" | sed 's/^/        | /'
     fi
 done
-echo "== summary: $pass passed, $fail failed, $skipped skipped$([[ $fail -gt 0 ]] && echo " (failed: ${failed[*]})")"
+echo "== summary: $pass passed, $fail failed, $skipped skipped, $xfail known bugs (XFAIL)$([[ $xpass -gt 0 ]] && echo ", $xpass XPASS")$([[ $fail -gt 0 ]] && echo " (failed: ${failed[*]})")"
 echo "   logs: $LOGS"
 (( fail == 0 ))
