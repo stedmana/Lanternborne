@@ -10,7 +10,7 @@ replace the files of an existing folder: a changed save changes every benchmark 
 
 | folder | used by | in-game place and state | status |
 |---|---|---|---|
-| `bench-ref/` | `bench/benchrun.sh` (default `SAVE=bench-ref`), `bench/std.sh`, `shots/shotcheck.sh`, routes `walk.bbcam` / `walk.bbinput` / `route.bbcam` | Per the maintainers' notes: the hunter spawns in Yharnam with a wide Cathedral Ward view and an enemy in sight, and the standard camera route `walk.bbcam` (88 s) and its controller replay run along a Central Yharnam street from there. The benchmark scripts turn on the infinite-health setting (`cheat_health=1`), so the hunter cannot die during a run. | TODO(maintainer): confirm the exact lamp/location, the character's level, equipment and progress, and how far the spawn is from the walk's start. |
+| `bench-ref/` | `bench/benchrun.sh` (default `SAVE=bench-ref`), `bench/std.sh`, `shots/shotcheck.sh`, routes `walk.bbcam` / `walk.bbinput` / `route.bbcam` | Per the maintainers' notes: the hunter spawns in Yharnam with a wide Cathedral Ward view and an enemy in sight, and the standard camera route `walk.bbcam` (88 s) and its controller replay run along a Central Yharnam street from there. The benchmark scripts turn on the infinite-health setting (`cheat_health=1`), so the hunter cannot die during a run. | Not documented yet: the exact lamp, the character's level, equipment and progress. |
 
 Check a folder: `bash tools/dev/bench/benchrun.sh --check-save` (default folder; `SAVE=<name>` for another one), or
 `cd tools/dev/saves/bench-ref && sha256sum -c manifest.sha256`.

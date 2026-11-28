@@ -4,4 +4,4 @@ The default reference save of the benchmark and the screenshot check. See [../RE
 Files and sha256 sums: `manifest.sha256`. Used with `../../bench/routes/walk.bbcam` (camera route, 88 s) and
 `../../bench/routes/walk.bbinput` (controller replay of the same walk).
 
-TODO(maintainer): in-game lamp / location at load, character level and equipment, story progress.
+Not documented yet: the in-game lamp or location at load, character level and equipment, story progress.

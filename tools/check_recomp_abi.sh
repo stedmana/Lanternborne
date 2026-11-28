@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Checks that this runtime and the Rebuild Tool (the tools/recomp submodule, https://github.com/ducvd89/Bloodborne-android-rebuild-tool) agree on the
+# Checks that this runtime and the Rebuild Tool (the tools/recomp submodule, https://github.com/stedmana/Lanternborne-rebuild-tool (a fork of https://github.com/ducvd89/Bloodborne-android-rebuild-tool)) agree on the
 # contract of libbbaot.so (docs/RECOMP_ABI.md). The runtime compiles without the submodule; this check needs it (git submodule update --init tools/recomp)
 # and says so when it is not there. Checked:
 #   1. the ABI version: cpu/guest_cpu_aot.cpp (BbrAbiVersion), the app's NativeCpu.ABI_VERSION and the tool's kBbrAbiVersion (src/version.h, which the

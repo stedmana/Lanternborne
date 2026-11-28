@@ -111,8 +111,8 @@ Saves and routes are committed so everybody starts from the same state:
 
 Where the save puts you, as far as it is written down: in Yharnam with a wide Cathedral Ward view and an enemy in sight; the walk
 goes along a Central Yharnam street from there. The scripts turn on the test package's infinite-health setting (`cheat_health=1`) so
-the replay cannot end in a death. **TODO(maintainer): confirm the exact lamp or location, the character's level, equipment and
-progress, and write them into [tools/dev/saves/README.md](tools/dev/saves/README.md)**, which is also the index of reference saves.
+the replay cannot end in a death. The exact lamp, the character's level, equipment and progress are not documented yet; they belong in
+[tools/dev/saves/README.md](tools/dev/saves/README.md), which is also the index of reference saves.
 The scripts verify the manifest before each run and refuse a changed save. Never edit a reference save in place: a different save
 changes every number. Add a new folder instead.
 

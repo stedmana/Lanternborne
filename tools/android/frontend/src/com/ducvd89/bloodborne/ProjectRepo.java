@@ -6,5 +6,5 @@ package com.ducvd89.bloodborne;
  *  generated copy of this file in its place. Read it only through {@link ProjectLinks}. */
 final class ProjectRepo {
     private ProjectRepo() {}
-    static final String VALUE = "";
+    static final String VALUE = "stedmana/Lanternborne";
 }

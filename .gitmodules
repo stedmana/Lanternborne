@@ -9,4 +9,4 @@
 	url = https://github.com/Thealexbarney/LibAtrac9.git
 [submodule "tools/recomp"]
 	path = tools/recomp
-	url = https://github.com/ducvd89/Bloodborne-android-rebuild-tool.git
+	url = https://github.com/stedmana/Lanternborne-rebuild-tool.git

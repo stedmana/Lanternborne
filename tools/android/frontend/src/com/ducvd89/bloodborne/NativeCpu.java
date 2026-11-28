@@ -25,7 +25,7 @@ final class NativeCpu {
     static final int FORMAT = 1, ABI_VERSION = 2; // ABI 2: Rebuild Tool 1.2.0 (every library of tool 1.1.0 or older is stale)
     static final String KIND = "bb-recomp-aot", SO = "libbbaot.so", JSON = "libbbaot.json";
     /** UPSTREAM source: the Rebuild Tool (Windows/Linux) of ducvd89, whose README has the step-by-step guide. This fork's tools/recomp may differ from its releases. */
-    static final String TOOL_URL = "https://github.com/ducvd89/Bloodborne-android-rebuild-tool";
+    static final String TOOL_URL = "https://github.com/stedmana/Lanternborne-rebuild-tool";
     /** The links of the Native CPU page: the newest tool release to download, and its guide. */
     static final String DOWNLOAD_URL = TOOL_URL + "/releases/latest", GUIDE_URL = TOOL_URL + "#how-to-use-it";
     /** The Rebuild Tool the app ships (assets/recomp) and the ABI version it writes: what "built by a matching tool" means. */

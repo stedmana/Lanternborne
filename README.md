@@ -45,11 +45,13 @@ code paths, plus our own measurements-driven changes.
 
 ## Native code (required)
 
-> **Lanternborne and the Rebuild Tool.** Several Lantern fixes need extra hook points in the native code, which come from
-> this fork's Rebuild Tool catalog (the `tools/recomp` submodule). A `libbbaot.so` built with the upstream Rebuild Tool
-> still works: the game runs, and each fix that is missing its hook point logs one line and keeps the game's own behaviour.
-> Do not turn on *Messenger skins*, *All languages* or *Old Hunters edition* with such a library. Until this fork publishes
-> its own Rebuild Tool package, the build on the phone and the PC tool below make the upstream version.
+> **Lanternborne and the Rebuild Tool.** Several Lantern fixes need extra hook points in the native code. They come from
+> this fork's variant catalog, [Lanternborne-rebuild-tool](https://github.com/stedmana/Lanternborne-rebuild-tool) (the `tools/recomp` submodule). The build on the
+> phone uses it already. On a PC, use the upstream Rebuild Tool below with our catalog: download
+> `bb-recomp-variants-1.3.0-lantern.1.zip` from [its releases](https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest), unzip it and add
+> `--variants <the unzipped variants folder>` to the command line. A library built with the upstream catalog still works:
+> each fix that is missing its hook point logs one line and keeps the game's own behaviour, and the app offers a rebuild.
+> Do not turn on *Messenger skins*, *All languages* or *Old Hunters edition* with such a library.
 
 The game's x86-64 code is translated to ARM64 ahead of time, once, into a file `libbbaot.so` (with `libbbaot.json`, which says which game build and which tool it came from). The app has no x86 emulator, so **the game does not start without it**. The translation is made from the game's own program, so it belongs to the game's copyright holders: **it cannot be downloaded from here or anywhere else, and you have to build it from your own game.** Nothing is uploaded; everything runs on your device or your PC. **Never share the files it writes.**
 
@@ -166,7 +168,7 @@ with adb:
 
 - **Without a matching `libbbaot.so` the game does not start.** The app checks at every start: the installed library is used when it fits the game (game build, ABI version 2, checksum); else the `aot/` folder in the game folder is imported when it fits; else the **Native code needed** dialog opens (once per game folder; close it and a full-screen message with a **Rebuild native code** button stays). Menu → **Native CPU** shows what is installed and whether it fits.
 - **Installing PKGs on the phone** (**Install from PKG**) extracts the game; the native code comes next, from the dialog.
-- Details of the tool's phone build and its file formats: the [Rebuild Tool's documentation](https://github.com/ducvd89/Bloodborne-android-rebuild-tool/blob/main/docs/NATIVE_CPU.md).
+- Details of the tool's phone build and its file formats: the [Rebuild Tool's documentation](https://github.com/stedmana/Lanternborne-rebuild-tool/blob/main/docs/NATIVE_CPU.md).
 
 ## Settings and performance
 

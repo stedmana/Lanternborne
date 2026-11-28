@@ -27,7 +27,7 @@
 #                     is built once by the pinned Bloodframe commit (tools/android/build_bloodframe.sh's BLOODFRAME_COMMIT) into
 #                     WSL ~/bbblood/out/bionic (script: see MAKO NOTES); override with --bloodframe DIR (a dir holding lib/ and licenses/)
 #   --tag T           file name tag: Bloodborne-<suffix>-<T>[-mako]-<commit>.apk (--mako appends "mako")
-#   --recomp          also bundle the Rebuild Tool's Android package (pinned v1.3.0 release, downloaded into the cache)
+#   --recomp          also bundle the Rebuild Tool's Android package (the release pinned in tools/android/fetch_recomp_android.sh, downloaded into the cache)
 #   --no-debuggable   do not mark the test package debuggable (default: debuggable, so `adb shell run-as <pkg>` can read its logs)
 #   --out DIR         output directory (default: $BB_OUT/<worktree-name>/)
 #
