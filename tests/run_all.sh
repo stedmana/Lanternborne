@@ -11,8 +11,8 @@
 #
 # What is NOT here (needs a GPU, the phone or the game): the Vulkan renderer tests (tests/test_scene_resolution.cpp, test_taa_shader.cpp,
 # test_camera_motion.cpp, test_translation_memory.cpp, test_motion_shaders.cpp link libbbgpu and want a Vulkan device), test_online.c
-# (the online module), test_guest_cpu.c (arm64 only) and everything that needs the game's files or the Rebuild Tool. run-device-tests.sh at
-# the project root builds the renderer tests with the NDK and runs them on the phone. test_runtime.c, test_sema.c and the bb-probe of
+# (the online module), test_guest_cpu.c (arm64 only) and everything that needs the game's files or the Rebuild Tool. tools/dev/run-device-tests.sh
+# builds the renderer tests with the NDK and runs them on the phone. test_runtime.c, test_sema.c and the bb-probe of
 # tests/test_probe.py are built here against stubs of the GPU library's bbgpu_* entry points (the x86 host runs the guest code itself).
 set -uo pipefail
 cd -- "$(dirname -- "$0")/.."
@@ -43,7 +43,7 @@ export PATH
 
 # ---- known bugs: a failing test listed here is reported XFAIL (not a failure of the run); if it passes, XPASS (remove it) ----
 declare -A XFAIL=(
-    [thd_resend]="Lantern removed the resend of a request on a new connection (thd_session.cpp Perform); Android's copy still resends: see analysis/progress/tests.md"
+    [thd_resend]="Lantern removed the resend of a request on a new connection (thd_session.cpp Perform); Android's copy still resends (see CONTRIBUTING.md, known failures)"
 )
 
 # ---- the registry ----

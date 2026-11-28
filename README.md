@@ -1,39 +1,55 @@
-<p align="center"><a href="https://paypal.me/Ducvd89"><img src="docs/donate/buy-me-a-claude-token.svg" alt="Buy me a Claude token" height="48"></a></p>
-
-<h1 align="center">Bloodborne-Android</h1>
+<h1 align="center">Lanternborne</h1>
 
 <p align="center">
-  <b>Bloodborne on Android</b>, for Snapdragon (Adreno) phones and handhelds.<br><b>Mali GPUs are not supported:</b> the Mali driver is in the app for testing only and does not run the game yet.
+  <b>Bloodborne on Android</b>, tuned for the AYN Thor (Snapdragon 8 Gen 2, Adreno 740).<br>
+  A fork of <a href="https://github.com/ducvd89/Bloodborne-Android">Bloodborne-Android</a> by ducvd89, with renderer, pacing and engine work ported from <a href="https://github.com/Awakenchan/LanternEngine">Lantern Engine</a> by Awaken.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ducvd89/Bloodborne-Android/releases/latest"><img src="https://img.shields.io/github/v/release/ducvd89/Bloodborne-Android?label=download&color=8b1e1e" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Android-9%2B-3ddc84?logo=android&logoColor=white" alt="Android 9+">
-  <img src="https://img.shields.io/badge/GPU-Adreno%206xx%20%7C%207xx%20%7C%208xx-d6a64a" alt="Adreno">
-  <img src="https://img.shields.io/badge/Mali-not%20supported%20(testing%20only)-lightgrey" alt="Mali: not supported (testing only)">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue" alt="GPL-2.0-or-later"></a>
+  <img src="https://img.shields.io/badge/tested%20on-AYN%20Thor%20only-d6a64a" alt="Tested on AYN Thor only">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
 </p>
 
-<table align="center">
-  <tr>
-    <td align="center" width="50%"><img src="docs/images/ayn-thor-atlas.jpg" alt="Bloodborne on the AYN Thor with the Hunter's Atlas map on the second screen"><br><sub>AYN Thor · Snapdragon 8 Gen 2 · Hunter's Atlas map on the second screen</sub></td>
-    <td align="center" width="50%"><img src="docs/images/find-n5-minimap.jpg" alt="Bloodborne with the on-screen controller and the floating mini map on the Oppo Find N5"><br><sub>Oppo Find N5 · Snapdragon 8 Elite · on-screen controller and floating mini map</sub></td>
-  </tr>
-</table>
+<p align="center"><img src="docs/images/ayn-thor-atlas.jpg" alt="Bloodborne on the AYN Thor with the Hunter's Atlas map on the second screen" width="60%"><br><sub>AYN Thor · Snapdragon 8 Gen 2 · Hunter's Atlas map on the second screen</sub></p>
 
 A port of Bloodborne (PS4, **v1.09**), not an emulator. Experimental. You need your own copy of the game.
 
-> **New in 2.3.0: Bloodframe 2.0 with MAKO-FG, and a new signing key.** Bloodframe can now run MAKO-FG, a frame generation model included with the app that needs no `Lossless.dll` (Menu → Bloodframe → Model). The bundled Adreno driver is now Turnip Gen8 V39. **2.3.0 is signed with a new key: uninstall the old app and install this one** (back up your saves first with Menu → Back up saves); see the release notes.
+## What this fork is
 
-> **New in 2.1.0 (Beta 1): the app builds the game's native code on the phone.** Since 2.0.0 the game runs as native ARM64 code made from **your own game files**. Until now that needed a PC. Now the app does it itself: when the native code is missing, the app asks, and a few minutes later the game starts. Building on a PC with the free [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) still works.
+Lanternborne starts from Bloodborne-Android 2.3.0 and is aimed at one goal: a steadier, faster game on the AYN Thor at the
+same render resolution (GSR 2, 960×540 scene to 1080p), with performance put ahead of visual extras. Most of the work is
+ported from Lantern Engine (the PC renderer and engine fixes) and adapted to Android's unified memory, Adreno and Turnip
+code paths, plus our own measurements-driven changes.
+
+- **[docs/LANTERNBORNE_CHANGES.md](docs/LANTERNBORNE_CHANGES.md)**: every change since the fork, with files and commits, and
+  what came from Lantern Engine.
+- **[docs/PERFORMANCE_PROCESS.md](docs/PERFORMANCE_PROCESS.md)**: how we found where the frame time goes and decided what to
+  change (useful if you want to continue the work).
+- **[CONTRIBUTING.md](CONTRIBUTING.md)**: building, the test suites, the reference saves and the automated in-game
+  benchmark, and how to add tests, saves and recorded routes.
+
+> **Only tested on the AYN Thor.** Every change in this fork was built and measured on one device (AYN Thor, Snapdragon 8
+> Gen 2, Adreno 740, the bundled Turnip driver). Other Adreno phones may run, run worse, or break. If something goes wrong
+> on your device, please [report it with your logs](#reporting-problems); reports from other devices are very welcome.
+
+> **A separate app.** Lanternborne installs as `com.stedmana.lanternborne`, beside the original Bloodborne-Android, with
+> its own data. To bring your saves over: in the original app, Menu → **Back up saves**; then in Lanternborne, Menu →
+> **Restore saves** and pick that folder.
 
 ## How to get the game running
 
-1. **Install the APK** from [Releases](https://github.com/ducvd89/Bloodborne-Android/releases/latest).
+1. **Install the APK** from [Releases](../../releases/latest).
 2. **Put the game on the phone.** Either **Install from PKG** (the base game PKG and the 1.09 update PKG; it is offered when you choose the game folder), or choose a folder that already holds an extracted 1.09 game (`eboot.bin`, `sce_module/`, `sce_sys/` and the rest) with Menu → **Game folder**. Use the original 1.09 `eboot.bin`: pre-patched 60 FPS ones crash in the gestures menu. Tested with **CUSA03173**; other 1.09 releases should work but are untested.
 3. **Start the game.** The first time, the app says **Native code needed** and offers three choices: **Build on this phone**, **Build on a PC** and **Quit**. Choose the first one and follow the steps below. When it is done, **Start game**.
 
 ## Native code (required)
+
+> **Lanternborne and the Rebuild Tool.** Several Lantern fixes need extra hook points in the native code, which come from
+> this fork's Rebuild Tool catalog (the `tools/recomp` submodule). A `libbbaot.so` built with the upstream Rebuild Tool
+> still works: the game runs, and each fix that is missing its hook point logs one line and keeps the game's own behaviour.
+> Do not turn on *Messenger skins*, *All languages* or *Old Hunters edition* with such a library. Until this fork publishes
+> its own Rebuild Tool package, the build on the phone and the PC tool below make the upstream version.
 
 The game's x86-64 code is translated to ARM64 ahead of time, once, into a file `libbbaot.so` (with `libbbaot.json`, which says which game build and which tool it came from). The app has no x86 emulator, so **the game does not start without it**. The translation is made from the game's own program, so it belongs to the game's copyright holders: **it cannot be downloaded from here or anywhere else, and you have to build it from your own game.** Nothing is uploaded; everything runs on your device or your PC. **Never share the files it writes.**
 
@@ -105,19 +121,20 @@ A new phone does not need a new build when the ABI version is the same: copy the
 
 ## Devices
 
-| Tested | SoC | GPU |
-|---|---|---|
-| AYN Thor | Snapdragon 8 Gen 2 | Adreno 740 |
-| Oppo Find N5 | Snapdragon 8 Elite | Adreno 830 |
+| Tested | SoC | GPU | Driver |
+|---|---|---|---|
+| AYN Thor | Snapdragon 8 Gen 2 | Adreno 740 | bundled Turnip Gen8 V39 |
 
-Other Adreno 6xx/7xx/8xx devices are untested. **Mali is not supported** (PanVK is included for testing only; please don't report Mali bugs). Needs Android 9+; tested with 16 GB RAM. **2.1.0 Beta 1 is a beta:** the native code and the phone build were measured on the AYN Thor (Snapdragon 8 Gen 2); other phones may build more slowly.
+That is the only device this fork has been tested on. Upstream Bloodborne-Android also ran on the Oppo Find N5
+(Snapdragon 8 Elite, Adreno 830); this fork has not been tried there. Other Adreno 6xx/7xx/8xx devices are untested and
+may be broken. **Mali is not supported** (PanVK is included for testing only). Needs Android 9+; tested with 16 GB RAM.
 
 ## Install and update
 
-1. Install the APK from [Releases](https://github.com/ducvd89/Bloodborne-Android/releases/latest).
+1. Install the APK from [Releases](../../releases/latest).
 2. Put the game on the phone and build its native code ([how to get the game running](#how-to-get-the-game-running)).
 
-Updating keeps your saves, settings, mods and game folder. **Updating from 2.0.x to 2.1.0 needs the native code built again once** (ABI 2): the app asks when you start the game. Update checks in the menu only offer final releases, so install a Beta by hand.
+Updating keeps your saves, settings, mods and game folder. Menu → **Check for updates** looks at this project's releases and only offers final releases; in builds made without a project repo set, it says update checks are not set up.
 
 On ColorOS / OxygenOS a "Security warning" may appear at launch: tap **Got it**.
 
@@ -139,11 +156,11 @@ the game log, and what **Report a problem** collects (logs, settings, device; ne
 are kept from the game while held. Turn it off in Graphics settings → **Advanced** → *Bug report hotkey*.
 
 Where the zip goes: **Download** (`/sdcard/Download/`) when the app has storage access (it asks when the game starts).
-Without it the zip stays in the app's own folder, `/data/data/com.ducvd89.bloodborne/files/reports/` (the latest report
-only). Allow storage access to get it in Download; a debuggable build (the `.lanterntest` test package) can also be read
+Without it the zip stays in the app's own folder, `/data/data/com.stedmana.lanternborne/files/reports/` (the latest report
+only). Allow storage access to get it in Download; a debuggable test build (`com.stedmana.lanternborne.test`) can also be read
 with adb:
 
-    adb exec-out run-as com.ducvd89.bloodborne.lanterntest cat files/reports/Bloodborne-bug-<date>-<time>.zip > bug.zip
+    adb exec-out run-as com.stedmana.lanternborne.test cat files/reports/Bloodborne-bug-<date>-<time>.zip > bug.zip
 
 ## About the native code
 
@@ -183,7 +200,18 @@ The phone's own Adreno driver does not run the game yet (black screen). You can 
 
 ## Reporting problems
 
-Menu → **Report a problem** saves a logs zip (device, settings, logs; no saves or game files) and can open a GitHub issue with it attached.
+Crashes, glitches and slowdowns on any device are useful to us, especially on devices other than the AYN Thor.
+
+1. **Get the logs.** Right after the problem, in the app: Menu → **Report a problem**. It saves a zip with the device
+   model, settings and logs (never your saves or game files). If the problem is something you can see in game, use the
+   [bug report hotkey](#bug-report-hotkey) (Touchpad + L3 for one second) at that moment instead: it adds a screenshot and
+   the last minute of frame times.
+2. **Open an issue** in this repository with the **Bug report** template ([new issue](../../issues/new/choose)). Attach the
+   zip, and fill in the device, Android version, app version (shown in the menu), GPU driver and what you were doing.
+   Builds made with the project repo set can open the issue for you from **Report a problem**.
+3. **If the app itself won't start**, attach `adb logcat -d > logcat.txt` taken right after the crash if you can.
+
+Please check the zip before you post it if you are worried about what is in it: it is plain text logs and a settings file.
 
 ## How it works
 
@@ -202,19 +230,29 @@ flowchart LR
 ## Build
 
 ```bash
-git clone --recursive https://github.com/ducvd89/Bloodborne-Android.git
-cd Bloodborne-Android
+git clone --recursive <this repository's URL> Lanternborne
+cd Lanternborne
 bash tools/android/build_bionic_deps.sh      # once: NDK and native libraries
 bash tools/android/build_bionic.sh           # the game process and tools
-bash tools/android/build_release_apk.sh      # the APK
+bash tools/android/build_release_apk.sh      # the APK (needs your own signing key, see the script)
 ```
 
-The APK carries the Rebuild Tool's Android package (`libbbrecomp.so` and its files, pinned by sha256 in `tools/android/fetch_recomp_android.sh`, which the build runs).
+Set the project repo for update checks and issue links with `tools/android/build_frontend.sh --repo owner/name` (or
+`BB_PROJECT_REPO`). Day-to-day development (compile checks, test APKs beside the release app, the test suites and the
+in-game benchmark) uses the scripts in [tools/dev/](tools/dev/): see **[CONTRIBUTING.md](CONTRIBUTING.md)**. The APK carries
+the Rebuild Tool's Android package, pinned by sha256 in `tools/android/fetch_recomp_android.sh`.
 
 More in [docs/ANDROID_THOR.md](docs/ANDROID_THOR.md). The Linux PC build: [bbport's README](https://github.com/deadinside28/bloodborne_pc).
 
 ## Credits
 
+Lanternborne is a fork of [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) by **ducvd89**, who wrote
+the port, the native code pipeline, the app, Bloodframe and almost everything this fork builds on. The renderer, shader,
+pacing and engine fixes come from [Lantern Engine](https://github.com/Awakenchan/LanternEngine) by **Awaken**. Please
+report fork-specific problems here, not upstream.
+
+Upstream's credits:
+
 [bloodborne_pc](https://github.com/deadinside28/bloodborne_pc), [shadPS4](https://github.com/shadps4-emu/shadPS4), [ARM_bloodborne_pc](https://github.com/MaSieS4Fun/ARM_bloodborne_pc), [FEX-Emu](https://github.com/FEX-Emu/FEX) (its front end builds the native code in the Rebuild Tool; the CPUID model is ported from it, MIT), [fexdroid](https://github.com/cobrabm12/fexdroid), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), [mesa-unified](https://github.com/whitebelyash/mesa-unified), [StevenMXZ's Turnip builds](https://github.com/StevenMXZ/Adreno-Tools-Drivers), [panvk-kbase-android](https://github.com/JICA98/panvk-kbase-android), [Snapdragon GSR](https://github.com/SnapdragonStudios/snapdragon-gsr) (Qualcomm, BSD-3-Clause), [FSR-Vulkan](https://github.com/FireBurn/FSR-Vulkan), [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) by PancakeTAS and [GameNative's fork](https://github.com/Ragnarok93/lsfg-vk-android), [GoldHEN cheats](https://github.com/GoldHEN/GoldHEN_Cheat_Repository) (Shiningami), [Hunter's Atlas](https://github.com/MikeTat1988/HuntersAtlas) by MikeTat1988 (live map, map generator and art, GPL-2.0), [BBSC](https://github.com/CLSAMG22/BBSC) (seamless co-op), [droogie/bbhost](https://github.com/droogie/bbhost) (The Hunter's Dream backend, GPL-3.0-or-later), [Lantern Engine](https://github.com/Awakenchan/LanternEngine) by Awaken (renderer, shader compiler, pacing and engine work ported from it, GPL-3.0-or-later). Online servers run by [Seamless Hunt](https://seamlesshunt.com) and [The Hunter's Dream](https://thehuntersdream.com), who are not affiliated with this app.
 
-Licensed under [GPL-2.0-or-later](LICENSE); the online module includes GPL-3.0-or-later code (droogie/bbhost) and the renderer and engine include GPL-3.0-or-later code from Lantern Engine, so the app as a whole is distributed under GPL-3.0-or-later; third-party notices in [THIRD_PARTY_LICENSES.txt](tools/android/frontend/THIRD_PARTY_LICENSES.txt). Not affiliated with Sony Interactive Entertainment, FromSoftware, Qualcomm, Valve or the developers of Lossless Scaling.
+Licensed under [GPL-3.0-or-later](LICENSE). Upstream Bloodborne-Android is GPL-2.0-or-later ([its licence text](LICENSE.GPL-2.0)); the Lantern Engine code and the online module (droogie/bbhost) are GPL-3.0-or-later, so the combined work is distributed under GPL-3.0-or-later; third-party notices in [THIRD_PARTY_LICENSES.txt](tools/android/frontend/THIRD_PARTY_LICENSES.txt). Not affiliated with Sony Interactive Entertainment, FromSoftware, Qualcomm, Valve or the developers of Lossless Scaling.
