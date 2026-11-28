@@ -25,11 +25,12 @@ if ! echo "$sha  $tarball.part" | sha256sum -c --quiet - 2>/dev/null; then
     rm -f "$tarball.part"; exit 1
 fi
 mv "$tarball.part" "$tarball"
-if [[ ! -x $out/android/libbbrecomp.so || ! -f $out/android/.sha256 || $(cat "$out/android/.sha256") != "$sha" ]]; then
+if [[ ! -f $out/android/libbbrecomp.so || ! -f $out/android/.sha256 || $(cat "$out/android/.sha256") != "$sha" ]]; then
     rm -rf "$out/android"
     tar -C "$out" -xJf "$tarball"
     echo "$sha" > "$out/android/.sha256"
 fi
-[[ -x $out/android/libbbrecomp.so && -d $out/android/bundle && -d $out/android/variants && -f $out/android/VERSION ]] \
+chmod +x "$out/android/libbbrecomp.so" 2>/dev/null || true
+[[ -f $out/android/libbbrecomp.so && -d $out/android/bundle && -d $out/android/variants && -f $out/android/VERSION ]] \
     || { echo "The Rebuild Tool package is incomplete: $out/android" >&2; exit 1; }
 echo "Rebuild Tool package: $(head -1 "$out/android/VERSION") in $out/android"
