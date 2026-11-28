@@ -190,17 +190,17 @@ final class SettingsDialog {
      *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
     private static final String[][] LOOKS={
         {"Battery","output_res=h720","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
-         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=2","anisotropy=0"},
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0"},
         {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
-         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=1","anisotropy=2"},
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=75","anisotropy=2"},
         {"Quality","output_res=h1440","upscaler=gsr2","preset=1","fps_limit=30","effect_chromatic_aberration=0","effect_dof=1",
-         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=4"},
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=100","anisotropy=4"},
         {"Original","effect_chromatic_aberration=1","effect_dof=1","effect_motion_blur=1","effect_ssao=1","effect_game_aa=1",
-         "effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=0"},
+         "effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=100","anisotropy=0"},
     };
     /** The settings a look changes: kept in looks-previous.ini before the first look is applied ("Back to my settings"). */
     private static final String[] LOOK_KEYS={"output_res","upscaler","preset","fps_limit","effect_chromatic_aberration","effect_dof",
-        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","anisotropy"};
+        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy"};
     private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
 
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
@@ -787,7 +787,7 @@ final class SettingsDialog {
         out.add("# The settings before a look preset was applied (Graphics settings: Back to my settings).");
         for (String key:LOOK_KEYS) {
             String fallback=key.equals("output_res") ? "1920x1080" : key.equals("upscaler") ? "gsr2" : key.equals("preset") ? "3"
-                : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("anisotropy") ? "0"
+                : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("model_lod_range") ? "100" : key.equals("anisotropy") ? "0"
                 : key.equals("effect_ssr") ? "0" : "1";
             out.add(key+"="+get(key,fallback));
         }
