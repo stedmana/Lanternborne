@@ -62,13 +62,24 @@ final class LogReport {
     static File reportsDir(Context c) { return new File(c.getFilesDir(),"reports"); }
 
     static Result build(Activity activity,File base,Facts facts,File downloads) throws IOException {
+        return build(activity,base,facts,downloads,PREFIX,null,null);
+    }
+    /** An extra file of a report (the bug-report hotkey's screenshot, frame times and mark): put as it is, under `name`. */
+    static final class Extra {
+        final String name; final byte[] data;
+        Extra(String name,byte[] data) { this.name=name; this.data=data; }
+    }
+    /** The report with another file name prefix ("Bloodborne-bug-"), `extras` added and `note` at the top of report.txt.
+     *  The same logs, filters (no saves, game files or secrets) and Download copy as the problem report. */
+    static Result build(Activity activity,File base,Facts facts,File downloads,String prefix,List<Extra> extras,String note)
+            throws IOException {
         Date now=new Date();
         String stamp=new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(now);
         File dir=reportsDir(activity);
         FsUtil.deleteTree(dir); // only the latest report is kept
         if (!dir.mkdirs() && !dir.isDirectory()) throw new IOException("Cannot create "+dir);
         Result result=new Result();
-        result.zip=new File(dir,PREFIX+stamp+".zip");
+        result.zip=new File(dir,prefix+stamp+".zip");
         int[] removed={0};
         GpuFamily chip=GpuFamily.detect(base.getPath());
         StringBuilder summary=new StringBuilder();
@@ -83,8 +94,11 @@ final class LogReport {
             tail(zip,AtlasDoorLog.file(base),"atlas-doors.log",LOG_CAP,removed); // the map's door-flag calibration log (Atlas, Debug), when it was on
             String settings=settings(zip,new File(base,"bbport.ini"));
             String shaders=shaders(zip,new File(base,"logs/failed-shaders"));
+            if (extras!=null) for (Extra e:extras) put(zip,e.name,e.data);
             summary.append(deviceLines(activity,facts,chip,base));
-            StringBuilder text=new StringBuilder(summary);
+            StringBuilder text=new StringBuilder();
+            if (note!=null) text.append(note).append('\n');
+            text.append(summary);
             text.append("Settings: ").append(settings).append('\n');
             text.append("Logcat: ").append(logcatNote).append('\n');
             text.append("Failed shaders: ").append(shaders).append('\n');
@@ -100,7 +114,7 @@ final class LogReport {
             if (downloads==null) throw new IOException("no Download folder");
             if (!downloads.isDirectory() && !downloads.mkdirs()) throw new IOException("Cannot create "+downloads);
             File dest=new File(downloads,result.zip.getName());
-            for (int n=2; dest.exists(); n++) dest=new File(downloads,PREFIX+stamp+"-"+n+".zip");
+            for (int n=2; dest.exists(); n++) dest=new File(downloads,prefix+stamp+"-"+n+".zip");
             Files.copy(result.zip.toPath(),dest.toPath());
             result.saved=dest;
         } catch (IOException | RuntimeException e) {

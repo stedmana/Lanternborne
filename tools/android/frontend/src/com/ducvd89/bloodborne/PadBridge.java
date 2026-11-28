@@ -37,6 +37,35 @@ final class PadBridge {
 
     PadBridge(File state) { this.state=state; reset(); }
 
+    /** The bug-report hotkey: Touchpad (Select) + L3 held BUG_HOLD_MS on the physical pad (before the button mapping).
+     *  L3 + R3 is the in-game menu's and the benchmark's. While both are held, neither reaches the game. */
+    interface BugCombo { void fired(); }
+    static final long BUG_HOLD_MS=1000;
+    private BugCombo bugCombo;
+    private long bugSince;          // uptime when both went down, 0: not both held
+    private boolean bugFired;       // fired during this hold
+    private String bugToken="";     // "bugarea=<hex> bugmark=<n> " until the app has its report (bugMarkDone)
+    private final Runnable bugCheck=() -> {
+        if (bugCombo!=null && bugHeld() && !bugFired
+                && android.os.SystemClock.uptimeMillis()-bugSince>=BUG_HOLD_MS) {
+            bugFired=true; bugCombo.fired();
+        }
+    };
+    /** Off: null (the setting bug_hotkey=0); the buttons then reach the game as always. */
+    void bugCombo(BugCombo listener) { bugCombo=listener; bugSince=0; bugFired=false; write(); }
+    private boolean bugHeld() { return bugCombo!=null && keys.contains("touchpad") && keys.contains("l3"); }
+    private void bugTrack() {
+        if (bugHeld()) {
+            if (bugSince==0) { bugSince=android.os.SystemClock.uptimeMillis(); handler.postDelayed(bugCheck,BUG_HOLD_MS); }
+        } else { bugSince=0; bugFired=false; handler.removeCallbacks(bugCheck); }
+    }
+    /** Tells the game (runtime_pad.c -> bbgpu_bug_mark) to mark its log, keep its frame times and a screenshot. */
+    void bugMark(long mark,int block) {
+        bugToken=String.format(java.util.Locale.ROOT,"bugarea=%08x bugmark=%d ",block,mark); write();
+    }
+    /** The game answered (or will not): the token leaves the file, so a later game start does not see it. */
+    void bugMarkDone() { if (!bugToken.isEmpty()) { bugToken=""; write(); } }
+
     /** "cross=circle,circle=none" -> map; unknown names are dropped, identity entries too. */
     static Map<String,String> parse(String text) {
         Map<String,String> map=new LinkedHashMap<>();
@@ -100,6 +129,7 @@ final class PadBridge {
         if (name==null) return false;
         if (e.getAction()==KeyEvent.ACTION_DOWN) keys.add(name);
         else if (e.getAction()==KeyEvent.ACTION_UP) keys.remove(name);
+        bugTrack();
         // Publish button transitions immediately; the runtime samples at 20 ms intervals.
         write();
         return true;
@@ -189,6 +219,7 @@ final class PadBridge {
     void reset() {
         keyboardHeld.clear(); mouseHeld=0;
         keys.clear(); lx=ly=rx=ry=128; l2=r2=hatX=hatY=0;
+        bugTrack(); // a bug-report hold in progress ends (a pending mark token stays: bugMarkDone)
         virtualKeys.clear(); virtualLx=virtualLy=virtualRx=virtualRy=128;
         virtualL2=virtualR2=0; virtualLeftActive=virtualRightActive=false;
         write();
@@ -215,7 +246,9 @@ final class PadBridge {
         StringBuilder text=new StringBuilder();
         Set<String> all=new LinkedHashSet<>();
         int[] trigger={0,0}; // left and right trigger values from the physical pad, after mapping
-        for (String key:keys) button(all,trigger,key);
+        boolean bugHeld=bugHeld(); // the bug-report hotkey's buttons stay out of the game while both are held
+        for (String key:keys) if (!bugHeld || !(key.equals("touchpad") || key.equals("l3"))) button(all,trigger,key);
+        text.append(bugToken);
         if (hatX<0) button(all,trigger,"left"); if (hatX>0) button(all,trigger,"right");
         if (hatY<0) button(all,trigger,"up"); if (hatY>0) button(all,trigger,"down");
         analog(all,trigger,"l2",l2); analog(all,trigger,"r2",r2);

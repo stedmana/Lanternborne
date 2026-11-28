@@ -546,12 +546,16 @@ static void read_inject(void) {
     for (int i=0;i<4;++i) injected.stick[i]=-1;
     injected.triggers[0]=injected.triggers[1]=-1;
     char token[64];
+    static unsigned bug_area; /* the bug-report hotkey's Atlas block (bugarea=), kept for its bugmark= */
     double camera_right=NAN, camera_down=NAN;
     while (fscanf(f,"%63s",token)==1) {
         if (!strncmp(token,"cam_right=",10)) { camera_right=strtod(token+10,NULL); continue; }
         if (!strncmp(token,"cam_down=",9)) { camera_down=strtod(token+9,NULL); continue; }
         if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* BB_PAD_REPLAY */
         if (!strcmp(token,"bench_go")) bbgpu_bench_go(); /* BB_BENCH_CAM / BB_BENCH_INPUT play: start (no-op when off) */
+        /* The app's bug-report hotkey (BugReport.java): the area first, then the mark (the same mark again does nothing). */
+        if (!strncmp(token,"bugarea=",8)) { bug_area=(unsigned)strtoul(token+8,NULL,16); continue; }
+        if (!strncmp(token,"bugmark=",8)) { bbgpu_bug_mark((unsigned)strtoul(token+8,NULL,10),bug_area); continue; }
         if (!strcmp(token,"touchpad_left") || !strcmp(token,"touchpad_right")) {
             injected.buttons|=BTN_TOUCHPAD;
             injected.touch_side=!strcmp(token,"touchpad_right");
