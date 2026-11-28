@@ -628,9 +628,11 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const char* shadows = Graphics::InstallShadows(no_slot);
     const char* matching = Online::InstallMatching(no_slot);
     const char* sign = Online::SetSignTimeout();
+    const char* lod_range = Graphics::SetModelLodRange();
     std::printf("Lantern fixes: Havok job slots %s, no 12 s respawn minimum %s, render guard %s, fixed steps at the held "
-                "frame rate %s, live SSAO/AA/motion blur switches %s, shadow distance %s, Matching Regions %s, sign timeout %s%s\n",
-                jobs, respawn, guard, steps, effects, shadows, matching, sign,
+                "frame rate %s, live SSAO/AA/motion blur switches %s, shadow distance %s, Matching Regions %s, sign timeout %s, "
+                "model LOD distance %s%s\n",
+                jobs, respawn, guard, steps, effects, shadows, matching, sign, lod_range,
                 no_slot ? " (the libbbaot.so predates these hook sites: rebuild it with a newer Rebuild Tool)" : "");
 }
 } // namespace BbLanternHooks
