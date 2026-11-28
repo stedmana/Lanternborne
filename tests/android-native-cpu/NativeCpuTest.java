@@ -129,7 +129,7 @@ public final class NativeCpuTest {
             check(NativeCpu.checksumProblem(b4, st4.info) != null && NativeCpu.checksumProblem(b4, st4.info).contains("checksum"), "a damaged library is caught by its checksum");
             check(NativeCpu.NEEDED_TEXT.startsWith("Bloodborne runs as native ARM64 code made from your own game files.") && NativeCpu.NEEDED_TEXT.contains("saves are not touched"), "the message text");
             check(NativeCpu.ABI_VERSION == 2, "this app takes ABI 2 (Rebuild Tool 1.2.0)");
-            check("https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest".equals(NativeCpu.DOWNLOAD_URL) && "https://github.com/stedmana/Lanternborne-rebuild-tool#how-to-use-it".equals(NativeCpu.GUIDE_URL), "the two links");
+            check("https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest".equals(NativeCpu.DOWNLOAD_URL) && "https://github.com/stedmana/Lanternborne-rebuild-tool#using-it-with-lanternborne".equals(NativeCpu.GUIDE_URL), "the two links");
         }
 
         // refusals (each leaves the installed pair alone)

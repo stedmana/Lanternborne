@@ -27,7 +27,7 @@ final class NativeCpu {
     /** UPSTREAM source: the Rebuild Tool (Windows/Linux) of ducvd89, whose README has the step-by-step guide. This fork's tools/recomp may differ from its releases. */
     static final String TOOL_URL = "https://github.com/stedmana/Lanternborne-rebuild-tool";
     /** The links of the Native CPU page: the newest tool release to download, and its guide. */
-    static final String DOWNLOAD_URL = TOOL_URL + "/releases/latest", GUIDE_URL = TOOL_URL + "#how-to-use-it";
+    static final String DOWNLOAD_URL = TOOL_URL + "/releases/latest", GUIDE_URL = TOOL_URL + "#using-it-with-lanternborne";
     /** The Rebuild Tool the app ships (assets/recomp) and the ABI version it writes: what "built by a matching tool" means. */
     static final String TOOL_VERSION_TEXT = "1.2.0";
     /** The rebuild dialog's title and the full-screen message's text (the reason leads, see {@link Needed}). */
