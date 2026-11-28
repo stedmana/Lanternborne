@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 # Build the Bloodborne Android app (Java UI + libbbpresent.so, the frame path of the Bionic game process).
 # With BB_RUNTIME_ARCHIVE (build_release_runtime.py) the runtime archive goes inside the APK as an asset.
+# Usage: build_frontend.sh [--repo owner/name]
+#   --repo owner/name   the GitHub repository the app checks for updates and files issues in (ProjectLinks.java).
+#                       Also read from BB_PROJECT_REPO. Without it the app is built "not set up": the update check
+#                       says so and contacts nothing, and Report a problem only saves or shares the zip.
 set -euo pipefail
+repo=${BB_PROJECT_REPO:-}
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --repo) [[ $# -ge 2 ]] || { echo "--repo needs owner/name" >&2; exit 2; }; repo=$2; shift ;;
+        *) echo "unknown option $1 (usage: build_frontend.sh [--repo owner/name])" >&2; exit 2 ;;
+    esac; shift
+done
+[[ -z $repo || $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "--repo must look like owner/name, got: $repo" >&2; exit 2; }
 cd -- "$(dirname -- "$0")/../.."
 sdk=${BB_ANDROID_SDK:-"$PWD/.local-deps/android/sdk"}
 build_tools="$sdk/build-tools/35.0.0"
@@ -110,6 +122,13 @@ ndk_host=linux-x86_64; [[ -d $ndk/toolchains/llvm/prebuilt/$ndk_host ]] || ndk_h
     -Itools/android/present tools/android/frontend/jni/bbpresent/bbpresent.c \
     -landroid -llog -lnativewindow -o "$out/lib/arm64-v8a/libbbpresent.so"
 mapfile -t sources < <(rg --files tools/android/frontend/src -g '*.java')
+# ProjectRepo.java holds the repository (empty = not set up); with a repo, a generated copy replaces it.
+if [[ -n $repo ]]; then
+    mkdir -p "$out/gen"
+    sed "s|static final String VALUE = \"\";|static final String VALUE = \"$repo\";|" tools/android/frontend/src/com/ducvd89/bloodborne/ProjectRepo.java > "$out/gen/ProjectRepo.java"
+    grep -q "VALUE = \"$repo\"" "$out/gen/ProjectRepo.java" || { echo "--repo did not apply to ProjectRepo.java" >&2; exit 1; }
+    mapfile -t sources < <(printf '%s\n' "${sources[@]}" | grep -v '/ProjectRepo\.java$'; echo "$out/gen/ProjectRepo.java")
+fi
 javac --release 8 -classpath "$android_jar:$(IFS=:; echo "${lib_jars[*]}")" -d "$out/classes" "${sources[@]}"
 mapfile -t classes < <(rg --files "$out/classes" -g '*.class')
 "$build_tools/d8" --release --min-api 28 --lib "$android_jar" --output "$out/dex" "${classes[@]}" "${lib_jars[@]}"
@@ -148,7 +167,7 @@ else
     key="$PWD/.local-deps/android/bloodborne-dev.keystore"
     if [[ ! -f $key ]]; then
         keytool -genkeypair -keystore "$key" -storepass android -keypass android \
-            -alias dev -dname 'CN=Bloodborne-Android development build' -keyalg RSA -keysize 2048 -validity 10000
+            -alias dev -dname 'CN=Lanternborne development build' -keyalg RSA -keysize 2048 -validity 10000
     fi
     sign_args=(--ks "$key" --ks-pass pass:android --key-pass pass:android)
 fi

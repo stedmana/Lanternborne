@@ -67,7 +67,7 @@ case $variant in
         suffix=_gen8v37 ;;
     *) echo 'usage: build_turnip.sh [main|gen8|gen8v37]' >&2; exit 2 ;;
 esac
-rootfs=/data/data/com.ducvd89.bloodborne/files/rootfs
+rootfs=/data/data/com.stedmana.lanternborne/files/rootfs
 deps=$PWD/.local-deps/android
 sysroot=$deps/mesa-sysroot
 src=$deps/src/mesa${suffix/_/-}
