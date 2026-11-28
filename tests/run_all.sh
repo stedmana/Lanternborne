@@ -9,10 +9,11 @@
 # Output (binaries, one log per test) goes to $BB_TESTS_OUT (default out/tests).
 # Exit status: 0 when no test failed (a skipped test is not a failure; a known bug is marked expectedFailure in its test).
 #
-# What is NOT here (needs more than a host CPU): the Vulkan renderer tests (tests/test_scene_resolution.cpp, test_taa_shader.cpp,
-# test_camera_motion.cpp, test_translation_memory.cpp, test_motion_shaders.cpp: they link libbbgpu and need a Vulkan device), the
-# runtime tests that link libbbgpu (test_runtime.c, test_sema.c, test_online.c) and the tests that need
-# the game or the Rebuild Tool. tests/run_device_tests.sh (run-device-tests.sh at the root) builds those with the NDK and runs them on the phone.
+# What is NOT here (needs a GPU, the phone or the game): the Vulkan renderer tests (tests/test_scene_resolution.cpp, test_taa_shader.cpp,
+# test_camera_motion.cpp, test_translation_memory.cpp, test_motion_shaders.cpp link libbbgpu and want a Vulkan device), test_online.c
+# (the online module), test_guest_cpu.c (arm64 only) and everything that needs the game's files or the Rebuild Tool. run-device-tests.sh at
+# the project root builds the renderer tests with the NDK and runs them on the phone. test_runtime.c, test_sema.c and the bb-probe of
+# tests/test_probe.py are built here against stubs of the GPU library's bbgpu_* entry points (the x86 host runs the guest code itself).
 set -uo pipefail
 cd -- "$(dirname -- "$0")/.."
 ROOT=$PWD
@@ -70,28 +71,65 @@ t_content() {
 reg atlas           "Hunter's Atlas publisher: position, menu, event flags, game status (src/runtime_atlas.c)"
 t_atlas() { "$CC" "${CFLAGS[@]}" -Isrc tests/test_atlas.c -o "$(bin atlas)" && "$(bin atlas)"; }
 
-reg pad             "gamepad: pad file ABI, touchpad, controller mapping, keyboard/mouse bindings, camera, focus (src/runtime_pad.c; host SDL3 built once, dummy video + virtual joystick)"
-t_pad() {
+# Host SDL3 (static, dummy video driver + virtual joystick), built once from the deps sources into ~/bbtests/.cache/sdl3 and shared by
+# all worktrees; BB_HOST_SDL3=<prefix> or a system sdl3 (pkg-config) is used when there is one. Sets SDL_INC / SDL_LIB; returns 1 when there is none.
+SDL_INC=() SDL_LIB=()
+host_sdl3() {
     local prefix=${BB_HOST_SDL3:-}
+    SDL_INC=() SDL_LIB=()
     if [[ -z $prefix ]]; then
-        if pkg-config --exists sdl3 2>/dev/null; then prefix=system
-        else
-            prefix=$HOME/bbtests/.cache/sdl3/prefix
-            if [[ ! -f $prefix/lib/libSDL3.a ]]; then
-                local src; src=$(ls -d "$HOME"/bbdeps/local-deps/android/bionic-src/SDL3-* 2>/dev/null | tail -n1)
-                [[ -n $src && -x $(command -v cmake) && -x $(command -v ninja) ]] || { skip "no host SDL3 (set BB_HOST_SDL3, or build-check --setup's SDL3 source + cmake/ninja)"; return; }
-                local b=$HOME/bbtests/.cache/sdl3/build; mkdir -p "$b"
-                cmake -S "$src" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DSDL_SHARED=OFF -DSDL_STATIC=ON                     -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF                     -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF -DSDL_RENDER=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_ALSA=OFF -DSDL_JACK=OFF                     -DSDL_SNDIO=OFF -DSDL_LIBUDEV=OFF -DSDL_DBUS=OFF -DSDL_IBUS=OFF -DSDL_HIDAPI=ON -DSDL_HIDAPI_LIBUSB=OFF -DSDL_VIRTUAL_JOYSTICK=ON &&
-                    ninja -C "$b" && ninja -C "$b" install || return 1
-            fi
+        if pkg-config --exists sdl3 2>/dev/null; then
+            read -r -a SDL_INC <<<"$(pkg-config --cflags sdl3)"; read -r -a SDL_LIB <<<"$(pkg-config --libs sdl3)"; return 0
+        fi
+        prefix=$HOME/bbtests/.cache/sdl3/prefix
+        if [[ ! -f $prefix/lib/libSDL3.a ]]; then
+            local src; src=$(ls -d "$HOME"/bbdeps/local-deps/android/bionic-src/SDL3-* 2>/dev/null | tail -n1)
+            [[ -n $src && -x $(command -v cmake) && -x $(command -v ninja) ]] || return 1
+            local b=$HOME/bbtests/.cache/sdl3/build; mkdir -p "$b"
+            cmake -S "$src" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DSDL_SHARED=OFF -DSDL_STATIC=ON                 -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF                 -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF -DSDL_RENDER=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_ALSA=OFF -DSDL_JACK=OFF                 -DSDL_SNDIO=OFF -DSDL_LIBUDEV=OFF -DSDL_DBUS=OFF -DSDL_IBUS=OFF -DSDL_HIDAPI=ON -DSDL_HIDAPI_LIBUSB=OFF -DSDL_VIRTUAL_JOYSTICK=ON &&
+                ninja -C "$b" && ninja -C "$b" install || return 1
         fi
     fi
-    local inc=() lib=()
-    if [[ $prefix == system ]]; then read -r -a inc <<<"$(pkg-config --cflags sdl3)"; read -r -a lib <<<"$(pkg-config --libs sdl3)"
-    else inc=(-I"$prefix/include"); lib=("$prefix/lib/libSDL3.a" -ldl); fi
-    "$CC" "${CFLAGS[@]}" "${inc[@]}" -I. -Isrc tests/test_pad.c "${lib[@]}" -lm -o "$(bin pad)" && SDL_VIDEODRIVER=dummy timeout 120 "$(bin pad)"
+    SDL_INC=(-I"$prefix/include"); SDL_LIB=("$prefix/lib/libSDL3.a" -ldl)
 }
 
+reg pad             "gamepad: pad file ABI, touchpad, controller mapping, keyboard/mouse bindings, camera, focus (src/runtime_pad.c; host SDL3)"
+t_pad() {
+    host_sdl3 || { skip "no host SDL3 (set BB_HOST_SDL3, or have build-check --setup's SDL3 source + cmake/ninja)"; return; }
+    "$CC" "${CFLAGS[@]}" "${SDL_INC[@]}" -I. -Isrc tests/test_pad.c "${SDL_LIB[@]}" -lm -o "$(bin pad)" && SDL_VIDEODRIVER=dummy timeout 120 "$(bin pad)"
+}
+
+# The whole runtime (src/runtime*.c, the x86 host runs the guest itself) with the GPU library's bbgpu_* entry points stubbed (return 0): enough
+# for test_runtime.c and test_sema.c, which build.sh --test links against the real libbbgpu. The binaries also go to out/ where
+# tests/test_runtime.py and test_sema.py (Python wrappers) look for them.
+RT_DIR=$OUT/runtime-host RT_READY=0
+runtime_host_objs() {
+    (( RT_READY )) && return 0
+    host_sdl3 || { SKIP_REASON="no host SDL3"; return 1; }
+    [[ -f third_party/LibAtrac9/C/src/libatrac9.h ]] || {
+        local a; a=$(ls -d "$HOME"/bbbuild/*/third_party/LibAtrac9 2>/dev/null | head -n1)
+        [[ -n $a ]] && mkdir -p third_party && ln -sfn "$a" third_party/LibAtrac9
+    }
+    [[ -f third_party/LibAtrac9/C/src/libatrac9.h ]] || { SKIP_REASON="no LibAtrac9 sources (the submodule; build-check checks it out in ~/bbbuild)"; return 1; }
+    rm -rf "$RT_DIR"; mkdir -p "$RT_DIR"
+    local s pids=() rc=0
+    for s in src/runtime*.c third_party/LibAtrac9/C/src/*.c; do
+        "$CC" -std=c11 -O2 -g -w -pthread "${SDL_INC[@]}" -I. -Isrc -c "$s" -o "$RT_DIR/$(basename "${s%.c}").o" & pids+=($!)
+    done
+    for s in "${pids[@]}"; do wait "$s" || rc=1; done
+    (( rc == 0 )) || return 1
+    # every bbgpu_/bbnet symbol the runtime imports and nothing here defines: a stub returning 0
+    nm -u "$RT_DIR"/*.o | awk '{print $2}' | sort -u > "$RT_DIR/undef.txt"
+    nm --defined-only "$RT_DIR"/*.o | awk '$2 ~ /[TDBR]/ {print $3}' | sort -u > "$RT_DIR/def.txt"
+    { echo 'long bbgpu_stub_marker;'; comm -23 "$RT_DIR/undef.txt" "$RT_DIR/def.txt" | grep -E '^(bbgpu_|bbnet)' | sed 's/.*/long &() { return 0; }/'; } > "$RT_DIR/stubs.c"
+    "$CC" -O1 -c "$RT_DIR/stubs.c" -o "$RT_DIR/zz_stubs.o" || return 1
+    RT_READY=1
+}
+runtime_host_test() { # name source
+    runtime_host_objs || { (( $? )) && [[ -n $SKIP_REASON ]] && return 77; return 1; }
+    "$CC" -std=c11 -O2 -g -w -pthread -I. -Isrc -c "tests/test_$1.c" -o "$RT_DIR/test_$1.t" 2>&1 &&
+        "$CC" -pthread -rdynamic "$RT_DIR"/*.o "$RT_DIR/test_$1.t" "${SDL_LIB[@]}" -lm -o "$(bin $1-test)" || return 1
+}
 reg net_threads     "host threads of the online module (src/runtime_thread.c)"
 t_net_threads() { "$CC" "${CFLAGS[@]}" -I. -Isrc tests/test_net_threads.c src/runtime_thread.c src/runtime_cpu.c -o "$(bin net_threads)" && "$(bin net_threads)"; }
 
@@ -236,6 +274,21 @@ t_lt_pipeline_compile() {
 reg thd_resend         "Lantern: The Hunter's Dream requests go out once, no resend (gpu/bbnet20/thd/thd_session.cpp)"
 t_thd_resend() { lt_run thd_resend tests/test_thd_resend.cpp ""; }
 
+reg runtime         "the runtime: traps, callbacks, guard ABI, mutexes, direct memory, resolver (src/runtime*.c on the x86 host, GPU entry points stubbed)"
+t_runtime() { runtime_host_test runtime && cp -f "$(bin runtime-test)" out/runtime-test && timeout 300 "$(bin runtime-test)"; rc=$?; (( rc == 77 )) && return 77; return "$rc"; }
+reg sema            "guest semaphores through the runtime's exports (test_sema.c on the x86 host)"
+t_sema() { runtime_host_test sema && cp -f "$(bin sema-test)" out/sema-test && timeout 300 "$(bin sema-test)"; rc=$?; (( rc == 77 )) && return 77; return "$rc"; }
+
+reg probe_host      "the native loader (src/probe.c bb-probe, GPU entry points stubbed) for tests/test_probe.py: synthetic x86-64 images, relocations, boundaries"
+t_probe_host() {
+    runtime_host_objs || { [[ -n $SKIP_REASON ]] && return 77; return 1; }
+    "$CC" -std=c11 -O2 -g -w -pthread -no-pie "${SDL_INC[@]}" -I. -Isrc -c src/probe.c -o "$RT_DIR/probe.po" || return 1
+    # what probe.c needs on top of the runtime: more GPU entry points and the Vulkan smoke test
+    { nm -u "$RT_DIR/probe.po" | awk '{print $2}' | sort -u | comm -23 - "$RT_DIR/def.txt" | grep -E '^(bbgpu_|bbnet|vulkan)' |
+        comm -23 - <(nm --defined-only "$RT_DIR/zz_stubs.o" | awk '{print $3}' | sort -u) | sed 's/.*/long &() { return 0; }/'; echo 'long probe_stub_marker;'; } > "$RT_DIR/probe_stubs.c"
+    "$CC" -O1 -c "$RT_DIR/probe_stubs.c" -o "$RT_DIR/probe_stubs.po" || return 1
+    "$CC" -pthread -no-pie -rdynamic "$RT_DIR"/*.o "$RT_DIR/probe.po" "$RT_DIR/probe_stubs.po" "${SDL_LIB[@]}" -lm -o out/bb-probe
+}
 reg prepare_host    "bb-prepare (the phone's native game preparation, tools/android/prepare) built for the host; test_prepare_native.py (Python) then compares it with prepare_game.py"
 t_prepare_host() {
     # GCC 11 -Werror=format-truncation fires in pyish.cpp (a 96-byte buffer, 78..97 bytes only for a 19-digit position): the
