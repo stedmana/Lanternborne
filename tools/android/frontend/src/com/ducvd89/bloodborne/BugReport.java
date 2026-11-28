@@ -116,8 +116,11 @@ final class BugReport {
                 extras.add(new LogReport.Extra("bug.txt",note.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
                 LogReport.Result r=LogReport.build(host.activity(),host.base(),host.facts(),host.downloads(),
                     "Bloodborne-bug-",extras,note.toString());
+                // Without storage access the zip stays in the app's own folder (files/reports, the latest one only); a
+                // debuggable build gives it to adb: adb exec-out run-as <package> cat files/reports/<name> > <name>
                 message=r.saved!=null ? "Bug report saved: Download/"+r.saved.getName()
-                    : "Bug report saved in the app (Menu → Report a problem shares it); not in Download: "+r.saveProblem;
+                    : "Bug report saved in the app only, not in Download (no storage access): files/reports/"+r.zip.getName()
+                      +". Allow storage access for Download.";
             } catch (Exception ex) {
                 android.util.Log.e("Bloodborne","bug report: "+ex);
                 message="Bug report failed: "+ex.getMessage();

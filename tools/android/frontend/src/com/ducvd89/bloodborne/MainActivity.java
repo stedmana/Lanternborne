@@ -428,6 +428,14 @@ public final class MainActivity extends Activity {
         section("App");
         updateItem=menuItem("ic_refresh","Check for updates","Version "+updater.version(),() -> updater.check());
         menuItem("ic_bug_report","Report a problem","Save logs for a GitHub issue",() -> { closeDrawer(); report.show(); });
+        // The bug-report hotkey's menu entry (the in-game ImGui menu cannot be opened on Android): closing the drawer resumes
+        // the game, which then answers the mark (screenshot, frame times); without a running game, Report a problem is the way.
+        menuItem("ic_bug_report","Save a bug report","Screenshot, frame times and logs of this moment (in game: Touchpad + L3)",() -> {
+            closeDrawer();
+            if (game==null) { toast("Start the game first (Report a problem saves the logs without it)"); return; }
+            if ("0".equals(setting("bug_hotkey"))) { toast("The bug report hotkey is off (Graphics settings → Advanced)"); return; }
+            bugReport.hotkey();
+        });
         menuItem("ic_tune","Debug options","Performance switches for testing",() -> {
             closeDrawer();
             new DebugDialog(this,new SettingsDialog(this,new File(BASE,"bbport.ini"),this::restartGame),this::restartGame).show();
