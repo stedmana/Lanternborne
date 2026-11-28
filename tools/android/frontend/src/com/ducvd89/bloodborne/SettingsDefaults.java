@@ -136,16 +136,49 @@ final class SettingsDefaults {
         write(marker,mark);
     }
 
+    /** Object motion is on by default (the Thor defaults had object_motion=0, and without object motion vectors the
+     *  upscaler draws moving characters see-through; analysis/progress/upscaler.md). Once, every bbport.ini from before it
+     *  gets object_motion=1, even where the player had turned it off; the player may turn it off again afterwards (the
+     *  menu; it applies at the next start). A file without the key is left alone: the game's default is on. The marker
+     *  holds 1 and is written whether or not anything changed (no bbport.ini yet, or already 1), so this runs exactly once;
+     *  it is written last (a crash before it repeats the step). */
+    private static final String OBJECT_MOTION_MARKER="object_motion_default";
+    static void switchOnObjectMotion(File base) throws IOException {
+        File marker=new File(base,OBJECT_MOTION_MARKER), ini=new File(base,"bbport.ini");
+        if (revision(marker)>=1) return;
+        if (ini.isFile()) {
+            List<String> out=new ArrayList<>();
+            boolean changed=false;
+            for (String line:lines(ini)) {
+                if ("object_motion".equals(keyOf(line))) { // the last line of a key wins: every one is set
+                    String fixed="object_motion=1";
+                    if (!fixed.equals(line.trim())) changed=true;
+                    out.add(fixed);
+                    continue;
+                }
+                out.add(line);
+            }
+            if (changed) {
+                write(ini,out);
+                android.util.Log.i("Bloodborne","object motion on by default (object_motion set to 1)");
+            }
+        }
+        List<String> mark=new ArrayList<>(); mark.add("1");
+        write(marker,mark);
+    }
+
     /** Applies the defaults in base (the bbport directory) when this revision has not been yet. Does
      *  nothing, and writes no marker, while the defaults file is missing. Throws when the files cannot
      *  be written; the marker is last, so the next start tries again. */
     static void apply(File base) throws IOException {
         // A hard reset can leave files of NUL bytes (written, never synced): settings and markers of that kind
         // are taken as missing, so the defaults apply as on a first install.
-        for (String name:new String[]{"bbport.ini",MARKER,FAULT_MARKER,GSR2_MARKER,SKIP_MARKER}) SafeWrite.repair(new File(base,name));
+        for (String name:new String[]{"bbport.ini",MARKER,FAULT_MARKER,GSR2_MARKER,SKIP_MARKER,OBJECT_MOTION_MARKER})
+            SafeWrite.repair(new File(base,name));
         resetFaultSwitches(base);
         switchToGsr2(base);
         switchOffSkipNetworkChoice(base);
+        switchOnObjectMotion(base);
         File marker=new File(base,MARKER), ini=new File(base,"bbport.ini"), defaults=new File(base,"bbport.default.ini");
         if (revision(marker)>=REVISION || !defaults.isFile()) return;
         List<String> wantedLines=lines(defaults);
