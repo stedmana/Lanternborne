@@ -49,18 +49,17 @@ code paths, plus our own measurements-driven changes.
 ## Native code (required)
 
 > **Lanternborne and the Rebuild Tool.** Several Lantern fixes need extra hook points in the native code. They come from
-> this fork's variant catalog, [Lanternborne-rebuild-tool](https://github.com/stedmana/Lanternborne-rebuild-tool) (the `tools/recomp` submodule). The build on the
-> phone uses it already. On a PC, use the upstream Rebuild Tool below with our catalog: download
-> `bb-recomp-variants-1.3.0-lantern.1.zip` from [its releases](https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest), unzip it and add
-> `--variants <the unzipped variants folder>` to the command line. A library built with the upstream catalog still works:
-> each fix that is missing its hook point logs one line and keeps the game's own behaviour, and the app offers a rebuild.
-> Do not turn on *Messenger skins*, *All languages* or *Old Hunters edition* with such a library.
+> this fork's variant catalog, [Lanternborne-rebuild-tool](https://github.com/stedmana/Lanternborne-rebuild-tool) (the `tools/recomp` submodule).
+> The build on the phone uses it already, and that repository's [releases](https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest) have Windows and Linux PC packages with it.
+> A library built with upstream's catalog still works: each fix that is missing its hook point logs one line and keeps the
+> game's own behaviour, and the app offers a rebuild. Do not turn on *Messenger skins*, *All languages* or *Old Hunters edition*
+> with such a library.
 
 The game's x86-64 code is translated to ARM64 ahead of time, once, into a file `libbbaot.so` (with `libbbaot.json`, which says which game build and which tool it came from). The app has no x86 emulator, so **the game does not start without it**. The translation is made from the game's own program, so it belongs to the game's copyright holders: **it cannot be downloaded from here or anywhere else, and you have to build it from your own game.** Nothing is uploaded; everything runs on your device or your PC. **Never share the files it writes.**
 
 ### On the phone (default)
 
-Menu → **Native CPU** → **Rebuild on this phone**, or the **Build on this phone** choice of the **Native code needed** dialog. The app runs the same compiler as the PC tool (Rebuild Tool 1.2.1, built into the app; it writes the same code as the PC tool 1.2.0) on the game image it already made, and writes the same `libbbaot.so` a PC would.
+Menu → **Native CPU** → **Rebuild on this phone**, or the **Build on this phone** choice of the **Native code needed** dialog. The app runs the same compiler as the PC tool (Rebuild Tool 1.3.0 with Lanternborne's catalog, `1.3.0-lantern.1`, built into the app; it writes the same code as the PC tool of the same version) on the game image it already made, and writes the same `libbbaot.so` a PC would.
 
 | | |
 |---|---|
@@ -77,14 +76,14 @@ When it is done the app checks the result (game build, ABI version, checksum), i
 
 ### On a PC
 
-The Rebuild Tool 1.2.0 for Windows, Linux and macOS (Apple Silicon) makes the same files from the PKG files or from an extracted game. It is the way to go if the phone is too slow, too hot, or short of memory. The **Build on a PC** choice of the dialog opens the tool's page in your browser; the tool's own [README](https://github.com/ducvd89/Bloodborne-android-rebuild-tool#readme) has the full guide with every message.
+The Rebuild Tool for Windows and Linux makes the same files from the PKG files or from an extracted game. It is the way to go if the phone is too slow, too hot, or short of memory. The full guide, with every message, is [Using it with Lanternborne](https://github.com/stedmana/Lanternborne-rebuild-tool#using-it-with-lanternborne) in the tool's repository.
 
-1. Download **Rebuild Tool 1.2.0** from the [Rebuild Tool releases](https://github.com/ducvd89/Bloodborne-android-rebuild-tool/releases/latest). Windows (10 1903 or newer, or 11): `bb-recomp-windows-x86_64.zip`, unzip it and run `bb-recomp.exe` (if SmartScreen warns, **More info**, then **Run anyway**: the tool is not signed). Linux (glibc 2.35 or newer): `Bloodborne-Android-Rebuild-Tool-x86_64.AppImage`, `chmod +x` it and run it. Mac with Apple Silicon (M1 or newer, macOS 14.4 or newer): `bb-recomp-macos-arm64.zip`, unzip it and move **Bloodborne Android Rebuild Tool** to Applications; the first time, right-click it, then **Open** (the app is not notarized). On Windows and Linux it needs a processor with AVX2; everywhere 8 GB of free RAM and about 3 GB of disk (plus the PKG size when you start from PKGs). It is free: if you paid for it, you were scammed.
+1. Download it from the [Lanternborne-rebuild-tool releases](https://github.com/stedmana/Lanternborne-rebuild-tool/releases/latest): **Windows** (10 1903 or newer, or 11): `bb-recomp-windows-x86_64-lantern.zip`, unzip it and run `bb-recomp.exe` (if SmartScreen warns, **More info**, then **Run anyway**: the tool is not signed). **Linux** (glibc 2.35 or newer): `Bloodborne-Android-Rebuild-Tool-x86_64-lantern.AppImage`, `chmod +x` it and run it. **Mac** (Apple Silicon, untested): upstream's macOS build plus `--variants` with `bb-recomp-variants-1.3.0-lantern.1.zip` unzipped (see the guide). Windows and Linux need a processor with AVX2; everywhere 8 GB of free RAM and about 3 GB of disk (plus the PKG size when you start from PKGs). The tool is free.
 2. Choose your source: **From PKG files** (the folder with the base game PKG and the 1.09 update PKG; the tool writes the whole game folder with `aot/` inside), or **From an extracted game** (the folder with `eboot.bin`; the tool writes only `aot/`). Choose an empty output folder and press **Build**. It takes a few minutes (a PKG source adds a damage check and unpacking).
 3. Copy the result to the phone with a cable, a card reader or `adb push`: the whole game folder, or only the `aot` folder next to `eboot.bin`.
 4. In the app: Menu → **Game folder** → choose the folder with `eboot.bin` and `aot`. Or, with the **Native code needed** dialog open, copy the `aot` folder in and press **Check again**. The app checks it (game build, ABI version, checksum) and imports it by itself. **Native CPU** in the menu can also import `libbbaot.so` and `libbbaot.json` by hand.
 
-The same program runs without a window: `bb-recomp --pkgs <PKG folder> --out <folder>` or `bb-recomp --game <game folder or its eboot.bin> --out <folder>` (on macOS the program is `Bloodborne Android Rebuild Tool.app/Contents/MacOS/bb-recomp`).
+The same program runs without a window: `bb-recomp --pkgs <PKG folder> --out <folder>` or `bb-recomp --game <game folder or its eboot.bin> --out <folder>`. To check the result has Lanternborne's catalog: `aot/libbbaot.json` says `"catalog_hash": "6302e7d65402dd96"`.
 
 ### When you have to build it again
 
@@ -102,7 +101,7 @@ A new phone does not need a new build when the ABI version is the same: copy the
 - **A PKG is reported damaged or incomplete** (PC tool): that file was not copied or downloaded completely. Get that one file again and rebuild; nothing was unpacked.
 - **"This does not look like a Bloodborne game folder"** (PC tool, source B): choose the folder that directly holds `eboot.bin`, `sce_module` and `sce_sys`.
 - **"This game is not supported":** the game is not 1.09, the update is not merged in, or the `eboot.bin` is a patched one. Use the original 1.09 files.
-- **The app says the library is "not for this game" or has "another ABI version":** build again (on the phone, or on a PC with Rebuild Tool 1.2.0) from the game files you play.
+- **The app says the library is "not for this game" or has "another ABI version":** build again (on the phone, or on a PC with the Rebuild Tool from Lanternborne-rebuild-tool) from the game files you play.
 - **The game stops with "the game stopped itself after an internal error (panic)":** no native code is missing: the game's own error check fired (the message after it is the game's text). Report it with the log.
 - **Out of memory, or the PC freezes while building on a PC:** close other programs, or use the command line with `--jobs 4 --mem-fraction 0.4`.
 
