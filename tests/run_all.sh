@@ -360,6 +360,14 @@ t_java_links() {
     BB_TEST_OUT=$OUT/java-links bash tests/android-links/run.sh
 }
 
+reg java_update     "app Java: UpdateCatalog (which GitHub release the update check offers: tag android-<n>, Bloodborne-<n>.apk, no drafts/pre-releases/foreign assets)"
+t_java_update() {
+    command -v javac >/dev/null || { skip "no JDK"; return; }
+    BB_TEST_OUT=$OUT/java-update bash tests/android-update/run.sh; rc=$?
+    (( rc == 77 )) && { skip "no org.json jar (offline)"; return; }
+    return "$rc"
+}
+
 # ---- driver ----
 if (( list )); then
     for n in "${TESTS[@]}"; do printf '%-20s %s\n' "$n" "${DESC[$n]}"; done
