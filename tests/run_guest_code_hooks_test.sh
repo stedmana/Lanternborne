@@ -24,6 +24,9 @@ else
              -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD)
     libs=(out/host/zydis/libZydis.a out/host/zydis/zycore/libZycore.a)
 fi
-run clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -I src -I gpu/shim "${include[@]}" \
+# clang++ when it finds a C++ library (WSL's clang 14 picks a gcc 12 without libstdc++ headers), else g++.
+cxx=${HOOKS_CXX:-clang++}
+echo '#include <array>' | "$cxx" -x c++ -std=c++20 -fsyntax-only - 2>/dev/null || cxx=g++
+run "$cxx" -std=c++20 -O1 -g -Wall -Wextra -Werror -I src -I gpu/shim "${include[@]}" \
     tests/test_guest_code_hooks.cpp gpu/shim/bbport_guest_code_hooks.cpp "${libs[@]}" -o "$out/test"
 "$out/test"

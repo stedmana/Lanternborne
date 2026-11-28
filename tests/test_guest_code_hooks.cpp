@@ -3,7 +3,7 @@
 // of small fake "game" functions and RUN, so the context it builds (every register, flags, MXCSR,
 // YMM), what a hook's changes do, the displaced instructions, the skip flag, the refusals and the
 // invalidation calls are all checked. (x86-64 hosts only: the Android build has no trampolines, its hooks are native slots.)
-//   clang++ -std=c++20 -O1 -g -I src -I gpu/shim tests/test_guest_code_hooks.cpp \
+//   clang++ -std=c++20 -O1 -g -I src -I gpu/shim tests/test_guest_code_hooks.cpp
 //       gpu/shim/bbport_guest_code_hooks.cpp -lZydis -lZycore -o out/guest-code-hooks-test
 #undef NDEBUG
 #include <array>
