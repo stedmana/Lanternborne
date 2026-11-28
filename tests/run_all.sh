@@ -205,6 +205,40 @@ t_settings() { "$CXX" "${CXXFLAGS[@]}" -UNDEBUG -I. -Igpu/shim tests/test_settin
 reg upscaler_support "saved FSR 4 choices are safe before the first frame; FSR 3.1 fallback"
 t_upscaler_support() { "$CXX" -std=c++20 -O1 -g -UNDEBUG -Igpu/shim tests/test_upscaler_support.cpp gpu/shim/bbport_settings.cpp -o "$(bin upscaler_support)" && "$(bin upscaler_support)"; }
 
+reg syntax          "every shell script parses (bash -n), every Python file compiles, every XML/JSON file of the repo is well-formed"
+t_syntax() {
+    local f bad=0 n=0
+    while IFS= read -r f; do
+        n=$((n+1)); bash -n "$f" 2>"$LOGS/syntax.err" || { echo "bash -n: $f"; cat "$LOGS/syntax.err"; bad=1; }
+    done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './out/*' -not -path './.local-deps/*')
+    echo "$n shell scripts"
+    python3 - <<'PY' || bad=1
+import ast, json, subprocess, sys
+import xml.etree.ElementTree as ET
+try:
+    files = subprocess.run(['git', 'ls-files'], capture_output=True, text=True, check=True).stdout.splitlines()
+except Exception:
+    import pathlib
+    files = [str(p) for p in pathlib.Path('.').rglob('*') if p.is_file() and not str(p).startswith(('out', '.local-deps', 'third_party', 'gpu/third_party'))]
+bad = 0
+counts = {'py': 0, 'xml': 0, 'json': 0}
+for f in files:
+    if not f or f.startswith(('gpu/third_party/', 'third_party/', 'tools/recomp/')):
+        continue
+    try:
+        if f.endswith('.py'):
+            ast.parse(open(f, encoding='utf-8').read(), f); counts['py'] += 1
+        elif f.endswith('.xml'):
+            ET.parse(f); counts['xml'] += 1
+        elif f.endswith('.json') and 'recomp-manifest' not in f:  # (a text format with a .json name)
+            json.load(open(f, encoding='utf-8')); counts['json'] += 1
+    except Exception as e:
+        print('%s: %s' % (f, e)); bad = 1
+print('%(py)d python, %(xml)d xml, %(json)d json files' % counts)
+sys.exit(bad)
+PY
+    return $bad
+}
 reg switches        "BB_* switch registry: code, launch script, app and tools/switches.tsv agree (tools/check_switches.py)"
 t_switches() { python3 tools/check_switches.py; }
 
