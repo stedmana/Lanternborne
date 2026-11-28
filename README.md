@@ -129,7 +129,21 @@ Swipe in from the left edge or press Back.
 - **Graphics**: aspect ratio, resolution, upscaler, FPS limit, effects; **Bloodframe**; GPU driver.
 - **Controls**: on-screen controller and its layout (also moves and resizes the mini map), **Remap buttons** for gamepads, controller vibration on/off. Drag outside the buttons to turn the camera.
 - **Storage**: game folder, back up and restore saves.
-- **App**: Report a problem, Check for updates, Debug options (turn off unified memory if you see new glitches or crashes).
+- **App**: Report a problem, Save a bug report, Check for updates, Debug options (turn off unified memory if you see new glitches or crashes).
+
+### Bug report hotkey
+
+In game, hold **Touchpad (Select) + L3** for one second (or Menu → **Save a bug report**). The app saves
+`Bloodborne-bug-<date>-<time>.zip`: a screenshot of that moment, the frame times of the last minute, a `BUG MARK` line in
+the game log, and what **Report a problem** collects (logs, settings, device; never saves or game files). Both buttons
+are kept from the game while held. Turn it off in Graphics settings → **Advanced** → *Bug report hotkey*.
+
+Where the zip goes: **Download** (`/sdcard/Download/`) when the app has storage access (it asks when the game starts).
+Without it the zip stays in the app's own folder, `/data/data/com.ducvd89.bloodborne/files/reports/` (the latest report
+only). Allow storage access to get it in Download; a debuggable build (the `.lanterntest` test package) can also be read
+with adb:
+
+    adb exec-out run-as com.ducvd89.bloodborne.lanterntest cat files/reports/Bloodborne-bug-<date>-<time>.zip > bug.zip
 
 ## About the native code
 
