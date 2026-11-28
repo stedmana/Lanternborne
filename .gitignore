@@ -42,3 +42,8 @@ patches.json
 *.wcp
 *.keystore
 *.jks
+# tools/dev: outputs, run folders and anything made from the game (the committed routes and reference saves are the exceptions)
+/tools/dev/out/
+/tools/dev/**/runs/
+/tools/dev/**/userstate-*/
+/tools/dev/**/sets/
