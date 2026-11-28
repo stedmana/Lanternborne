@@ -204,6 +204,13 @@ t_lt_crash_markers() {
         BB_GPU_USER_DIR=$OUT/crash-markers-user XDG_DATA_HOME=$OUT/xdg timeout 300 "$(bin lt_crash_markers-$mode)" || return 1
     done
 }
+reg lt_pipeline_compile "Lantern: pipeline compile queue and the draw pipe's drain (renderer_vulkan/pipeline_compile_queue.h, vk_draw_pipe.h)"
+t_lt_pipeline_compile() {
+    # vk_draw_pipe.h pulls in the writetrack header (xxhash) and fmt/boost/magic_enum: headers from the deps tree build-check --setup made.
+    local d=${BB_DEPS_PREFIX:-$HOME/bbdeps/local-deps/android/bionic-prefix} r=${BB_DEPS_ROOT_USR:-$HOME/bbdeps/local-deps/root/usr}
+    [[ -f $d/include/xxhash.h && -d $r/include/boost ]] || { skip "no xxhash/boost headers (build-check --setup's deps)"; return; }
+    "$CXX" -std=c++20 -O1 -Wall -Wextra -pthread -I. -Igpu/shim -Igpu/shadps4 -Igpu/third_party/gcn/include -I"$d/include" -I"$r/include" -DFMT_HEADER_ONLY         tests/test_pipeline_compile.cpp -o "$(bin lt_pipeline_compile)" && timeout 300 "$(bin lt_pipeline_compile)"
+}
 reg thd_resend         "Lantern: The Hunter's Dream requests go out once, no resend (gpu/bbnet20/thd/thd_session.cpp)"
 t_thd_resend() { lt_run thd_resend tests/test_thd_resend.cpp ""; }
 
