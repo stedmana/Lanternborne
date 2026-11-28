@@ -10,7 +10,7 @@
 #        BB_GAME_DIR (the chosen game folder), BB_APP0_DIR (the folder to run from: the game with mods),
 #        BB_ANDROID_INPUT=1
 set -eu
-files=${FXD_FILES:-/data/data/com.ducvd89.bloodborne/files}
+files=${FXD_FILES:-/data/data/com.stedmana.lanternborne/files}
 base="$files/bbport"
 bionic="$base/bionic"
 export FXD_FILES="$files"

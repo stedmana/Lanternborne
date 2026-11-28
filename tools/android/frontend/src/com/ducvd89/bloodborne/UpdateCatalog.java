@@ -17,9 +17,9 @@ import org.json.JSONObject;
  *  find either). Only an APK of the repository's own releases is offered: Bloodborne-<version>.apk, from
  *  a release that is neither a draft nor a pre-release. */
 final class UpdateCatalog {
-    private static final String API="https://api.github.com/repos/ducvd89/Bloodborne-Android/releases?per_page=50";
-    /** Only assets of this repository's releases are downloaded, whatever the list says. */
-    static final String DOWNLOADS="https://github.com/ducvd89/Bloodborne-Android/releases/download/";
+    /** The repository is this project's own ({@link ProjectLinks}); with none set, nothing is contacted (the caller
+     *  checks {@link ProjectLinks#configured()} first). Only assets of its releases are downloaded, whatever the list says. */
+    static String downloads() { return ProjectLinks.downloads(); }
     private static final Pattern TAG=Pattern.compile("android-(\\d{1,9}(?:\\.\\d{1,9})*)");
     private static final Pattern VERSION=Pattern.compile("^\\d{1,9}(?:\\.\\d{1,9})*");
     private static final int NOTES=4000;
@@ -57,7 +57,9 @@ final class UpdateCatalog {
     }
 
     /** The highest release in a GitHub releases answer, or null when it has none. */
-    static Release parse(String json) throws JSONException {
+    static Release parse(String json) throws JSONException { return parse(json,downloads()); }
+    static Release parse(String json,String downloads) throws JSONException {
+        if (downloads.isEmpty()) return null;
         JSONArray releases=new JSONArray(json);
         Release best=null;
         for (int i=0;i<releases.length();++i) {
@@ -74,7 +76,7 @@ final class UpdateCatalog {
                 JSONObject asset=assets.optJSONObject(j);
                 if (asset==null) continue;
                 String file=text(asset,"name"), address=text(asset,"browser_download_url");
-                if (!address.startsWith(DOWNLOADS) || (!asset.isNull("state") && !"uploaded".equals(text(asset,"state")))) continue;
+                if (!address.startsWith(downloads) || (!asset.isNull("state") && !"uploaded".equals(text(asset,"state")))) continue;
                 if (file.equals(name) && asset.optLong("size")>0) {
                     url=address; size=asset.optLong("size"); digest=text(asset,"digest");
                 } else if (file.equals(name+".sha256")) shaUrl=address;
@@ -96,7 +98,8 @@ final class UpdateCatalog {
     /** Asks GitHub for the newest release (null: none published). Blocks: not for the UI thread. An
      *  IOException's message says what to tell the player. */
     static Release latest() throws IOException {
-        HttpURLConnection c=open(API);
+        if (!ProjectLinks.configured()) throw new IOException("Update checks aren't set up for this build yet");
+        HttpURLConnection c=open(ProjectLinks.releasesApi());
         try {
             c.setRequestProperty("Accept","application/vnd.github+json");
             int code=c.getResponseCode();
@@ -111,7 +114,7 @@ final class UpdateCatalog {
     /** The SHA-256 in the release's Bloodborne-<version>.apk.sha256 ("<hex>  <file name>", as sha256sum
      *  writes it), lowercase; "" when the release has no such asset or it does not read so. Blocks. */
     static String checksum(Release release) throws IOException {
-        if (!release.shaUrl.startsWith(DOWNLOADS)) return "";
+        if (downloads().isEmpty() || !release.shaUrl.startsWith(downloads())) return "";
         HttpURLConnection c=open(release.shaUrl);
         try {
             if (c.getResponseCode()!=200) return "";
@@ -138,7 +141,7 @@ final class UpdateCatalog {
     private static HttpURLConnection open(String address) throws IOException {
         HttpURLConnection c=(HttpURLConnection)new URL(address).openConnection();
         c.setConnectTimeout(15000); c.setReadTimeout(30000); c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent","Bloodborne-Android update check");
+        c.setRequestProperty("User-Agent","Lanternborne update check");
         return c;
     }
 }

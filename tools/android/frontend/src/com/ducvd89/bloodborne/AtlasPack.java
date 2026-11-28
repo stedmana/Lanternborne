@@ -26,6 +26,7 @@ final class AtlasPack {
      *  (atlas-maps-2) is version 1 plus the route graphs and gate tables of maps/nav/; atlas-maps-1 (v1, still readable:
      *  the map works on it without route finding) is no longer downloaded. */
     static final int PACK_VERSION=2;
+    /** UPSTREAM source on purpose: the map pack is published as an asset of ducvd89/Bloodborne-Android's releases (not this fork's, see ProjectLinks). */
     static final String ATLAS_PACK_URL="https://github.com/ducvd89/Bloodborne-Android/releases/download/atlas-maps-2/hunters-atlas-maps-2.zip";
     static final String ATLAS_PACK_SHA256="8d8c3f2a8aa46fbb4626ce0524a94a77d8c87fe7ce79b6c017bd889d99a84efc";
 

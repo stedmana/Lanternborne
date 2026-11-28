@@ -27,7 +27,8 @@ final class ReportDialog {
         File base();
         File downloads();
     }
-    static final String ISSUES="https://github.com/ducvd89/Bloodborne-Android/issues/new";
+    /** The issue form of this project's repository (ProjectLinks); "" until one is set. */
+    static String issues() { return ProjectLinks.issuesNew(); }
     private static final int URL_LIMIT=6000;
     private final Activity activity;
     private final Host host;
@@ -38,8 +39,9 @@ final class ReportDialog {
 
     void show() {
         if (busy) return;
+        boolean github=ProjectLinks.configured();
         new AlertDialog.Builder(activity).setTitle("Report a problem")
-            .setMessage("This saves a zip in your Download folder for a GitHub issue. It holds:\n"
+            .setMessage("This saves a zip in your Download folder"+(github ? " for a GitHub issue" : " that you can send with a bug report")+". It holds:\n"
                 +"• your device model, Android and app versions, GPU and the GPU driver\n"
                 +"• the app settings (bbport.ini, without anything that looks like a password or key)\n"
                 +"• whether online play is on and with which pool, and the online connection's last state (never the online account, password or token)\n"
@@ -49,8 +51,8 @@ final class ReportDialog {
                 +"• the map's door log (door flag changes with your position), if Log door flags was on\n\n"
                 +"It does not hold your saves, game files, Lossless.dll or Steam account data. The logs can show folder "
                 +"names on your phone; look through the zip first if that matters to you.\n\n"
-                +"\"Open GitHub issue\" uploads the zip to a public file host (gofile.io) and links it in the issue. Anyone with the link can "
-                +"open it. \"Share zip\" does not upload anything.")
+                +(github ? "\"Open GitHub issue\" uploads the zip to a public file host (gofile.io) and links it in the issue. Anyone with the link can "
+                +"open it. \"Share zip\" does not upload anything." : "Nothing is uploaded: \"Share zip\" hands the file to the app you pick."))
             .setNegativeButton("Cancel",null)
             .setPositiveButton("Save logs",(d,w) -> build())
             .setOnDismissListener(d -> host.closed()).show();
@@ -81,16 +83,20 @@ final class ReportDialog {
     private void result(LogReport.Result r) {
         String where=r.saved!=null ? "Saved to\n"+r.saved.getPath()
             : "Could not copy it to the Download folder ("+r.saveProblem+"). \"Share zip\" still sends it.";
-        AlertDialog dialog=new AlertDialog.Builder(activity).setTitle("Logs saved")
-            .setMessage(where+"\n\n\"Open GitHub issue\" uploads the zip to gofile.io (a public link anyone with it can open) "
-                +"and links it in the issue. \"Share zip\" sends it to another app instead, without uploading.")
-            .setPositiveButton("Open GitHub issue",null)
+        boolean github=ProjectLinks.configured();   // no repository set: only saving and sharing the zip
+        AlertDialog.Builder b=new AlertDialog.Builder(activity).setTitle("Logs saved")
+            .setMessage(where+(github
+                ? "\n\n\"Open GitHub issue\" uploads the zip to gofile.io (a public link anyone with it can open) "
+                    +"and links it in the issue. \"Share zip\" sends it to another app instead, without uploading."
+                : "\n\n\"Share zip\" sends it to another app. Nothing is uploaded."))
             .setNeutralButton("Share zip",null)
             .setNegativeButton("Close",null)
-            .setOnDismissListener(d -> host.closed()).create();
+            .setOnDismissListener(d -> host.closed());
+        if (github) b.setPositiveButton("Open GitHub issue",null);
+        AlertDialog dialog=b.create();
         dialog.show();
         // The two actions leave the dialog open: the zip is then shared after the issue was opened, or the other way.
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> openIssue(r));
+        if (github) dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> openIssue(r));
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> share(r));
     }
 
@@ -105,7 +111,7 @@ final class ReportDialog {
         AlertDialog progress=new AlertDialog.Builder(activity).setTitle("Uploading the logs…")
             .setMessage("0.0 / "+ReportUpload.megabytes(total)+" MB").setCancelable(false)
             .setNegativeButton("Cancel",(d,w) -> job.cancel()).show();
-        String agent="Bloodborne-Android/"+version()+" (report upload)";
+        String agent="Lanternborne/"+version()+" (report upload)";
         long[] lastPost={0};
         new Thread(() -> {
             String url=null, problem=null; boolean cancelled=false;
@@ -184,14 +190,14 @@ final class ReportDialog {
             {"settings","Mods: "+m.get("Mods")+"; Lossless.dll "+m.get("Lossless.dll")+". Full settings: bbport.ini in the zip."},
             {"what",what},{"log",attach},{"body",body}};
         for (int count=fields.length; count>=3; count--) { // drop the last fields until it fits (body, log, what, ...)
-            StringBuilder url=new StringBuilder(ISSUES);
+            StringBuilder url=new StringBuilder(issues());
             for (int i=0; i<count; i++) {
                 if (fields[i][1]==null) continue;
                 url.append(i==0 ? '?' : '&').append(fields[i][0]).append('=').append(encode(fields[i][1]));
             }
             if (url.length()<=URL_LIMIT) return url.toString();
         }
-        return ISSUES+"?template=bug_report.yml";
+        return issues()+"?template=bug_report.yml";
     }
     private static String encode(String s) {
         try { return URLEncoder.encode(s,"UTF-8").replace("+","%20"); }

@@ -5,14 +5,26 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Please check the [open issues](https://github.com/ducvd89/Bloodborne-Android/issues) first, and write one problem per report.
+        Thanks for reporting. Please check the open issues first, and write one problem per report.
         Do not attach game files (eboot.bin, PKGs, game data): they cannot be shared here.
+
+        **Testing so far was done on one device only: the AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Turnip driver).**
+        Reports from other devices are welcome, but they may not be reproducible by the maintainers.
+        This project is a fork of Bloodborne-Android by ducvd89; problems that also happen in the original app belong
+        in its tracker.
   - type: input
     id: device
     attributes:
-      label: Device
-      description: Phone or handheld model and its chip.
-      placeholder: AYN Thor, Snapdragon 8 Gen 2 (Adreno 740)
+      label: Device model
+      description: Phone or handheld model.
+      placeholder: AYN Thor
+    validations:
+      required: true
+  - type: input
+    id: soc
+    attributes:
+      label: SoC and GPU
+      placeholder: Snapdragon 8 Gen 2, Adreno 740
     validations:
       required: true
   - type: input
@@ -31,8 +43,8 @@ body:
     id: app-version
     attributes:
       label: App version
-      description: Shown at the bottom of the menu and under **Check for updates**.
-      placeholder: "0.8.0"
+      description: Shown at the bottom of the menu (under the menu list) and under **Check for updates**.
+      placeholder: "2.3.0-lanterntest.abc1234"
     validations:
       required: true
   - type: input
@@ -47,14 +59,20 @@ body:
     id: driver
     attributes:
       label: GPU driver
-      description: Menu → Graphics → GPU driver (the detail line under it).
-      placeholder: Built-in (Mesa main) / turnip-v37-recipe-adreno-6xx-7xx-8xx
+      description: Menu → GPU driver (the detail line under it).
+      placeholder: Built-in / Turnip_Gen8_V39
+  - type: input
+    id: preset
+    attributes:
+      label: Resolution preset
+      description: Menu → Graphics settings.
+      placeholder: Balanced, upscaler on/off
   - type: textarea
     id: settings
     attributes:
-      label: Settings that differ from the defaults
-      description: Graphics settings, Lossless Scaling, cheats, mods. Write "defaults" if you did not change anything.
-      placeholder: Lossless Scaling 2×, flow 0.75; model detail Game default; 2 mods on
+      label: Other settings that differ from the defaults
+      description: Graphics settings, frame generation, cheats, mods. Write "defaults" if you did not change anything.
+      placeholder: Frame generation 2x; model detail Game default; 2 mods on
   - type: textarea
     id: what
     attributes:
@@ -93,11 +111,14 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Logs (optional, but they help a lot)
+      label: Report zip and logs (they help a lot)
       description: |
-        In the app: Menu → **Report a problem** saves a zip with your device, settings and the game's last two logs to the Download folder
-        (the app's button opens this form with the device fields filled in and a link to the zip it uploaded;
-        if there is no link, drag that zip into this box).
-        With adb from a PC you can also attach the log of the session that went wrong:
-        `adb shell run-as com.ducvd89.bloodborne cat files/bbport/logs/android-game.log > android-game.log`
+        In the app: Menu → **Report a problem** saves a zip with your device, settings and the game's last two logs to the
+        Download folder. The "Open GitHub issue" button opens this form with the device fields filled in and a link to the zip it
+        uploaded; if there is no link, drag that zip into this box.
+        The zip is made on the device and holds no saves or game files, but the logs can show folder names; look through it first if that matters to you.
+        Without the zip, the logs are in the app's data folder, `files/bbport/logs/` (`android-game.log`, `android-game.prev.log`,
+        and `aot-build.log` if you built the native code on the phone). With adb from a PC, for the log of the session that went wrong
+        (use your build's package name, for example the one shown by `adb shell pm list packages bloodborne`):
+        `adb shell run-as <package> cat files/bbport/logs/android-game.log > android-game.log`
         Drag the file into this box rather than pasting it.

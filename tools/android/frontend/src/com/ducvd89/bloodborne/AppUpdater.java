@@ -107,6 +107,7 @@ final class AppUpdater {
     // ---- The check ----
     void check() {
         if (checking) return;
+        if (!ProjectLinks.configured()) { host.detail("Not set up"); toast("Update checks aren't set up for this build yet"); return; }
         checking=true; host.detail("Checking…");
         Thread t=new Thread(() -> {
             UpdateCatalog.Release found=null; String failure=null;
@@ -210,7 +211,7 @@ final class AppUpdater {
     }
 
     private void download(UpdateCatalog.Release release) {
-        if (!release.url.startsWith(UpdateCatalog.DOWNLOADS) || !release.asset.matches("Bloodborne-[0-9.]+\\.apk")) {
+        if (UpdateCatalog.downloads().isEmpty() || !release.url.startsWith(UpdateCatalog.downloads()) || !release.asset.matches("Bloodborne-[0-9.]+\\.apk")) {
             notice("Update not downloaded","The release does not point to this app's downloads."); return;
         }
         File dir=folder(release.size);

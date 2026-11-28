@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.ducvd89.bloodborne" android:versionCode="42" android:versionName="2.3.0">
+    package="com.stedmana.lanternborne" android:versionCode="42" android:versionName="2.3.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -20,7 +20,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- allowAudioPlaybackCapture: screen recorders may record the game's sound (targetSdk 28 apps
          are not capturable by default on Android 10+). -->
-    <application android:label="Bloodborne" android:icon="@drawable/icon"
+    <application android:label="Lanternborne" android:icon="@drawable/icon"
         android:theme="@style/GameTheme"
         android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:appCategory="game"
         android:requestLegacyExternalStorage="true"
@@ -40,14 +40,14 @@
         <!-- Hunter's Atlas' map on a second display that refuses a Presentation: its own task on that display, never in
              recents, not focusable (AtlasActivity). No orientation lock: it follows the display. -->
         <activity android:name="com.ducvd89.bloodborne.AtlasActivity" android:exported="false"
-            android:theme="@style/AtlasTheme" android:taskAffinity="com.ducvd89.bloodborne.atlas"
+            android:theme="@style/AtlasTheme" android:taskAffinity="com.stedmana.lanternborne.atlas"
             android:launchMode="singleInstance" android:excludeFromRecents="true" android:resizeableActivity="true"
             android:noHistory="false" android:label="Hunter's Atlas"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode" />
         <!-- The native code build (AotBuildService): runs libbbrecomp.so, the Rebuild Tool, on the game image. -->
         <service android:name="com.ducvd89.bloodborne.AotBuildService" android:exported="false" />
         <!-- Serves the problem report's zip (files/reports) to the share sheet; see ReportProvider. -->
-        <provider android:name="com.ducvd89.bloodborne.ReportProvider" android:authorities="com.ducvd89.bloodborne.reports"
+        <provider android:name="com.ducvd89.bloodborne.ReportProvider" android:authorities="com.stedmana.lanternborne.reports"
             android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

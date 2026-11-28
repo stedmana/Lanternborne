@@ -29,6 +29,7 @@ import org.json.JSONObject;
  *  builds (by the date of their asset) are kept. The last answer is cached in files/drivers/.catalog.json with its ETag: the list shows at
  *  once, and a "not modified" answer does not count against GitHub's 60 requests an hour. */
 final class DriverCatalog {
+    /** UPSTREAM source on purpose: the GPU drivers are the ducvd89/Bloodborne-Android project's published release assets (not this fork's, see ProjectLinks). */
     private static final String API="https://api.github.com/repos/ducvd89/Bloodborne-Android/releases?per_page=50";
     /** Only assets of this repository's releases are downloaded, whatever the list says. */
     private static final String DOWNLOADS="https://github.com/ducvd89/Bloodborne-Android/releases/download/";

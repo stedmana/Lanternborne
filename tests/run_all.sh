@@ -354,6 +354,12 @@ t_java_native_cpu() {
     BB_TEST_OUT=$OUT/java-native-cpu bash tests/android-native-cpu/run.sh
 }
 
+reg java_links      "app Java: ProjectLinks (the one repository the update check and issue form use; empty = not set up)"
+t_java_links() {
+    command -v javac >/dev/null || { skip "no JDK"; return; }
+    BB_TEST_OUT=$OUT/java-links bash tests/android-links/run.sh
+}
+
 # ---- driver ----
 if (( list )); then
     for n in "${TESTS[@]}"; do printf '%-20s %s\n' "$n" "${DESC[$n]}"; done
