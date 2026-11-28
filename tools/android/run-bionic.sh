@@ -503,6 +503,22 @@ if [ "${BB_ONLINE:-0}" != 1 ]; then
     # shellcheck disable=SC2086
     unset $online_vars
 fi
+# Advanced upscaler (the app: Graphics settings -> Advanced upscaler): bbport.ini keys turned into the switches the
+# renderer reads once at start. Only a key present in bbport.ini is exported, so a missing one keeps the renderer's
+# default (GSR 2: dilation off, box 20, min lerp 0.25, 9 taps, Catmull-Rom history; FSR 3.1: depth copy on, FP32 on,
+# its own RCAS on). A BB_* already in the environment wins; bionic-local.sh, sourced below, overrides both. Values
+# other than plain words and numbers are ignored. object_motion, jitter, reactive*, mip_bias need nothing here:
+# libbbgpu reads them from bbport.ini itself (bbport_settings.cpp).
+for adv_pair in gsr2_dilate:BB_GSR2_DILATE gsr2_box:BB_GSR2_BOX gsr2_min_lerp:BB_GSR2_MIN_LERP \
+        gsr2_nine_tap:BB_GSR2_NINE_TAP gsr2_history:BB_GSR2_HISTORY fsr_depth_copy:BB_FSR_DEPTH_COPY \
+        fsr_fp32:BB_FSR_FP32 fsr_rcas:BB_FSR_RCAS; do
+    adv_key=${adv_pair%%:*} adv_var=${adv_pair#*:}
+    if eval "[ -n \"\${$adv_var+x}\" ]"; then continue; fi
+    adv_value=$(setting "$adv_key")
+    case $adv_value in ''|*[!A-Za-z0-9.-]*) continue ;; esac
+    export "$adv_var=$adv_value"
+done
+unset adv_pair adv_key adv_var adv_value
 # Local overrides for this device (experiments, tuning): sourced last, not part of the runtime.
 # A file whose last command fails (e.g. a final `[ -f x ] && . x`) must not end the start under
 # set -e with only "Game stopped (1)": it is said in the game log and the start goes on.

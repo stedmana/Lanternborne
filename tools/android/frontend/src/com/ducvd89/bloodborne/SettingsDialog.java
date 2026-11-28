@@ -217,6 +217,55 @@ final class SettingsDialog {
         {"camera_height","Camera height","1","1=Game default","1.25=Higher"},
         {"camera_fov","Camera field of view","1","0.9=Narrower","1=Game default","1.1=Wider","1.2=Widest"},
     };
+    /** "Advanced upscaler" (collapsed): {key, title, default, description}. On/off settings, "1" or "0". The default is what
+     *  the game does without the key (bbport_settings.cpp, or run-bionic.sh's BB_* export of it); a key is written only when
+     *  it differs from the default or is in the file already, so a missing key keeps following the game's default. */
+    private static final String[][] ADV_TOGGLES={
+        {"object_motion","Character motion vectors","1","Tells the upscaler how characters and objects move. Without them, "
+            +"moving characters look see-through. About 2-3 ms of GPU time a frame. Read only at start."},
+        {"jitter","Sub-pixel jitter","1","Shifts the scene a fraction of a pixel each frame so the upscaler can rebuild fine "
+            +"detail. Off: softer, more jagged edges. Also in the in-game menu."},
+        {"reactive","Reactive mask (FSR 3.1)","0","Marks particles, fog and fire so FSR 3.1 does not smear them; can add "
+            +"shimmer on thin mist. FSR 3.1 only. Also in the in-game menu."},
+        {"gsr2_dilate","GSR 2: motion from the nearest surface","0","Each pixel takes the motion of the closest surface around "
+            +"it, so outlines move with the character. Experimental."},
+        {"gsr2_nine_tap","GSR 2: 9-sample filter always","1","Sharper while the camera moves. Off: Qualcomm's original "
+            +"(fewer samples while moving), slightly cheaper."},
+        {"fsr_depth_copy","FSR 3.1: depth copy","1","Gives FSR 3.1 the depth in a format it reads correctly. Off: black "
+            +"speckle and blocks on Adreno (for comparisons only)."},
+        {"fsr_fp32","FSR 3.1: full precision","1","FSR 3.1 in full precision. Off: half precision, slightly lighter but it "
+            +"leaves speckle on Adreno."},
+        {"fsr_rcas","FSR 3.1: its own sharpening","1","FSR 3.1's built-in sharpening (strength: Sharpness above). Off: the "
+            +"port's sharpening pass does the same job after it."},
+    };
+    /** "Advanced upscaler" choices: {key, title, default, description, "value=name" ...}. */
+    private static final String[][] ADV_CHOICES={
+        {"gsr2_box","GSR 2: history clamp","20","How far an old frame may differ from the new one before it is pulled back. "
+            +"Tighter: less ghosting, more flicker.","20=Original (loose)","10=Medium","6=Tight","4=Very tight"},
+        {"gsr2_min_lerp","GSR 2: history kept where it no longer matches","0.25","Lower: less ghosting behind still "
+            +"objects, more flicker.","0.25=Original","0.1=Less","0=None"},
+        {"gsr2_history","GSR 2: history filter","catmull","How the previous frame is read back. Sharp keeps detail; the "
+            +"original softens a little more every frame.","catmull=Sharp (Catmull-Rom)","bilinear=Original (bilinear)"},
+        {"mip_bias","Texture sharpness","0","Added to the upscaler's texture detail level. Sharper shows more detail and "
+            +"more shimmer; softer is calmer.","-1=Sharper","-0.5=A little sharper","0=Default","0.5=Softer"},
+        {"reactive_scale","Reactive mask: strength","1","How strongly changed pixels count (FSR 3.1 with the mask on).",
+            "0.5=Weaker","1=Default","2=Stronger"},
+        {"reactive_threshold","Reactive mask: threshold","0.2","Smaller changes than this are ignored.",
+            "0.1=Lower","0.2=Default","0.4=Higher"},
+        {"reactive_max","Reactive mask: maximum","0.9","The most a pixel can be marked (1: the old frame is dropped there).",
+            "0.5=Half","0.9=Default","1=Full"},
+    };
+    /** The option of an ADV_CHOICES row holding `value` (as a number when both are numbers, else as text), else the default. */
+    private static int advIndex(String[] row,String value) {
+        int def=0;
+        for (int i=4;i<row.length;++i) {
+            String v=row[i].substring(0,row[i].indexOf('='));
+            if (v.equals(row[2])) def=i-4;
+            float a=floatOr(v,Float.NaN), b=floatOr(value,Float.NaN);
+            if (Float.isNaN(a) || Float.isNaN(b) ? v.equals(value) : Math.abs(a-b)<0.001f) return i-4;
+        }
+        return def;
+    }
     private static final Map<String,String> MISSING=new LinkedHashMap<>();
     static {
         MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
@@ -565,6 +614,45 @@ final class SettingsDialog {
             lantern[i]=choices(box,names,lanternIndex(row,get(row[0],row[2])));
         }
 
+        // ---- Advanced upscaler (collapsed): object motion, GSR 2 and FSR 3.1 options (ADV_TOGGLES, ADV_CHOICES) ----
+        final TextView advHeader=heading(box,"Advanced upscaler  ▸");
+        final LinearLayout adv=new LinearLayout(activity); adv.setOrientation(LinearLayout.VERTICAL);
+        adv.setVisibility(View.GONE); box.addView(adv);
+        advHeader.setOnClickListener(v -> {
+            boolean open=adv.getVisibility()!=View.VISIBLE;
+            adv.setVisibility(open ? View.VISIBLE : View.GONE);
+            advHeader.setText("Advanced upscaler  "+(open ? "▾" : "▸"));
+        });
+        TextView advNote=new TextView(activity); advNote.setTextSize(13); advNote.setAlpha(0.7f);
+        advNote.setText("For testing and fine-tuning; the defaults are the tested ones. Everything here applies at the "
+            +"next start (Apply & restart). Options for one upscaler do nothing with the other.");
+        adv.addView(advNote);
+        final Switch[] advToggles=new Switch[ADV_TOGGLES.length];
+        for (int i=0;i<ADV_TOGGLES.length;++i) {
+            String[] row=ADV_TOGGLES[i];
+            advToggles[i]=toggle(adv,row[1],"1".equals(get(row[0],row[2])));
+            TextView d=new TextView(activity); d.setText(row[3]); d.setTextSize(13); d.setAlpha(0.7f); adv.addView(d);
+        }
+        final RadioGroup[] advChoices=new RadioGroup[ADV_CHOICES.length];
+        for (int i=0;i<ADV_CHOICES.length;++i) {
+            String[] row=ADV_CHOICES[i];
+            TextView t=new TextView(activity); t.setText(row[1]); t.setTextSize(14); t.setPadding(0,dp(8),0,0); adv.addView(t);
+            TextView d=new TextView(activity); d.setText(row[3]); d.setTextSize(13); d.setAlpha(0.7f); adv.addView(d);
+            String[] names=new String[row.length-4];
+            for (int k=4;k<row.length;++k) names[k-4]=row[k].substring(row[k].indexOf('=')+1);
+            advChoices[i]=choices(adv,names,advIndex(row,get(row[0],row[2])));
+        }
+        android.widget.Button advReset=new android.widget.Button(activity); advReset.setAllCaps(false);
+        advReset.setText("Advanced upscaler: back to the defaults");
+        advReset.setOnClickListener(v -> {
+            for (int i=0;i<ADV_TOGGLES.length;++i) advToggles[i].setChecked("1".equals(ADV_TOGGLES[i][2]));
+            for (int i=0;i<ADV_CHOICES.length;++i) {
+                int def=advIndex(ADV_CHOICES[i],ADV_CHOICES[i][2]);
+                advChoices[i].check(advChoices[i].getChildAt(def).getId());
+            }
+        });
+        adv.addView(advReset);
+
         // ---- the look presets' buttons (the choices above exist now) ----
         final java.util.function.Consumer<Map<String,String>> setLook=look -> {
             for (Map.Entry<String,String> e:look.entrySet()) {
@@ -657,6 +745,16 @@ final class SettingsDialog {
                     String[] row=LANTERN_CHOICES[i];
                     int pick=checkedIndex(lantern[i]);
                     changed.put(row[0],pick<0 ? row[2] : row[pick+3].substring(0,row[pick+3].indexOf('=')));
+                }
+                // Advanced upscaler: only keys that differ from the default or are in the file already.
+                for (int i=0;i<ADV_TOGGLES.length;++i) {
+                    String[] row=ADV_TOGGLES[i]; String v=advToggles[i].isChecked() ? "1" : "0";
+                    if (values.containsKey(row[0]) || !v.equals(row[2])) changed.put(row[0],v);
+                }
+                for (int i=0;i<ADV_CHOICES.length;++i) {
+                    String[] row=ADV_CHOICES[i]; int pick=checkedIndex(advChoices[i]);
+                    String v=pick<0 ? row[2] : row[pick+4].substring(0,row[pick+4].indexOf('='));
+                    if (values.containsKey(row[0]) || !v.equals(row[2])) changed.put(row[0],v);
                 }
                 keepLooks(lookChosen[0],backChosen[0]);
                 apply(changed);
