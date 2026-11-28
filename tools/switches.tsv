@@ -46,6 +46,7 @@ BB_BENCH_SHOT_HOLD_MS	int	native
 BB_BREADCRUMBS	bool	native
 BB_BUFFER_OFFSETS	bool	native
 BB_BUFFER_STATS	bool	native
+BB_BUG_HOTKEY	bool	native
 BB_CACHE_READ_AHEAD	bool	native
 BB_CACHE_READ_AHEAD_THREADS	int	native
 BB_CAMERA_DISTANCE	string	native

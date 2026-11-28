@@ -217,7 +217,7 @@ final class SettingsDialog {
         {"camera_height","Camera height","1","1=Game default","1.25=Higher"},
         {"camera_fov","Camera field of view","1","0.9=Narrower","1=Game default","1.1=Wider","1.2=Widest"},
     };
-    /** "Advanced upscaler" (collapsed): {key, title, default, description}. On/off settings, "1" or "0". The default is what
+    /** "Advanced" (collapsed): {key, title, default, description}. On/off settings, "1" or "0". The default is what
      *  the game does without the key (bbport_settings.cpp, or run-bionic.sh's BB_* export of it); a key is written only when
      *  it differs from the default or is in the file already, so a missing key keeps following the game's default. */
     private static final String[][] ADV_TOGGLES={
@@ -237,8 +237,11 @@ final class SettingsDialog {
             +"leaves speckle on Adreno."},
         {"fsr_rcas","FSR 3.1: its own sharpening","1","FSR 3.1's built-in sharpening (strength: Sharpness above). Off: the "
             +"port's sharpening pass does the same job after it."},
+        {"bug_hotkey","Bug report hotkey (Touchpad + L3)","1","In game, hold Touchpad + L3 for 1 second (or the in-game menu's "
+            +"button): Bloodborne-bug-<time>.zip with a screenshot, the last minute of frame times and the logs goes to "
+            +"Download. No saves. Off: the two buttons reach the game as always."},
     };
-    /** "Advanced upscaler" choices: {key, title, default, description, "value=name" ...}. */
+    /** "Advanced" choices: {key, title, default, description, "value=name" ...}. */
     private static final String[][] ADV_CHOICES={
         {"gsr2_box","GSR 2: history clamp","20","How far an old frame may differ from the new one before it is pulled back. "
             +"Tighter: less ghosting, more flicker.","20=Original (loose)","10=Medium","6=Tight","4=Very tight"},
@@ -614,14 +617,14 @@ final class SettingsDialog {
             lantern[i]=choices(box,names,lanternIndex(row,get(row[0],row[2])));
         }
 
-        // ---- Advanced upscaler (collapsed): object motion, GSR 2 and FSR 3.1 options (ADV_TOGGLES, ADV_CHOICES) ----
-        final TextView advHeader=heading(box,"Advanced upscaler  ▸");
+        // ---- Advanced (collapsed): object motion, GSR 2 and FSR 3.1 options, the bug-report hotkey (ADV_TOGGLES, ADV_CHOICES) ----
+        final TextView advHeader=heading(box,"Advanced  ▸");
         final LinearLayout adv=new LinearLayout(activity); adv.setOrientation(LinearLayout.VERTICAL);
         adv.setVisibility(View.GONE); box.addView(adv);
         advHeader.setOnClickListener(v -> {
             boolean open=adv.getVisibility()!=View.VISIBLE;
             adv.setVisibility(open ? View.VISIBLE : View.GONE);
-            advHeader.setText("Advanced upscaler  "+(open ? "▾" : "▸"));
+            advHeader.setText("Advanced  "+(open ? "▾" : "▸"));
         });
         TextView advNote=new TextView(activity); advNote.setTextSize(13); advNote.setAlpha(0.7f);
         advNote.setText("For testing and fine-tuning; the defaults are the tested ones. Everything here applies at the "
@@ -643,7 +646,7 @@ final class SettingsDialog {
             advChoices[i]=choices(adv,names,advIndex(row,get(row[0],row[2])));
         }
         android.widget.Button advReset=new android.widget.Button(activity); advReset.setAllCaps(false);
-        advReset.setText("Advanced upscaler: back to the defaults");
+        advReset.setText("Advanced: back to the defaults");
         advReset.setOnClickListener(v -> {
             for (int i=0;i<ADV_TOGGLES.length;++i) advToggles[i].setChecked("1".equals(ADV_TOGGLES[i][2]));
             for (int i=0;i<ADV_CHOICES.length;++i) {
@@ -746,7 +749,7 @@ final class SettingsDialog {
                     int pick=checkedIndex(lantern[i]);
                     changed.put(row[0],pick<0 ? row[2] : row[pick+3].substring(0,row[pick+3].indexOf('=')));
                 }
-                // Advanced upscaler: only keys that differ from the default or are in the file already.
+                // Advanced: only keys that differ from the default or are in the file already.
                 for (int i=0;i<ADV_TOGGLES.length;++i) {
                     String[] row=ADV_TOGGLES[i]; String v=advToggles[i].isChecked() ? "1" : "0";
                     if (values.containsKey(row[0]) || !v.equals(row[2])) changed.put(row[0],v);

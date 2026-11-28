@@ -17,6 +17,7 @@
 #include <SDL3/SDL.h>
 #endif
 #include "bbport_bench.h"
+#include "bbport_bug_report.h"
 #include "bbport_display.h"
 #include "bbport_settings.h"
 #include "imgui.h"
@@ -646,6 +647,17 @@ void Menu() {
 
     ImGui::SeparatorText(BbSettings::MenuText("Other", "Прочее"));
     Checkbox(BbSettings::MenuText("FPS counter in corner", "Счётчик FPS в углу"), s.show_fps);
+    // bbport: the bug-report hotkey's button (bbport_bug_report.h; the app builds the zip).
+    if (BugReport::On()) {
+        if (ImGui::Button(BbSettings::MenuText("Save a bug report", "Сохранить отчёт об ошибке"))) {
+            BugReport::MarkNow();
+        }
+        Hint(BbSettings::MenuText(
+            "Marks the game log and keeps a screenshot and the last minute of frame times; the app saves "
+            "Bloodborne-bug-<time>.zip to Download. In game: hold Touchpad + L3 for 1 second.",
+            "Отмечает момент в журнале игры, сохраняет снимок экрана и время кадров за последнюю минуту; "
+            "приложение кладёт Bloodborne-bug-<время>.zip в Download. В игре: удерживайте тачпад + L3 1 секунду."));
+    }
 
     ImGui::Spacing();
     if (ImGui::Button(BbSettings::MenuText("Close", "Закрыть"))) {

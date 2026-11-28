@@ -61,6 +61,7 @@ public final class MainActivity extends Activity {
     private KeyboardMouse keyboardMouse;
     private LinearLayout cameraItem, keyboardItem, iconsItem;
     private PadBridge pad;
+    private BugReport bugReport; // the bug-report hotkey (Touchpad + L3) and the in-game menu's button
     private AudioBridge audio;
     private volatile Process game;
     /** Pausing: the game process is stopped (SIGSTOP, the arm64 number) while the player paused it, the app is in the
@@ -177,6 +178,16 @@ public final class MainActivity extends Activity {
         }
         pad=new PadBridge(new File(BASE,"android-pad.state"));
         pad.remap(ButtonRemapDialog.load(getSharedPreferences("bloodborne",MODE_PRIVATE)));
+        bugReport=new BugReport(new BugReport.Host() {
+            @Override public java.util.concurrent.Executor worker() { return worker; }
+            @Override public void post(Runnable r) { main.post(r); }
+            @Override public File base() { return new File(BASE); }
+            @Override public File downloads() { return saveStorage(false) ? MainActivity.this.downloads() : null; }
+            @Override public LogReport.Facts facts() { return reportFacts(); }
+            @Override public PadBridge pad() { return pad; }
+            @Override public void toast(String message) { if (!destroyed) MainActivity.this.toast(message); }
+            @Override public android.app.Activity activity() { return MainActivity.this; }
+        });
         rumble=new RumbleBridge(this,new File(BASE,"android-rumble.state"));
         rumble.setEnabled(vibrationEnabled()); rumble.start();
         audio=new AudioBridge(new File(BASE,"audio.fifo")); audio.start();
@@ -1088,6 +1099,15 @@ public final class MainActivity extends Activity {
     /** The game's launch script, run with Android's own shell. extra: NAME=value pairs added to the environment.
      *  The environment is cleared: the script sets what the game process needs (run-bionic.sh). */
     private Process launchScript(String[] extra) throws java.io.IOException {
+        // The bug-report hotkey (setting bug_hotkey, on unless 0): a token of the last game is not seen by this one.
+        if (pad!=null && bugReport!=null) {
+            final boolean bugOn=!"0".equals(setting("bug_hotkey"));
+            main.post(() -> {
+                pad.bugMarkDone();
+                pad.bugCombo(bugOn ? bugReport::hotkey : null);
+                if (bugOn) bugReport.watch(); else bugReport.stop();
+            });
+        }
         ProcessBuilder b=new ProcessBuilder("/system/bin/sh",BASE+"/run-bionic.sh","game").redirectErrorStream(true);
         Map<String,String> env=b.environment(); env.clear();
         env.put("PATH","/system/bin");
@@ -2188,7 +2208,7 @@ public final class MainActivity extends Activity {
         if (p!=null) { p.destroyForcibly(); try { p.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
     }
     @Override protected void onDestroy() {
-        destroyed=true; if (nativeCpu!=null) nativeCpu.close(); if (rebuild!=null) rebuild.close(); AotBuildService.unlisten(buildListener); if (atlasDialog!=null) atlasDialog.close(); if (onlineDialog!=null) onlineDialog.close(); if (atlas!=null) atlas.destroy(); if (driverDownload!=null) driverDownload.close(); if (mods!=null) mods.close(); if (installer!=null) installer.close(); if (updater!=null) updater.close(); pad.reset(); rumble.close(); audio.stop(); main.removeCallbacksAndMessages(null);
+        destroyed=true; if (bugReport!=null) bugReport.stop(); if (nativeCpu!=null) nativeCpu.close(); if (rebuild!=null) rebuild.close(); AotBuildService.unlisten(buildListener); if (atlasDialog!=null) atlasDialog.close(); if (onlineDialog!=null) onlineDialog.close(); if (atlas!=null) atlas.destroy(); if (driverDownload!=null) driverDownload.close(); if (mods!=null) mods.close(); if (installer!=null) installer.close(); if (updater!=null) updater.close(); pad.reset(); rumble.close(); audio.stop(); main.removeCallbacksAndMessages(null);
         stopGame();
         worker.shutdownNow(); super.onDestroy();
     }

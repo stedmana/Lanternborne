@@ -47,6 +47,11 @@ int bbgpu_camera_flick(float *x, float *y);
  * file token "bench_go"). Both do nothing when the benchmark is off. */
 int bbgpu_bench_pad(uint32_t *buttons, uint8_t *axes, uint8_t *l2, uint8_t *r2);
 void bbgpu_bench_go(void);
+/* The bug-report hotkey (bbport_bug_report.cpp; the app's Touchpad + L3 hold, pad file tokens "bugarea=<hex block>" and
+ * "bugmark=N"): a marker in the game log, the last 60 s of frame stats and the next shown frame under logs/, then
+ * logs/bug-N.ready for the app. A mark not above the last one does nothing (the pad file is read again on every change).
+ * BB_BUG_HOTKEY=0: off (only logs/bug-N.off). */
+void bbgpu_bug_mark(unsigned n, unsigned block);
 /* A module's look at the window's events first (an SDL_Event and the SDL_Window, on the window thread): nonzero
  * takes the event. Android has no SDL window: the filter is accepted and never called. */
 typedef int (*BbGpuEventFilter)(const void *sdl_event, void *sdl_window);

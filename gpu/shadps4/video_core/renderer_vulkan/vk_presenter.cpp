@@ -12,9 +12,11 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "bbport_bug_report.h"
 #include "bbport_game_menu.h"
 #include "bbport_overlay.h"
 #include "bbport_timeline.h"
+#include "video_core/renderer_vulkan/vk_bug_shot.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_frame_latency.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -400,6 +402,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }));
         draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
         image_size = vk::Extent2D{display.width, display.height};
+        // bbport: the bug-report hotkey's screenshot of the upscaled frame (still in General here).
+        if (std::string shot; BugReport::TakeScreenshot(shot)) [[unlikely]] {
+            RecordBugScreenshot(instance, draw_scheduler, display.image, vk::ImageLayout::eGeneral,
+                                display.width, display.height, display.format, std::move(shot));
+        }
         draw_scheduler.Record([image = display.image](vk::CommandBuffer cmdbuf) {
             const vk::ImageMemoryBarrier2 to_read{
                 .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -424,6 +431,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             runtime.FlushBarriers();
             upscaler.DumpPresented(image.GetImage(), image_size.width, image_size.height,
                                    view_info.format);
+        }
+        // bbport: the bug-report hotkey's screenshot of the game's own display buffer.
+        if (std::string shot; BugReport::TakeScreenshot(shot)) [[unlikely]] {
+            runtime.Transit(&image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                            vk::AccessFlagBits2::eTransferRead);
+            runtime.FlushBarriers();
+            RecordBugScreenshot(instance, draw_scheduler, image.GetImage(), vk::ImageLayout::eGeneral,
+                                image_size.width, image_size.height, view_info.format, std::move(shot));
         }
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eFragmentShader,
@@ -510,6 +525,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
         // Flush frame creation commands.
         BbStats::frame_number.fetch_add(1, std::memory_order_relaxed); // bbport: game frames shown
+        BugReport::NoteFrame(); // bbport: the bug-report hotkey's ring of the last frames
         BbStats::hot_epoch.fetch_add(1, std::memory_order_relaxed);    // bbport: hot pages (RegionManager)
         frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
         frame->ready_tick = draw_scheduler.CurrentTick();
