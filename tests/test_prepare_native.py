@@ -250,6 +250,9 @@ class Result:
         self.stdout = clean(proc.stdout.decode('utf-8', 'surrogateescape'))
         lines = [l for l in proc.stderr.decode('utf-8', 'surrogateescape').splitlines() if l.strip()]
         self.stderr_last = clean(lines[-1]) if lines else ''
+        # Python before 3.11 words struct's range errors differently ("argument out of range"); bb-prepare prints the newer text.
+        if self.stderr_last.startswith('struct.error:') and ('format requires' in self.stderr_last or 'argument out of range' in self.stderr_last):
+            self.stderr_last = 'struct.error: <out of range>'
         self.files = {}
         root = Path(data)
         if root.is_dir():

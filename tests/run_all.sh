@@ -207,6 +207,16 @@ t_lt_crash_markers() {
 reg thd_resend         "Lantern: The Hunter's Dream requests go out once, no resend (gpu/bbnet20/thd/thd_session.cpp)"
 t_thd_resend() { lt_run thd_resend tests/test_thd_resend.cpp ""; }
 
+reg prepare_host    "bb-prepare (the phone's native game preparation, tools/android/prepare) built for the host; test_prepare_native.py (Python) then compares it with prepare_game.py"
+t_prepare_host() {
+    # GCC 11 -Werror=format-truncation fires in pyish.cpp (a 96-byte buffer, 78..97 bytes only for a 19-digit position): the
+    # directory is kept identical to the Rebuild Tool's shared/prepare, so a wrapper relaxes that one warning instead.
+    printf '#!/bin/sh
+exec %s -Wno-error=format-truncation "$@"
+' "$CXX" > "$OUT/bin/cxx-prepare" && chmod +x "$OUT/bin/cxx-prepare" &&
+        CXX=$OUT/bin/cxx-prepare BB_JOBS=8 bash tools/android/build_prepare.sh host
+}
+
 # Python (unittest): patches, mods, settings, game check, link_libc, content/runtime wrappers ...
 reg python          "Python unit tests (scripts/*.py, run.sh restart logic, mods, patches, settings, game check)"
 t_python() {
