@@ -28,6 +28,8 @@
 //   starts at Worldwide (a value slot at 0x1c8af63 instead of the fixed patch `c6 43 0f 00` -> `01`;
 //   BB_MATCHING_REGION=game keeps the game's), and BB_SIGN_TIMEOUT (seconds, <= 600) sets the summon sign timeout,
 //   the rodata limit (180 s) of the net update's age check at 0x18729ed (a data write, no slot).
+// - Model LOD distance (bbport's own; BbSettings model_lod_range): scales the distance at which every model drops to a
+//   lower detail level, through the camera's LOD reference height (rodata, a data write; see SetModelLodRange).
 #include "bbport_lantern_hooks.h"
 #include "bbport_frame_rate.h"
 #include "bbport_settings.h"
@@ -520,6 +522,37 @@ const char* InstallShadows(int& no_slot) {
     if (Off("BB_LIVE_SHADOW_DISTANCE")) return "off (BB_LIVE_SHADOW_DISTANCE=0)";
     if (!Matches(ShadowSetup, ShadowSetupEntry)) return "off (the shadow setup is not 1.09's)";
     return BbLanternHooks::Install(ShadowSetup, ShadowSetupEntry.data(), 6, BeforeShadowSetup, nullptr, no_slot);
+}
+
+/// Model LOD distance (bbport's own, not Lantern's; BbSettings model_lod_range, BB_MODEL_LOD_RANGE, percent 25..100,
+/// 100 the game's). Every model picks its detail level (0 full .. 2 lowest) from its distance to the camera
+/// (0x1d42ef0, two thresholds per model) times the camera's LOD factor, which the camera setup computes as
+/// tan(fov / 2) / tan(0.48) / (view height / 720) (0x2292058: vdivss xmm1, [720.0]). The 720.0 (rodata 0x4929c1c, its
+/// only reader) becomes 720 x 100 / range: at 50 every model switches at half its distance, the ground and the parts
+/// near the camera keep full detail and every model keeps its meshes (the model_lod patches force the level on every
+/// model of one draw class instead: parts without a lower mesh vanish and lower terrain meshes sit off the collision).
+/// A data write at load: no slot, no variant.
+constexpr u64 LodFactorDivide = 0x2292058;
+constexpr std::array<u8, 4> LodFactorDivideHead = {0xc5, 0xf2, 0x5e, 0x0d};
+constexpr float LodReferenceHeight = 720.0f;
+const char* SetModelLodRange() {
+#ifdef BB_HOOK_SITE_DUMP
+    return "the game's"; // the catalog generator prints the bytes the patchers write: rodata is no code
+#else
+    const int range = BbSettings::Get().model_lod_range.load(std::memory_order_relaxed);
+    if (range >= 100 || range <= 0) return "the game's";
+    if (!Matches(LodFactorDivide, LodFactorDivideHead)) return "the game's (the camera's LOD factor is not 1.09's)";
+    std::int32_t disp = 0;
+    std::memcpy(&disp, reinterpret_cast<const void*>(image_base + LodFactorDivide + 4), 4);
+    const u64 at = LodFactorDivide + 8 + u64(std::int64_t(disp));
+    if (at + 4 > image_size || Load<float>(image_base + at) != LodReferenceHeight) {
+        return "the game's (its reference height is not 720)";
+    }
+    Store<float>(image_base + at, LodReferenceHeight * 100.0f / float(range)); // rodata: protected after bbgpu_patch_image
+    static char text[48];
+    std::snprintf(text, sizeof(text), "%d %% of the game's", range);
+    return text;
+#endif
 }
 } // namespace Graphics
 

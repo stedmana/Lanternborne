@@ -72,6 +72,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.fsr4_invert_jitter = i != 0;
     } else if (key == "model_lod") {
         v.model_lod = std::clamp(i, -2, 2);
+    } else if (key == "model_lod_range") {
+        v.model_lod_range = std::clamp(i, 25, 100);
     } else if (key == "shadow_distance") {
         v.shadow_distance = Clamp(f, 0.25f, 2.0f);
     } else if (key == "mip_bias") {
@@ -152,6 +154,7 @@ void Load() {
         {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
         {"BB_SHADOW_DISTANCE", "shadow_distance"}, {"BB_MIP_BIAS", "mip_bias"},
+        {"BB_MODEL_LOD_RANGE", "model_lod_range"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -165,6 +168,7 @@ void Load() {
         v.startup_effects[e] = v.effects[e];
     }
     v.startup_model_lod = v.model_lod;
+    v.startup_model_lod_range = v.model_lod_range;
     v.startup_output_res = v.output_res;
     v.startup_live_resolution = v.live_resolution;
 }
@@ -264,6 +268,7 @@ void Save() {
         put(Effects[e].key, flag(v.effects[e]));
     }
     put("model_lod", std::to_string(v.model_lod.load()));
+    put("model_lod_range", std::to_string(v.model_lod_range.load()));
     put("shadow_distance", fixed(v.shadow_distance, 2));
     // A fixed session's output (Android: any size, set by the app from aspect_ratio / output_res) is not
     // one of the table's: the file's line stays as it is.
