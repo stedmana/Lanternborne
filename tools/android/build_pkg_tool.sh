@@ -8,7 +8,7 @@
 #   host  -> out/host/pkg-tool/ps4-pkg-tool   (tests/test_mods_android.py, tests/android-mods)
 # (The Rebuild Tool's own copy for Linux and Windows is built by the tool repository: tools/recomp/shared/pkg-tool/build_pkg_tool.sh.)
 # Usage: tools/android/build_pkg_tool.sh [android|host|all]   (default: all)
-# Our patches (tools/android/pkg-tool-patches: byte progress, 64-bit offsets for multi-GB PKGs) are
+# Our patches (tools/android/pkg-tool-patches: system zlib, byte progress, 64-bit offsets for multi-GB PKGs) are
 # applied to a copy of the source in out/pkg-tool-src; the original is never touched.
 # Source: $BB_PKG_TOOL_SRC, else .local-deps/src/ps4-pkg-tools (here or in the main checkout).
 set -euo pipefail
@@ -26,14 +26,14 @@ if [[ -z $src ]]; then
 fi
 [[ -f $src/CMakeLists.txt && -f $src/externals/cryptopp/cryptlib.h ]] \
     || { echo "No ps4-pkg-tools source (set BB_PKG_TOOL_SRC): ${src:-.local-deps/src/ps4-pkg-tools}" >&2; exit 1; }
-# The patched copy: src/ copied, everything else (the big vendored externals) linked.
+# The patched copy: src/ and CMakeLists.txt copied, everything else (the big vendored externals) linked.
 copy=$root/out/pkg-tool-src
 rm -rf "$copy"
 mkdir -p "$copy"
 for entry in "$src"/*; do
-    [[ ${entry##*/} == src ]] || ln -s "$entry" "$copy/${entry##*/}"
+    [[ ${entry##*/} == src || ${entry##*/} == CMakeLists.txt ]] || ln -s "$entry" "$copy/${entry##*/}"
 done
-cp -a "$src/src" "$copy/src"
+cp -a "$src/src" "$copy/src"; cp -a "$src/CMakeLists.txt" "$copy/CMakeLists.txt"   # the files the patches change are copies, the rest links
 for patch in "$root"/tools/android/pkg-tool-patches/*.patch; do
     patch -d "$copy" -p1 -s < "$patch" || { echo "Patch failed: $patch" >&2; exit 1; }
 done
