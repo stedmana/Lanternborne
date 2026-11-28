@@ -448,7 +448,7 @@ public final class MainActivity extends Activity {
         drawer.addView(about,new LinearLayout.LayoutParams(-1,-2));
         // A fork: upstream and Lantern Engine are credited (Lantern Engine's NOTICE asks for its credit wherever its work is used).
         String repoPage=ProjectLinks.page().replaceFirst("^https://","");
-        TextView credit=text("Lanternborne 2014 a fork of Bloodborne-Android by ducvd89"
+        TextView credit=text("Lanternborne — a fork of Bloodborne-Android by ducvd89"
             +"\nWith Lantern Engine work by Awakenchan"+(repoPage.isEmpty() ? "" : "\n"+repoPage),10,0xff6f7178);
         credit.setPadding(dp(24),dp(2),dp(14),dp(14));
         drawer.addView(credit,new LinearLayout.LayoutParams(-1,-2));

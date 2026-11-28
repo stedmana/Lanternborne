@@ -122,7 +122,7 @@ final class AppUpdater {
                 if (!live()) return;
                 if (problem!=null) { host.detail("Could not check: "+problem); toast("Could not check for updates: "+problem); }
                 else if (release==null || UpdateCatalog.compare(release.version,installed)<=0) {
-                    host.detail("Up to date"); toast("Bloodborne "+installed+" is up to date");
+                    host.detail("Up to date"); toast("Lanternborne "+installed+" is up to date");
                 } else {
                     host.detail(release.version+" available");
                     offer(release);
@@ -228,7 +228,7 @@ final class AppUpdater {
         bar.setIndeterminate(true);
         box.addView(message); box.addView(bar,new LinearLayout.LayoutParams(-1,-2));
         DriverCatalog.Download dl=new DriverCatalog.Download(); download=dl;
-        progress=builder().setTitle("Bloodborne "+release.version).setView(box).setCancelable(false)
+        progress=builder().setTitle("Lanternborne "+release.version).setView(box).setCancelable(false)
             .setNegativeButton("Cancel",(d,w) -> dl.cancel()).create();
         progress.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); // minutes on a slow link
         progress.show();
@@ -237,7 +237,7 @@ final class AppUpdater {
             try {
                 if (sha.isEmpty()) sha=UpdateCatalog.checksum(release);
                 if (sha.isEmpty()) throw new java.io.IOException("This release has no checksum to verify the download with, so it is not installed.");
-                DriverCatalog.Entry entry=new DriverCatalog.Entry("android-"+release.version,"Bloodborne "+release.version,
+                DriverCatalog.Entry entry=new DriverCatalog.Entry("android-"+release.version,"Lanternborne "+release.version,
                     "app","",release.asset,release.size,release.url,sha);
                 dl.run(entry,part,(have,total) -> main.post(() -> {
                     message.setText((have*100/total)+"% · "+DriverCatalog.megabytes(have)+" of "+DriverCatalog.megabytes(total));
@@ -280,7 +280,7 @@ final class AppUpdater {
      *  and commits it; the result comes to the receiver. */
     private void install(UpdateCatalog.Release release,File apk,String sha) {
         listen();
-        AlertDialog preparing=builder().setTitle("Bloodborne "+release.version)
+        AlertDialog preparing=builder().setTitle("Lanternborne "+release.version)
             .setMessage("Preparing the install…").setCancelable(false).create();
         preparing.show();
         Thread t=new Thread(() -> {
