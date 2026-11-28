@@ -221,6 +221,35 @@ tens of metres of the hunter and in one area, since streaming follows the hunter
 save it starts from. Do not change existing routes; add new ones, so old numbers stay comparable. Check a new route with
 `bench/walkcheck.sh`: replaying it should give the same pictures as the camera path.
 
+## Keeping up with upstream projects
+
+Lanternborne is built from three projects that are still moving. Check their new releases (and notable commits) from time
+to time, and port what helps: bug fixes, performance work, game compatibility fixes and Rebuild Tool changes.
+
+| Project | What we take from it | Last reviewed |
+|---|---|---|
+| [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) by ducvd89 ([releases](https://github.com/ducvd89/Bloodborne-Android/releases)) | The whole port: runtime, renderer, app, drivers, Bloodframe | Android 2.3.0 (`1600cc0`), the fork point |
+| [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) by ducvd89 ([releases](https://github.com/ducvd89/Bloodborne-android-rebuild-tool/releases)) | The native-code compiler; our fork [Lanternborne-rebuild-tool](https://github.com/stedmana/Lanternborne-rebuild-tool) only adds catalog entries | 1.3.0 (`6ebb33b`) |
+| [Lantern Engine](https://github.com/Awakenchan/LanternEngine) by Awaken ([releases](https://github.com/Awakenchan/LanternEngine/releases)) | Renderer, shader, pacing, engine and online fixes (PC) | `5b00f48` (2026-11-17) |
+| [bloodborne_pc](https://github.com/deadinside28/bloodborne_pc) by deadinside28 ([releases](https://github.com/deadinside28/bloodborne_pc/releases)) | The PC port both Android and Lantern descend from | 0.7 (`0fc2921`, 2026-10-29) |
+
+How to review a new release:
+
+1. Read its release notes and list the changes, then diff against the "last reviewed" version above.
+2. Sort each change: **take** (fixes a bug or a slowdown we also have), **adapt** (useful, but written for the PC, or for a
+   different memory model or driver: port the hunk, keep Android's UMA / Adreno / Turnip paths), or **skip** (PC-only,
+   already done here, or worse on the AYN Thor). [docs/LANTERNBORNE_CHANGES.md](docs/LANTERNBORNE_CHANGES.md) section 4
+   lists what we already took from Lantern and what we skipped on purpose.
+3. Port changes as normal pull requests: behind a `BB_*` switch when they could change behaviour, with the test suite
+   and, for anything that touches performance, a before/after benchmark ([docs/PERFORMANCE_PROCESS.md](docs/PERFORMANCE_PROCESS.md)).
+   Keep the original SPDX lines and credit the source commit in the commit message.
+4. Rebuild Tool updates: rebase the catalog branch of our fork onto the new upstream tag, repack the Android package
+   (upstream's program with our `variants/`, see that fork's release notes), release it and update the pin in
+   `tools/android/fetch_recomp_android.sh`. An ABI change also needs the runtime's `BbrAbiVersion` and the app's check.
+5. Update the "Last reviewed" column in this table in the same pull request, even when nothing was taken.
+
+Watching for releases is easiest with GitHub's **Watch → Custom → Releases** on each repository above.
+
 ## Pull requests
 
 Before you open one:

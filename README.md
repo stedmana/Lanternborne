@@ -28,6 +28,9 @@ code paths, plus our own measurements-driven changes.
   change (useful if you want to continue the work).
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: building, the test suites, the reference saves and the automated in-game
   benchmark, and how to add tests, saves and recorded routes.
+- **[Keeping up with upstream](CONTRIBUTING.md#keeping-up-with-upstream-projects)**: Bloodborne-Android, its Rebuild
+  Tool, Lantern Engine and bloodborne_pc are still being developed. Watch their releases and port what helps; the table
+  there says which version of each was last reviewed.
 
 > **Only tested on the AYN Thor.** Every change in this fork was built and measured on one device (AYN Thor, Snapdragon 8
 > Gen 2, Adreno 740, the bundled Turnip driver). Other Adreno phones may run, run worse, or break. If something goes wrong
