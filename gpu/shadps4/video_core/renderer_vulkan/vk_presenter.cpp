@@ -403,9 +403,12 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
         image_size = vk::Extent2D{display.width, display.height};
         // bbport: the bug-report hotkey's screenshot of the upscaled frame (still in General here).
+        // Tagged with the format it is SHOWN in (view_info.format, the video out channel order), not
+        // display.format (the order it was rendered in): they differ, and the screen reads the bytes
+        // as view_info.format, so tagging with display.format swapped red and blue in the PNG.
         if (std::string shot; BugReport::TakeScreenshot(shot)) [[unlikely]] {
             RecordBugScreenshot(instance, draw_scheduler, display.image, vk::ImageLayout::eGeneral,
-                                display.width, display.height, display.format, std::move(shot));
+                                display.width, display.height, view_info.format, std::move(shot));
         }
         draw_scheduler.Record([image = display.image](vk::CommandBuffer cmdbuf) {
             const vk::ImageMemoryBarrier2 to_read{
