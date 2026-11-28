@@ -80,7 +80,13 @@ sdk=${ANDROID_SDK:-}
 [[ -n $sdk && -d $sdk ]] || { echo "Android SDK not found: set ANDROID_SDK" >&2; exit 1; }
 bt=$sdk/build-tools/${BB_BUILD_TOOLS:-36.0.0}
 android_jar=$sdk/platforms/${BB_PLATFORM:-android-36}/android.jar
-py=${BB_PYTHON:-$(command -v python3 || command -v python || true)}
+py=${BB_PYTHON:-}
+if [[ -z $py ]]; then   # the first python that really runs (Windows' WindowsApps python3 is a Store stub that only prints a hint)
+    for c in python3 python py; do
+        c=$(command -v $c) || continue
+        "$c" -c 'import sys' >/dev/null 2>&1 && { py=$c; break; }
+    done
+fi
 for f in "$bt/aapt.exe" "$bt/zipalign.exe" "$bt/d8.bat" "$bt/apksigner.bat" "$android_jar"; do
     [[ -f $f ]] || { echo "missing $f (ANDROID_SDK / BB_BUILD_TOOLS / BB_PLATFORM)" >&2; exit 1; }
 done
@@ -225,7 +231,7 @@ if (( runtime )); then
         cp $tree/tools/android/run-bionic.sh $s/bbport/run-bionic.sh; chmod 755 $s/bbport/run-bionic.sh
         cp $tree/tools/android/thor.ini $s/bbport/bbport.default.ini
         echo "TEST runtime built by build-apk.sh from $1 on $(date -u +%FT%TZ); no ps4-pkg-tool, libbloodframe: $([[ $4 == 1 ]] && echo built-from-pinned-commit || echo none); patch-parts: $([[ -n $3 ]] && echo "compiled from the user eboot.elf" || echo none)" > $s/bbport/licenses/TEST-RUNTIME.txt
-        if [[ -n $3 ]]; then python3 -I $tree/tools/android/build_patch_parts.py --out $s/bbport/patch-parts --eboot "$3" >/dev/null; ls $s/bbport/patch-parts | wc -l | sed "s/$/ patch-parts/"; fi
+        if [[ -n $3 ]]; then "$py" -I $tree/tools/android/build_patch_parts.py --out $s/bbport/patch-parts --eboot "$3" >/dev/null; ls $s/bbport/patch-parts | wc -l | sed "s/$/ patch-parts/"; fi
         tar -C $s --owner=0 --group=0 -czf $dst/runtime.payload bbport
         sha256sum $dst/runtime.payload | cut -d" " -f1 > $dst/runtime.sha256
         tar -tzf $dst/runtime.payload | grep -E "eboot|boot-linked|game/|save/" && { echo "refusing: game-derived name in archive" >&2; exit 1; } || true
