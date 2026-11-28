@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport (BB_FSR_DEPTH_COPY=1): the scene depth (its depth aspect, any depth format) copied into an
+// R32_SFLOAT image for FSR 3.1. FFX 1.1.4's Vulkan backend views every depth resource as
+// D32_SFLOAT, which is not a valid view of the game's D32_SFLOAT_S8_UINT depth; a colour R32 image
+// gets a plain R32_SFLOAT view instead.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D depth_tex;
+layout(binding = 1, r32f) uniform writeonly image2D result_img;
+layout(push_constant) uniform Constants {
+    uint unused;
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(result_img)))) {
+        return;
+    }
+    imageStore(result_img, pixel, vec4(texelFetch(depth_tex, pixel, 0).r, 0.0, 0.0, 0.0));
+}

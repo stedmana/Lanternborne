@@ -239,6 +239,31 @@ void CameraMotion::RecordMotion(vk::ImageView depth_view, vk::ImageView motion_v
     bool object_valid = false;
     const vk::ImageView object_view = object_motion && object_motion->Enabled()
         ? object_motion->PrepareRead(width, height, object_valid) : depth_view;
+    // bbport (upscaler lane): with object motion on, how many motion passes had this frame's
+    // object vectors at the motion pass's size. Without them every pixel gets camera motion only
+    // (a target of another size, or no motion draw this frame), silently. The first misses are
+    // printed with the size asked for; a summary about every 30 s.
+    if (object_motion && object_motion->Enabled()) {
+        static u64 passes = 0, with_objects = 0, told = 0;
+        static auto window = std::chrono::steady_clock::now();
+        ++passes;
+        if (object_valid) {
+            ++with_objects;
+        } else if (told < 3) {
+            ++told;
+            std::printf("Object motion: no object vectors at %ux%u in motion pass %llu (camera "
+                        "motion only this frame)\n",
+                        width, height, static_cast<unsigned long long>(passes));
+        }
+        if (const auto now = std::chrono::steady_clock::now();
+            now - window >= std::chrono::seconds(30)) {
+            std::printf("Object motion: object vectors in %llu of %llu motion passes (%ux%u)\n",
+                        static_cast<unsigned long long>(with_objects),
+                        static_cast<unsigned long long>(passes), width, height);
+            passes = with_objects = 0;
+            window = now;
+        }
+    }
     const PushConstants push{
         .reproject = Multiply(previous.view, current.inv_view),
         .proj = current.proj,

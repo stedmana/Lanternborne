@@ -13,7 +13,9 @@
 // parameters as push constants (no UBO), bounds checks (dispatch edge groups, the bottom-right
 // YCoCg fetch), alpha 1 in the output, the history read back with a Catmull-Rom filter
 // (historyFilter 1; 0 = upstream's single bilinear fetch, which softens a little more every frame).
-// The filter itself is upstream's.
+// The filter itself is upstream's. bbport BB_GSR2_BOX=<n>: the colour box's variance scale capped at
+// n (upstream: 20; at 2x per axis the box is then 20 deviations wide unless the pixel moves fast or
+// sits on a depth edge, so history fetched with a wrong motion vector is barely clamped).
 
 float FastLanczos(float base)
 {
@@ -56,6 +58,8 @@ layout(push_constant) uniform Params
     uint  sameCameraFrmNum;
     uint  reset;
     uint  historyFilter;
+    uint  dilate;        // gsr2_convert.comp only
+    float boxCap;        // BB_GSR2_BOX (upstream 20)
 } params;
 
 // bbport: the previous output through a Catmull-Rom kernel, the 9-tap form collapsed to 5 bilinear
@@ -90,7 +94,7 @@ void main()
 {
     if (any(greaterThanEqual(gl_GlobalInvocationID.xy, params.displaySize))) return;
     float Biasmax_viewportXScale = min(float(params.displaySize.x) / float(params.renderSize.x), 1.99);  //Biasmax_viewportXScale
-    float scalefactor = min(20.0, pow((float(params.displaySize.x) / float(params.renderSize.x)) * (float(params.displaySize.y) / float(params.renderSize.y)), 3.0));
+    float scalefactor = min(params.boxCap, pow((float(params.displaySize.x) / float(params.renderSize.x)) * (float(params.displaySize.y) / float(params.renderSize.y)), 3.0));
     float f2 = params.preExposure;            //1.0;   //preExposure
     vec2 HistoryInfoViewportSizeInverse = params.displaySizeRcp;
     vec2 HistoryInfoViewportSize = vec2(params.displaySize);
