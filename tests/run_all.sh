@@ -11,7 +11,7 @@
 #
 # What is NOT here (needs more than a host CPU): the Vulkan renderer tests (tests/test_scene_resolution.cpp, test_taa_shader.cpp,
 # test_camera_motion.cpp, test_translation_memory.cpp, test_motion_shaders.cpp: they link libbbgpu and need a Vulkan device), the
-# runtime tests that link libbbgpu (test_runtime.c, test_sema.c, test_online.c), tests/test_pad.c (needs SDL3) and the tests that need
+# runtime tests that link libbbgpu (test_runtime.c, test_sema.c, test_online.c) and the tests that need
 # the game or the Rebuild Tool. tests/run_device_tests.sh (run-device-tests.sh at the root) builds those with the NDK and runs them on the phone.
 set -uo pipefail
 cd -- "$(dirname -- "$0")/.."
@@ -69,6 +69,28 @@ t_content() {
 
 reg atlas           "Hunter's Atlas publisher: position, menu, event flags, game status (src/runtime_atlas.c)"
 t_atlas() { "$CC" "${CFLAGS[@]}" -Isrc tests/test_atlas.c -o "$(bin atlas)" && "$(bin atlas)"; }
+
+reg pad             "gamepad: pad file ABI, touchpad, controller mapping, keyboard/mouse bindings, camera, focus (src/runtime_pad.c; host SDL3 built once, dummy video + virtual joystick)"
+t_pad() {
+    local prefix=${BB_HOST_SDL3:-}
+    if [[ -z $prefix ]]; then
+        if pkg-config --exists sdl3 2>/dev/null; then prefix=system
+        else
+            prefix=$HOME/bbtests/.cache/sdl3/prefix
+            if [[ ! -f $prefix/lib/libSDL3.a ]]; then
+                local src; src=$(ls -d "$HOME"/bbdeps/local-deps/android/bionic-src/SDL3-* 2>/dev/null | tail -n1)
+                [[ -n $src && -x $(command -v cmake) && -x $(command -v ninja) ]] || { skip "no host SDL3 (set BB_HOST_SDL3, or build-check --setup's SDL3 source + cmake/ninja)"; return; }
+                local b=$HOME/bbtests/.cache/sdl3/build; mkdir -p "$b"
+                cmake -S "$src" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" -DSDL_SHARED=OFF -DSDL_STATIC=ON                     -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF                     -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF -DSDL_RENDER=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_ALSA=OFF -DSDL_JACK=OFF                     -DSDL_SNDIO=OFF -DSDL_LIBUDEV=OFF -DSDL_DBUS=OFF -DSDL_IBUS=OFF -DSDL_HIDAPI=ON -DSDL_HIDAPI_LIBUSB=OFF -DSDL_VIRTUAL_JOYSTICK=ON &&
+                    ninja -C "$b" && ninja -C "$b" install || return 1
+            fi
+        fi
+    fi
+    local inc=() lib=()
+    if [[ $prefix == system ]]; then read -r -a inc <<<"$(pkg-config --cflags sdl3)"; read -r -a lib <<<"$(pkg-config --libs sdl3)"
+    else inc=(-I"$prefix/include"); lib=("$prefix/lib/libSDL3.a" -ldl); fi
+    "$CC" "${CFLAGS[@]}" "${inc[@]}" -I. -Isrc tests/test_pad.c "${lib[@]}" -lm -o "$(bin pad)" && SDL_VIDEODRIVER=dummy timeout 120 "$(bin pad)"
+}
 
 reg net_threads     "host threads of the online module (src/runtime_thread.c)"
 t_net_threads() { "$CC" "${CFLAGS[@]}" -I. -Isrc tests/test_net_threads.c src/runtime_thread.c src/runtime_cpu.c -o "$(bin net_threads)" && "$(bin net_threads)"; }
