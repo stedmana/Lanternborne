@@ -228,7 +228,7 @@ static int reload_request(const char *path, FileSig *seen, int first) {
  * MSVC node layout: left, parent, right, color, isnil, key at +0x20, kind +0x28, data +0x30) is walked
  * once per group, the group's bytes are read once, and every flag of the group is taken from them. */
 static int group_data(uintptr_t head, uint32_t group, uint32_t stride, uintptr_t pool, uintptr_t *data) {
-    unsigned char node_bytes[0x38], found_bytes[0x38];
+    unsigned char node_bytes[0x38], found_bytes[0x38] = {0}; /* {0}: GCC -Werror=maybe-uninitialized (have_found guards it) */
     uintptr_t node = ptr(head + 8);
     int stopped = 0, have_found = 0;
     for (int depth = 0; depth < 64; ++depth) {

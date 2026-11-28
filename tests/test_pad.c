@@ -11,6 +11,8 @@ void bbgpu_camera_turn(float right_degrees, float down_degrees) { (void)right_de
 int bbgpu_camera_flick(float *x, float *y) { (void)x; (void)y; return 0; }
 int bbgpu_bench_pad(uint32_t *buttons, uint8_t *axes, uint8_t *l2, uint8_t *r2) { (void)buttons; (void)axes; (void)l2; (void)r2; return 0; }
 void bbgpu_bench_go(void) {}
+/* runtime_pad.c reports the guest heap through the guest CPU (an x86 call into the game): nothing to call here, and the test never enables it. */
+uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t *args) { (void)fn; (void)count; (void)args; return (uint64_t)-1; }
 void bbgpu_bug_mark(unsigned n, unsigned block) { (void)n; (void)block; }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
     (void)table; (void)count; (void)name;

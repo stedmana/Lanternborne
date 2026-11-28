@@ -13,8 +13,6 @@ int main(int argc, char** argv) {
     using namespace Shader;
     const std::filesystem::path dir = argc > 1 ? argv[1] : ".";
     std::filesystem::create_directories(dir);
-    MotionVectors::params_address = 0x10000;
-    MotionVectors::positions_address = 0x20000;
     for (bool vertex : {true, false}) {
         for (bool motion : {false, true}) {
             Info info{};

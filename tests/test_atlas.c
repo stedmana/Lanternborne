@@ -10,7 +10,7 @@
 #ifndef _WIN32
 enum { ImageSize = 0x5562900, Groups = 400, Stride = 128 };
 static unsigned char *image;
-static unsigned char *chr_obj, *transform_obj, *menu_obj, *manager;
+static unsigned char *chr_obj, *transform_obj, *menu_obj, *manager, *game_record;
 
 static void poke64(uintptr_t at, uint64_t v) { memcpy((void *)at, &v, 8); }
 static void poke32(uintptr_t at, uint32_t v) { memcpy((void *)at, &v, 4); }
@@ -76,7 +76,7 @@ static void make_image(int short_sentinel) {
     pokef((uintptr_t)transform_obj + 0x1e4, 3.0f);
     pokef((uintptr_t)transform_obj + 0x1e8, 100.5f);
     poke32((uintptr_t)chr_obj + 0x3f8, 0x18000000u | 0x00030000u); /* area 24 */
-    menu_obj = calloc(1, 0x100);
+    menu_obj = calloc(1, 0x1700); /* also the menu manager the boss gauge hangs off (+0x1658) */
     poke64((uintptr_t)image + 0x5562878, (uintptr_t)menu_obj);
     poke32((uintptr_t)menu_obj + 0x54, 2);
     manager = calloc(1, 0x100);
@@ -84,6 +84,16 @@ static void make_image(int short_sentinel) {
     poke32((uintptr_t)manager + 0x1c, 1000);
     poke32((uintptr_t)manager + 0x20, Stride);
     poke64((uintptr_t)manager + 0x28, (uintptr_t)pool);
+    /* Game status (Lantern Engine game_status.cpp): GameDataMan -> player record (+8), and the boss gauge. */
+    memcpy(image + 0x131ef44, gauge_load_guard, sizeof(gauge_load_guard));
+    memcpy(image + 0x131ef59, gauge_store_guard, sizeof(gauge_store_guard));
+    unsigned char *game_data = calloc(1, 0x100);
+    game_record = calloc(1, 0x200);
+    poke64((uintptr_t)image + 0x553b130, (uintptr_t)game_data);
+    poke64((uintptr_t)game_data + 8, (uintptr_t)game_record);
+    poke32((uintptr_t)game_record + 0x84, 12);   /* insight */
+    poke32((uintptr_t)game_record + 0x90, 87);   /* level */
+    poke32((uintptr_t)game_record + 0x94, 40321); /* Blood Echoes */
     unsigned char *sentinel;
     if (short_sentinel) { /* 0x20 bytes before an inaccessible page: only the isnil byte can be read */
         unsigned char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -119,6 +129,38 @@ static void check_position(void) {
     pokef((uintptr_t)transform_obj + 0x1e0, -12.25f);
     read_position(&p);
     assert(p.valid);
+}
+static void check_status(void) {
+    Status st;
+    read_status(&st);
+    assert(st.level == 87 && st.insight == 12 && st.echoes == 40321 && st.boss == 0); /* gauge empty: id 0 */
+    /* The first slot with a target is the boss; a slot whose target is -1 is empty. */
+    poke32((uintptr_t)menu_obj + 0x1658 + 0x14, 2130); poke32((uintptr_t)menu_obj + 0x1658 + 0x14 + 4, -1);
+    poke32((uintptr_t)menu_obj + 0x1658 + 0x28, 2140); poke32((uintptr_t)menu_obj + 0x1658 + 0x28 + 4, 7);
+    read_status(&st);
+    assert(st.boss == 2140);
+    poke32((uintptr_t)menu_obj + 0x1658, 2100); poke32((uintptr_t)menu_obj + 0x1658 + 4, 5);
+    read_status(&st);
+    assert(st.boss == 2100);
+    memset(menu_obj + 0x1658, 0, 0x3c);
+    /* Values outside the player's ranges are refused, not published. */
+    poke32((uintptr_t)game_record + 0x90, 1000);
+    read_status(&st);
+    assert(st.level == 0 && st.insight == 0 && st.echoes == 0);
+    poke32((uintptr_t)game_record + 0x90, 87);
+    poke32((uintptr_t)game_record + 0x94, (uint32_t)-5);
+    read_status(&st);
+    assert(st.level == 0 && st.echoes == 0);
+    poke32((uintptr_t)game_record + 0x94, 40321);
+    /* No game data manager: zeros. */
+    poke64((uintptr_t)image + 0x553b130, 0);
+    read_status(&st);
+    assert(st.level == 0 && st.boss == 0);
+    unsigned char *man = calloc(1, 0x100);
+    poke64((uintptr_t)man + 8, (uintptr_t)game_record);
+    poke64((uintptr_t)image + 0x553b130, (uintptr_t)man);
+    read_status(&st);
+    assert(st.level == 87);
 }
 static void check_flags(const char *label) {
     char text[MaxFlags * 12];
@@ -183,12 +225,13 @@ static void check_file(void) {
     flag_count = 3;
     request_gen = 9;
     flag_values[0] = 1; flag_values[1] = 0; flag_values[2] = -1;
-    publish(&p, 1);
-    publish(&p, 0);
+    Status status = {2140, 87, 12, 40321};
+    publish(&p, 1, &status);
+    publish(&p, 0, &status);
     uint32_t w[16];
     memcpy(w, map, sizeof(w));
     assert(w[0] == 0x54414242u && w[1] == 1 && w[2] == 4 && (w[2] & 1) == 0 && w[3] == 1 && w[8] == 0x18000000u);
-    assert(w[9] == 0 && w[10] == 2 && w[11] == 9 && w[12] == 3 && w[13] == 0 && w[14] == 0 && w[15] == 0);
+    assert(w[9] == 0 && w[10] == 2 && w[11] == 9 && w[12] == 3 && w[13] == 2140 && w[14] == (87u | 12u << 16) && w[15] == 40321);
     float x;
     memcpy(&x, &w[4], 4);
     assert(x == 1.0f && (int8_t)map[64] == 1 && (int8_t)map[65] == 0 && (int8_t)map[66] == -1);
@@ -235,6 +278,7 @@ int main(void) {
         assert(!pipe2(probe_pipe, O_NONBLOCK | O_CLOEXEC));
         assert(bind_image(image, ImageSize) && menu_slot && flags_supported);
         check_position();
+        check_status();
         check_flags("pipe");
         /* Unmapped memory is refused, not faulted on. */
         unsigned char b;
