@@ -76,7 +76,7 @@ at start (row 1-7). The `tools/android/build_patch_parts.py` output is the data 
 | Computed detours and redirects, default Android configuration | 6 + 48 (frame rate) + 5 (guards) = 59, plus 2 scene immediates when a render size is set | hook slots (3 + 5 + 2 sites) and a variant (2 byte patches, 48 redirects) |
 | Computed, optional | 10 display (aspect other than 16:9) | hook slots |
 | Computed, diagnostic or x86-64 only | 2 game menu (x86-64), 513 Gnm census (`BB_GNM_CENSUS`), 2 free check (`BB_FREE_CHECK`, x86-64) | not handled (a function patched by them runs on the fallback) |
-| Data writes | 6 malloc table slots, 2 cheat flag bytes, 1 THD byte | not code |
+| Data writes | 6 malloc table slots, 2 cheat flag bytes, 1 THD byte; rodata at load: the model LOD reference height (0x4929c1c, `model_lod_range`) | not code |
 
 ## 2. What is native now
 

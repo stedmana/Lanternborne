@@ -153,10 +153,11 @@ with adb:
 
 ## Settings and performance
 
-The defaults are tuned on the AYN Thor: **GSR 2 Performance** at 1080p output (a 960×540 scene), costly effects off, lowest model detail, 60 FPS limit. Updating from 0.10.x or older switches the upscaler to GSR 2 once; you can change it back in Graphics settings.
+The defaults are tuned on the AYN Thor: **GSR 2 Performance** at 1080p output (a 960×540 scene), costly effects off, model detail distance 50 %, 60 FPS limit. Updating from 0.10.x or older switches the upscaler to GSR 2 once; you can change it back in Graphics settings.
 
 - **Upscaler presets** set the scene size relative to the output: Quality 67%, Balanced 59%, Performance 50%, Ultra Performance 33%.
 - **Model detail** matters more than resolution on the Thor: the GPU spends most of its time on geometry.
+- **Model detail distance** (50 % on the Thor) makes every model switch to its simpler version at half its usual distance: on the Thor about +7 % (Old Yharnam) to +40 % (a wide Cathedral Ward view) over the game's own detail, 45-80 % of what **Lowest** gains, with nothing near you changed. **Lower/Lowest** model detail force the simpler meshes on all map parts at every distance: parts without one vanish (stair steps) and the ground can look higher than where the hunter stands.
 - **Above 1080p** uses much more memory: stay at 1080p or below with less than 12 GB of RAM.
 - **Keep game speed when FPS drops** (on): the game keeps its speed down to 20 FPS. Turn it off if physics misbehave.
 

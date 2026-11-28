@@ -79,6 +79,9 @@ struct Values {
     /// Applied at start (patches.py); the menu shows when a restart is needed.
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
+    /// Model LOD distance, percent of the game's (25 .. 100): every model drops to a lower detail level at this share of
+    /// its own distance; near models keep full detail (bbport_lantern_hooks.cpp, a data write at start).
+    std::atomic<int> model_lod_range{100};
     /// The sun shadow cascades' distances x this (0.25 .. 2, 1 the game's; Lantern Engine graphics.cpp). Live, through a
     /// native hook slot (bbport_lantern_hooks.cpp); bbport.ini shadow_distance, BB_SHADOW_DISTANCE.
     std::atomic<float> shadow_distance{1.0f};
@@ -105,6 +108,7 @@ struct Values {
     bool startup_object_motion = true;
     bool startup_effects[EffectCount]{};
     int startup_model_lod = 0;
+    int startup_model_lod_range = 100;
     int startup_output_res = OutputDefault;
     int startup_live_resolution = 0;
 };

@@ -593,6 +593,28 @@ void Menu() {
         }
         ImGui::EndCombo();
     }
+    // bbport: model LOD distance (bbport_lantern_hooks.cpp, a data write at start): every model switches to its lower
+    // detail meshes at this share of its distance; near models keep full detail.
+    const char* ranges[] = {BbSettings::MenuText("Game default", "Как в игре"), "75%", "50%", "25%"};
+    static constexpr int range_values[] = {100, 75, 50, 25};
+    int range_index = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (range_values[i] == s.model_lod_range) range_index = i;
+    }
+    if (ImGui::BeginCombo(BbSettings::MenuText("Model detail distance", "Дальность детализации моделей"),
+                          ranges[range_index])) {
+        for (int i = 0; i < 4; ++i) {
+            if (ImGui::Selectable(ranges[i], i == range_index)) {
+                Store(s.model_lod_range, range_values[i], true);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    Hint(BbSettings::MenuText(
+        "Lower: models switch to their simpler meshes nearer the camera (faster). Unlike Lower/Lowest model detail, "
+        "nothing near you changes: the ground stays under your feet and no part disappears.",
+        "Меньше: модели переходят на упрощённые сетки ближе к камере (быстрее). В отличие от пониженной детализации, "
+        "рядом ничего не меняется: земля остаётся под ногами, детали не пропадают."));
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
         const auto& effect = BbSettings::Effects[e];
         Checkbox(BbSettings::MenuText(effect.label, effect.label_ru), s.effects[e]);
@@ -630,6 +652,7 @@ void Menu() {
 
     bool restart =
         s.object_motion != s.startup_object_motion || s.model_lod != s.startup_model_lod ||
+        s.model_lod_range != s.startup_model_lod_range ||
         s.live_resolution != s.startup_live_resolution || BbSettings::ResolutionNeedsRestart();
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
         restart |= s.effects[e] != s.startup_effects[e] && !live_effect(e);

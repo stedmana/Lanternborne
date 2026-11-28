@@ -174,6 +174,10 @@ final class SettingsDialog {
     private static final String[] SHADOW_NAMES={"Short (faster)","Shorter","Game default","Longer"};
     private static final String[] LOD_VALUES={"-2","0","1","2"};
     private static final String[] LOD_NAMES={"Highest","Game default","Lower","Lowest"};
+    /** model_lod_range: every model switches to its lower detail meshes at this percentage of the game's distances
+     *  (bbport_lantern_hooks.cpp, a data write at start; near models keep full detail, nothing vanishes). */
+    private static final String[] RANGE_VALUES={"100","75","50","25"};
+    private static final String[] RANGE_NAMES={"Game default","75 %","50 %","25 % (fastest)"};
     /** texture_quality: big mipmapped textures leave out their top levels (half: one, quarter: two); auto (the default) is half on a
      *  phone with 12 GB of RAM or less. run-bionic.sh turns it into BB_TEXTURE_QUALITY; it applies at the next start. */
     private static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
@@ -186,17 +190,17 @@ final class SettingsDialog {
      *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
     private static final String[][] LOOKS={
         {"Battery","output_res=h720","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
-         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=2","anisotropy=0"},
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0"},
         {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
-         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=1","anisotropy=2"},
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=75","anisotropy=2"},
         {"Quality","output_res=h1440","upscaler=gsr2","preset=1","fps_limit=30","effect_chromatic_aberration=0","effect_dof=1",
-         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=4"},
+         "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=100","anisotropy=4"},
         {"Original","effect_chromatic_aberration=1","effect_dof=1","effect_motion_blur=1","effect_ssao=1","effect_game_aa=1",
-         "effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","anisotropy=0"},
+         "effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=100","anisotropy=0"},
     };
     /** The settings a look changes: kept in looks-previous.ini before the first look is applied ("Back to my settings"). */
     private static final String[] LOOK_KEYS={"output_res","upscaler","preset","fps_limit","effect_chromatic_aberration","effect_dof",
-        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","anisotropy"};
+        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy"};
     private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
 
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
@@ -273,7 +277,7 @@ final class SettingsDialog {
     static {
         MISSING.put("effect_fix_ebrietas","1"); MISSING.put("anisotropy","0"); MISSING.put("jump_button","0"); MISSING.put("lamp2lamp","0");
         MISSING.put("sprint_at_once","0"); MISSING.put("messenger_skins","0"); MISSING.put("all_languages","0");
-        MISSING.put("old_hunters_edition","0"); MISSING.put("hdr_output","0");
+        MISSING.put("old_hunters_edition","0"); MISSING.put("hdr_output","0"); MISSING.put("model_lod_range","100");
         for (String[] c:LANTERN_CHOICES) MISSING.put(c[0],c[2]);
     }
     /** The choice of a LANTERN_CHOICES row that holds `value` (compared as numbers: "1.00" is "1"), else the game's own. */
@@ -584,6 +588,13 @@ final class SettingsDialog {
         for (int i=0;i<LOD_VALUES.length;++i) if (LOD_VALUES[i].equals(get("model_lod","0"))) lod=i;
         final RadioGroup lods=choices(box,LOD_NAMES,lod);
 
+        heading(box,"Model detail distance");
+        final RadioGroup ranges=choices(box,RANGE_NAMES,indexOf(RANGE_VALUES,get("model_lod_range","100"),0));
+        TextView rangeNote=new TextView(activity); rangeNote.setTextSize(13); rangeNote.setAlpha(0.7f);
+        rangeNote.setText("Models switch to their simpler versions nearer the camera: faster, and unlike Lower/Lowest model detail "
+            +"nothing near you changes (the ground stays under your feet, no part disappears).");
+        box.addView(rangeNote);
+
         heading(box,"Shadow distance");
         int shadow=2;
         for (int i=0;i<SHADOW_VALUES.length;++i) if (Math.abs(floatOr(get("shadow_distance","1"),1f)-Float.parseFloat(SHADOW_VALUES[i]))<0.01f) shadow=i;
@@ -685,6 +696,7 @@ final class SettingsDialog {
                     presets.check(presets.getChildAt(i).getId());
                 } else if (key.equals("fps_limit")) fpsLimit.check(fpsLimit.getChildAt(indexOf(FPS_VALUES,v,0)).getId());
                 else if (key.equals("model_lod")) lods.check(lods.getChildAt(indexOf(LOD_VALUES,v,1)).getId());
+                else if (key.equals("model_lod_range")) ranges.check(ranges.getChildAt(indexOf(RANGE_VALUES,v,0)).getId());
                 else if (key.equals("anisotropy")) aniso.check(aniso.getChildAt(indexOf(ANISO_VALUES,v,0)).getId());
                 else for (int i=0;i<EFFECTS.length;++i) if (EFFECTS[i][0].equals(key)) effects[i].setChecked("1".equals(v));
             }
@@ -741,6 +753,7 @@ final class SettingsDialog {
                 if (hdrDisplay) changed.put("hdr_output",hdr.isChecked() ? "1" : "0");
                 for (int i=0;i<EFFECTS.length;++i) changed.put(EFFECTS[i][0],effects[i].isChecked() ? "1" : "0");
                 changed.put("model_lod",LOD_VALUES[Math.max(0,checkedIndex(lods))]);
+                changed.put("model_lod_range",RANGE_VALUES[Math.max(0,checkedIndex(ranges))]);
                 changed.put("shadow_distance",SHADOW_VALUES[Math.max(0,checkedIndex(shadows))]);
                 changed.put("texture_quality",TEXTURE_VALUES[Math.max(0,checkedIndex(textures))]);
                 changed.put("anisotropy",ANISO_VALUES[Math.max(0,checkedIndex(aniso))]);
@@ -774,7 +787,7 @@ final class SettingsDialog {
         out.add("# The settings before a look preset was applied (Graphics settings: Back to my settings).");
         for (String key:LOOK_KEYS) {
             String fallback=key.equals("output_res") ? "1920x1080" : key.equals("upscaler") ? "gsr2" : key.equals("preset") ? "3"
-                : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("anisotropy") ? "0"
+                : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("model_lod_range") ? "100" : key.equals("anisotropy") ? "0"
                 : key.equals("effect_ssr") ? "0" : "1";
             out.add(key+"="+get(key,fallback));
         }
