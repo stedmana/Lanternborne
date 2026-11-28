@@ -21,10 +21,10 @@ public final class ProjectLinksTest {
             eq("issuesNew " + shown, "", ProjectLinks.issuesNew(bad));
             eq("page " + shown, "", ProjectLinks.page(bad));
         }
-        // The checked-in default (this test is compiled with it): not set up, so the app contacts no repository.
-        eq("default repo", "", ProjectLinks.repo());
-        eq("default configured", "false", String.valueOf(ProjectLinks.configured()));
-        eq("default downloads", "", ProjectLinks.downloads());
+        // The checked-in default (this test is compiled with it): the project repository.
+        eq("default repo", "stedmana/Lanternborne", ProjectLinks.repo());
+        eq("default configured", "true", String.valueOf(ProjectLinks.configured()));
+        eq("default downloads", "https://github.com/stedmana/Lanternborne/releases/download/", ProjectLinks.downloads());
         if (failed != 0) { System.out.println(failed + " failed"); System.exit(1); }
         System.out.println("ProjectLinksTest: all passed");
     }
