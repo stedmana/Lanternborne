@@ -16,6 +16,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <vk_mem_alloc.h>
 
+// Bloodborne's buffer copy shader (gpu/games/bloodborne profile); the test used to take it from a global the profile code no longer has.
+constexpr u64 CopyShaderHash=0xfefebf9f;
 int main(int argc, char** argv) {
     using namespace Vulkan;
     using namespace Shader;
@@ -68,7 +70,7 @@ int main(int argc, char** argv) {
 
     Info info{};
     info.hw_stage=HwStage::Compute; info.sw_stage=SwStage::Compute;
-    info.pgm_hash=BufferCopyShaderHash; info.uses_paged_buffers=true;
+    info.pgm_hash=CopyShaderHash; info.uses_paged_buffers=true;
     for (u32 i=0;i<3;++i) {
         BufferResource buffer{};
         buffer.buffer_type=i==2 ? BufferType::BdaPagetable : BufferType::Guest;
@@ -93,6 +95,7 @@ int main(int argc, char** argv) {
     RuntimeInfo runtime{}; runtime.Initialize(info.hw_stage,info.sw_stage);
     runtime.hw.cs.workgroup_size={1,1,1};
     Profile profile{}; profile.supported_spirv=0x00010600; profile.support_int64=true;
+    profile.buffer_copy_shader_hash=CopyShaderHash;
     profile.paged_buffers=true; profile.sparse_page_shift=16;
     Backend::Bindings bindings{};
     const auto code=Backend::SPIRV::EmitSPIRV(profile,runtime,program,bindings);
