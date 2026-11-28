@@ -71,12 +71,14 @@ bool UiFormatList() {
     return on;
 }
 
-/// bbport (upscaler lane) BB_FSR_FP32=1: FSR 3.1 is created without shaderFloat16, so FFX picks its
-/// FP32 shader permutations (A/B for the blocky corruption seen on Turnip; it chooses FP16 there).
+/// bbport (upscaler lane) BB_FSR_FP32 (default on; =0: FP16 as before): FSR 3.1 is created without
+/// shaderFloat16, so FFX picks its FP32 shader permutations. FFX chooses FP16 on Turnip, and those
+/// left fine black speckle in FSR's output on the Thor (blockdetect median 2.79 -> 2.26 with FP32;
+/// analysis/progress/upscaler.md). Cost within noise.
 bool FsrFp32() {
     static const bool on = [] {
         const char* v = std::getenv("BB_FSR_FP32");
-        return v && v[0] == '1';
+        return !v || v[0] != '0';
     }();
     return on;
 }
@@ -91,14 +93,15 @@ bool FsrRcasOff() {
     return on;
 }
 
-/// bbport (upscaler lane) BB_FSR_DEPTH_COPY=1: FSR 3.1 gets a D32_SFLOAT copy of the scene depth.
-/// FFX 1.1.4's Vulkan backend makes every view of a depth resource as D32_SFLOAT; the game's depth
-/// is D32_SFLOAT_S8_UINT, and such a view of it is not valid Vulkan (D/S formats are not compatible
-/// with any other), so what FSR reads is up to the driver.
+/// bbport (upscaler lane) BB_FSR_DEPTH_COPY (default on; =0: the game's depth as before): FSR 3.1 gets
+/// an R32_SFLOAT copy of the scene depth. FFX 1.1.4's Vulkan backend makes every view of a depth
+/// resource as D32_SFLOAT; the game's depth is D32_SFLOAT_S8_UINT, and such a view of it is not valid
+/// Vulkan (D/S formats are not compatible with any other), so what FSR reads is up to the driver
+/// (blockdetect median 2.79 -> 2.07 with the copy, 1.99 with FP32 too; GSR 2 1.66).
 bool FsrDepthCopy() {
     static const bool on = [] {
         const char* v = std::getenv("BB_FSR_DEPTH_COPY");
-        return v && v[0] == '1';
+        return !v || v[0] != '0';
     }();
     return on;
 }
@@ -777,8 +780,8 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled() && !FsrFp32();
     if (!use_fsr4 && !use_taa) {
         std::printf("Upscaler: FSR 3 shaders %s\n",
-                    device_info.shaderFloat16Enabled ? "FP16 (BB_FSR_FP32=1: FP32)"
-                                                     : "FP32 (BB_FSR_FP32 or no shaderFloat16)");
+                    device_info.shaderFloat16Enabled ? "FP16 (BB_FSR_FP32=0)"
+                                                     : "FP32 (the default; BB_FSR_FP32=0: FP16)");
     }
     device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
     device_info.synchronization2Enabled = VK_TRUE;
@@ -2543,7 +2546,7 @@ void TemporalUpscaler::RunScaled() {
             }));
             fsr_depth_width = source_width;
             fsr_depth_height = source_height;
-            std::printf("Upscaler: FSR 3 reads an R32_SFLOAT copy of the %s depth (BB_FSR_DEPTH_COPY)\n",
+            std::printf("Upscaler: FSR 3 reads an R32_SFLOAT copy of the %s depth (the default; BB_FSR_DEPTH_COPY=0: the depth itself)\n",
                         vk::to_string(depth_format).c_str());
         }
         scheduler.RecordCrumb({.name = "FSR depth copy"},
@@ -2641,7 +2644,7 @@ void TemporalUpscaler::RunScaled() {
             if (format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint ||
                 format == vk::Format::eD16UnormS8Uint) {
                 problems += " depth/stencil format: FFX views it as D32_SFLOAT (invalid Vulkan; "
-                            "BB_FSR_DEPTH_COPY=1);";
+                            "BB_FSR_DEPTH_COPY=0 set);";
             }
             std::printf("Upscaler: FSR 3 input %s: %s %ux%u, usage %s%s%s\n", name,
                         vk::to_string(format).c_str(), image.extent.width, image.extent.height,
