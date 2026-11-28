@@ -355,6 +355,7 @@ BB_MENU_KEYS_FILE	string	native
 BB_MENU_LANGUAGE	string	native
 BB_METER	bool	native
 BB_MIP_BIAS	string	native
+BB_MODEL_LOD_RANGE	string	native
 BB_MODS_DIR	bool	native,shell
 BB_MOD_TRACE	bool	native,shell
 BB_MOTION_INSTANCE_HASH	bool	native
