@@ -1,0 +1,6 @@
+# Scripts must keep LF (they run in WSL/Linux); the recorded routes are byte-exact data (their sha256 is in the docs).
+* text=auto eol=lf
+bench/routes/* -text
+saves/*/* -text
+saves/*/manifest.sha256 text eol=lf
+saves/*/README.md text eol=lf
