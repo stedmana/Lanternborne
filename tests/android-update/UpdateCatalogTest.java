@@ -65,6 +65,21 @@ public final class UpdateCatalogTest {
         eq("no digest", "", r.sha256);
         eq("no apk", null, UpdateCatalog.parse(list(release("android-3.0.2", false, false, "x")), OURS));
 
+        // The notes are shown as plain text: GitHub's Markdown is read, not shown raw.
+        eq("bold", "Lanternborne 3.0.1 makes reports better.", UpdateCatalog.plainText("**Lanternborne 3.0.1** makes reports better.").trim());
+        eq("heading", "What's new", UpdateCatalog.plainText("## What's new").trim());
+        eq("quote", "Only tested on the AYN Thor.", UpdateCatalog.plainText("> **Only tested** on the AYN Thor.").trim());
+        eq("link", "please open an issue now", UpdateCatalog.plainText("please [open an issue](https://github.com/a/b/issues/new) now").trim());
+        eq("code", "install Bloodborne-3.0.1.apk over it", UpdateCatalog.plainText("install `Bloodborne-3.0.1.apk` over it").trim());
+        eq("bullets", "• From 3.0.0: Menu\n    ◦ sub item", UpdateCatalog.plainText("- **From 3.0.0:** Menu\n  - sub item").trim());
+        eq("italics", "an emphasis here", UpdateCatalog.plainText("an *emphasis* here").trim());
+        eq("no italics in words", "file_name_here and 2*3*4", UpdateCatalog.plainText("file_name_here and 2*3*4").trim());
+        eq("rule", "a\n\nb", UpdateCatalog.plainText("a\n---\nb").trim());
+        eq("fence dropped, code kept", "x = 1", UpdateCatalog.plainText("```\nx = 1\n```").trim());
+        r = UpdateCatalog.parse(list(release("android-3.0.1", false, false, "## Update\\n\\n- **From 3.0.0:** Menu → **Check for updates**",
+                asset(OURS, "android-3.0.1", "Bloodborne-3.0.1.apk", 5, null))), OURS);
+        eq("notes as text", "Update\n\n• From 3.0.0: Menu → Check for updates", r.notes);
+
         if (failed != 0) { System.out.println(failed + " failed"); System.exit(1); }
         System.out.println("UpdateCatalogTest: all passed");
     }

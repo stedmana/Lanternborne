@@ -89,10 +89,34 @@ final class UpdateCatalog {
     }
     /** org.json's optString turns a JSON null into "null". */
     private static String text(JSONObject o,String key) { return o.isNull(key) ? "" : o.optString(key); }
-    /** The release's text as plain lines: no carriage returns, no runs of blank lines, trimmed to a length a dialog can scroll. */
+    /** The release's text as plain lines: the Markdown read as text (plainText), no carriage returns, no runs of blank lines,
+     *  trimmed to a length a dialog can scroll. */
     private static String notes(String body) {
-        String s=body.replace("\r\n","\n").replace('\r','\n').replaceAll("\n{3,}","\n\n").trim();
+        String s=plainText(body.replace("\r\n","\n").replace('\r','\n')).replaceAll("\n{3,}","\n\n").trim();
         return s.length()>NOTES ? s.substring(0,NOTES).trim()+"…" : s;
+    }
+    /** GitHub's Markdown as the plain text a TextView shows: headings without #, "> " quotes and emphasis marks dropped,
+     *  [text](url) as text, `code` without backticks, list items as bullets (• and, indented, ◦). Code fences are left out. */
+    static String plainText(String md) {
+        StringBuilder out=new StringBuilder();
+        boolean fence=false;
+        for (String line:md.split("\n",-1)) {
+            if (line.trim().startsWith("```")) { fence=!fence; continue; }
+            if (!fence) {
+                String t=line.replaceFirst("^\\s{0,3}>\\s?","");                              // quote
+                t=t.replaceFirst("^\\s{0,3}#{1,6}\\s+","").replaceFirst("\\s+#+\\s*$","");     // heading
+                java.util.regex.Matcher item=java.util.regex.Pattern.compile("^(\\s*)[-*+]\\s+(.*)$").matcher(t);
+                if (item.matches()) t=(item.group(1).length()>=2 ? "    ◦ " : "• ")+item.group(2);
+                t=t.replaceAll("!?\\[([^\\]]*)\\]\\([^)]*\\)","$1");                           // links and images
+                t=t.replaceAll("\\*\\*(.+?)\\*\\*","$1").replaceAll("__(.+?)__","$1");          // bold
+                t=t.replaceAll("(?<![\\w*])\\*(?!\\s)(.+?)(?<!\\s)\\*(?![\\w*])","$1");          // italics
+                t=t.replaceAll("`([^`]*)`","$1");                                               // code
+                if (t.matches("\\s*([-*_])\\s*(\\1\\s*){2,}")) t="";                            // a rule
+                line=t;
+            }
+            out.append(line).append('\n');
+        }
+        return out.toString();
     }
 
     /** Asks GitHub for the newest release (null: none published). Blocks: not for the UI thread. An

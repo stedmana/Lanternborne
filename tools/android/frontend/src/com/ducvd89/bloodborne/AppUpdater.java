@@ -51,6 +51,8 @@ final class AppUpdater {
     private final Activity activity;
     private final Host host;
     private final String installed;
+    /** The app's label ("Lanternborne"), for the messages. */
+    private final String name;
     private final Handler main=new Handler(Looper.getMainLooper());
     private AlertDialog dialog, progress;
     private BroadcastReceiver receiver;
@@ -67,6 +69,28 @@ final class AppUpdater {
         try { version=activity.getPackageManager().getPackageInfo(activity.getPackageName(),0).versionName; }
         catch (Exception ignored) {}
         installed=version==null ? "0" : version;
+        String label="Lanternborne";
+        try { CharSequence l=activity.getApplicationInfo().loadLabel(activity.getPackageManager()); if (l!=null && l.length()>0) label=l.toString(); }
+        catch (Exception ignored) {}
+        name=label;
+    }
+
+    /** A side-by-side test package (tools/dev/build-apk.sh's applicationId suffix ".test"): release APKs cannot update it. */
+    static boolean testPackage(String pkg) { return pkg!=null && pkg.endsWith(".test"); }
+    /** The downloaded APK's package when it is not this app's (null: the same, or it cannot be read: Android checks again). */
+    private String otherPackage(File apk) {
+        try {
+            android.content.pm.PackageInfo info=activity.getPackageManager().getPackageArchiveInfo(apk.getPath(),0);
+            if (info==null || info.packageName==null || info.packageName.equals(activity.getPackageName())) return null;
+            return info.packageName;
+        } catch (Exception e) { return null; }
+    }
+    /** The release's GitHub page in the browser (a test build's way to the update). */
+    private void openReleasePage(UpdateCatalog.Release release) {
+        String page=ProjectLinks.page();
+        if (page.isEmpty()) return;
+        try { activity.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(page+"/releases/tag/android-"+release.version))); }
+        catch (Exception e) { notice("Cannot open the browser",page+"/releases"); }
     }
 
     /** The installed versionName. */
@@ -148,12 +172,18 @@ final class AppUpdater {
         TextView notes=new TextView(activity); notes.setTextSize(13); notes.setPadding(0,dp(10),0,dp(10));
         notes.setText(release.notes.isEmpty() ? "No release notes." : release.notes);
         TextView warning=new TextView(activity); warning.setTextSize(13); warning.setAlpha(0.7f);
-        warning.setText("Installing closes the game: any unsaved progress is lost. Your settings and saves are kept.");
+        final boolean testBuild=testPackage(activity.getPackageName());
+        warning.setText(testBuild
+            ? "This is a test build ("+activity.getPackageName()+"). A release installs as the separate app without the .test suffix, "
+              +"so it cannot update this one: get it from the release page."
+            : "Installing closes the game: any unsaved progress is lost. Your settings and saves are kept.");
         box.addView(head); box.addView(notes); box.addView(warning);
         ScrollView scroll=new ScrollView(activity); scroll.addView(box);
         dialog=builder().setTitle("Update available").setView(scroll)
             .setNegativeButton("Later",null)
-            .setPositiveButton("Download and install",(d,w) -> begin(release)).create();
+            .setPositiveButton(testBuild ? "Open release page" : "Download and install",(d,w) -> {
+                if (testBuild) openReleasePage(release); else begin(release);
+            }).create();
         dialog.setOnKeyListener((d,code,e) -> { // B closes it, like the drawer
             if (code!=KeyEvent.KEYCODE_BUTTON_B && e.getScanCode()!=305) return false;
             if (e.getAction()==KeyEvent.ACTION_UP) dialog.dismiss();
@@ -170,8 +200,8 @@ final class AppUpdater {
     private void withPermission(Runnable next) {
         if (allowed()) { next.run(); return; }
         builder().setTitle("Allow installing updates")
-            .setMessage("Android needs your permission for Bloodborne to install its own update. "
-                +"In the next screen, allow \"Install unknown apps\" for Bloodborne, then come back.")
+            .setMessage("Android needs your permission for "+name+" to install its own update. "
+                +"In the next screen, allow \"Install unknown apps\" for "+name+", then come back.")
             .setNegativeButton("Cancel",null)
             .setPositiveButton("Open settings",(d,w) -> {
                 afterPermission=next;
@@ -180,7 +210,7 @@ final class AppUpdater {
                         Uri.parse("package:"+activity.getPackageName())));
                 } catch (Exception e) {
                     afterPermission=null;
-                    notice("Cannot open the settings","Allow Bloodborne to install unknown apps in Android's settings, then try again.");
+                    notice("Cannot open the settings","Allow "+name+" to install unknown apps in Android's settings, then try again.");
                 }
             }).setOnDismissListener(d -> host.closed()).show();
     }
@@ -189,7 +219,7 @@ final class AppUpdater {
         Runnable next=afterPermission;
         if (next==null) return;
         afterPermission=null;
-        if (allowed()) next.run(); else toast("Installing updates is not allowed for Bloodborne");
+        if (allowed()) next.run(); else toast("Installing updates is not allowed for "+name);
     }
 
     // ---- Download ----
@@ -259,6 +289,13 @@ final class AppUpdater {
                 download=null;
                 if (!live() || stopped) { if (!ok) apk.delete(); return; }
                 if (!ok) { notice("Update not downloaded",problem); return; }
+                String other=otherPackage(apk);
+                if (other!=null) {
+                    apk.delete();
+                    notice("Update is for another app","This download is "+other+", but this app is "+activity.getPackageName()
+                        +" (a test build), so Android cannot install it as an update. Install it from the release page; it installs beside this app.");
+                    return;
+                }
                 confirm(release,apk,checked);
             });
         },"Update-download");
@@ -268,9 +305,9 @@ final class AppUpdater {
     // ---- Install ----
     /** The APK is downloaded and checked: the last question before the game closes. */
     private void confirm(UpdateCatalog.Release release,File apk,String sha) {
-        builder().setTitle("Install Bloodborne "+release.version+"?")
+        builder().setTitle("Install "+name+" "+release.version+"?")
             .setMessage("The download is complete and verified. Installing closes the game: any unsaved progress is lost. "
-                +"Android asks you to confirm, then Bloodborne starts again as the new version.")
+                +"Android asks you to confirm, then "+name+" starts again as the new version.")
             .setCancelable(false)
             .setNegativeButton("Cancel",(d,w) -> apk.delete())
             .setPositiveButton("Install",(d,w) -> withPermission(() -> install(release,apk,sha)))
@@ -345,7 +382,7 @@ final class AppUpdater {
                 session=-1;
                 if (status==PackageInstaller.STATUS_SUCCESS) return; // the new version replaces this process
                 if (status==PackageInstaller.STATUS_FAILURE_ABORTED) {
-                    if (live()) notice("Update cancelled","The update was not installed. Bloodborne "+installed+" stays.");
+                    if (live()) notice("Update cancelled","The update was not installed. "+name+" "+installed+" stays.");
                     host.restartGame();
                     return;
                 }
