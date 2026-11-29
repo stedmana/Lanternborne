@@ -19,6 +19,33 @@ export HOME="$files/home/bbport"
 export TMPDIR="$files/tmp" XDG_RUNTIME_DIR="$files/tmp"
 mkdir -p "$HOME" "$TMPDIR" "$base/user" "$base/logs" "$base/logs/failed-shaders"
 
+# ---- GPU caches beside the game: user/cache (the game's shader records, the driver's pipeline cache, Mesa's cache)
+# is a link to <game folder>/lanternborne-cache, so uninstalling, reinstalling or updating the app keeps them (a new
+# install would otherwise compile every shader again while playing). The caches hold only what this phone made from
+# the player's own game. A cache left in the app's files from before is moved there once (files the folder already
+# has are kept). The app's own files stay the place when the game folder cannot be written (BB_SHARED_CACHE=0 also).
+shared_cache() {
+    [ "${BB_SHARED_CACHE:-1}" != 0 ] && [ -n "${BB_GAME_DIR:-}" ] && [ -d "$BB_GAME_DIR" ] || return 1
+    shared="$BB_GAME_DIR/lanternborne-cache"
+    mkdir -p "$shared" 2>/dev/null && : > "$shared/.nomedia" 2>/dev/null || return 1
+    own="$base/user/cache"
+    if [ -L "$own" ]; then
+        [ "$(readlink "$own")" = "$shared" ] && return 0
+        rm -f "$own"
+    elif [ -d "$own" ]; then
+        # Copy what the shared folder lacks, then remove the app's copy only when that worked.
+        cp -Rn "$own/." "$shared/" 2>/dev/null || { echo "GPU cache: could not move the app's cache to $shared; kept in the app"; return 1; }
+        rm -rf "$own"
+        echo "GPU cache: moved from the app's files to $shared"
+    fi
+    ln -s "$shared" "$own" || return 1
+}
+if shared_cache; then echo "GPU cache: $BB_GAME_DIR/lanternborne-cache (kept when the app is reinstalled)"
+else
+    [ -L "$base/user/cache" ] && rm -f "$base/user/cache"
+    mkdir -p "$base/user/cache"; echo "GPU cache: in the app's files (removed with the app)"
+fi
+
 # ---- Settings: bbport.ini (the app's settings screen writes it) turned into BB_* variables ----
 export BB_CONFIG="$base/bbport.ini"
 [ -f "$BB_CONFIG" ] || cp "$base/bbport.default.ini" "$BB_CONFIG"
@@ -437,7 +464,7 @@ export BB_PRESENT_SOCKET="$files/bbpresent.sock"
 export BB_SCREEN_W="${BB_SCREEN_W:-1280}" BB_SCREEN_H="${BB_SCREEN_H:-720}"
 # libbbgpu: SPIR-V of pipelines the driver rejects is written here (vk_shader_util.cpp).
 export BB_FAILED_SHADER_DIR="$base/logs/failed-shaders"
-# Mesa's (Turnip's) own shader disk cache, in the app's private files beside the game's GPU caches (user/cache:
+# Mesa's (Turnip's) own shader disk cache, beside the game's GPU caches (user/cache, in the game folder: see above;
 # <serial>-arm64/ shader records, <serial>-drv<id>.vkcache the driver's pipeline cache, saved during play;
 # BB_DRIVER_CACHE_SAVE=0 turns that off). Without a folder named here Mesa may keep no disk cache in an app.
 # The stock Qualcomm driver ignores both MESA_ variables.

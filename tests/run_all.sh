@@ -366,6 +366,13 @@ t_java_report() {
     BB_TEST_OUT=$OUT/java-report bash tests/android-report/run.sh
 }
 
+reg android_cache   "run-bionic.sh: the GPU caches live in <game folder>/lanternborne-cache (kept over reinstalls), an old app cache is moved once"
+t_android_cache() {
+    ln -s / "$OUT/.symlink-probe" 2>/dev/null && [ -L "$OUT/.symlink-probe" ] || { rm -rf "$OUT/.symlink-probe"; skip "no symbolic links here"; return; }
+    rm -f "$OUT/.symlink-probe"
+    bash tests/android-cache/run.sh
+}
+
 reg java_update     "app Java: UpdateCatalog (which GitHub release the update check offers: tag android-<n>, Bloodborne-<n>.apk, no drafts/pre-releases/foreign assets)"
 t_java_update() {
     command -v javac >/dev/null || { skip "no JDK"; return; }
