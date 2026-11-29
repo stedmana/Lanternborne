@@ -209,7 +209,9 @@ Crashes, glitches and slowdowns on any device are useful to us, especially on de
 1. **Get the logs.** Right after the problem, in the app: Menu → **Report a problem**. It saves a zip with the device
    model, settings and logs (never your saves or game files). If the problem is something you can see in game, use the
    [bug report hotkey](#bug-report-hotkey) (Touchpad + L3 for one second) at that moment instead: it adds a screenshot and
-   the last minute of frame times.
+   the last minute of frame times. If the game crashed or closed by itself, make the report as soon as you reopen the app,
+   before starting the game again: the zip then holds the log of the run that went wrong, how it ended (a crash, or Android
+   closing it for memory or heat) and the phone's battery and heat state.
 2. **Open an issue** in this repository with the **Bug report** template ([new issue](../../issues/new/choose)). Attach the
    zip, and fill in the device, Android version, app version (shown in the menu), GPU driver and what you were doing.
    Builds made with the project repo set can open the issue for you from **Report a problem**.

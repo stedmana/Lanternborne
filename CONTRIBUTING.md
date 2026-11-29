@@ -70,7 +70,7 @@ the default `AOT=official` uses the library the app imported.
 
 | what | command | needs | takes | expected |
 |---|---|---|---|---|
-| Device-free tests | `bash tools/dev/run-tests.sh` (runs `tests/run_all.sh` in WSL/Linux; `--only REGEX`, `--list`, `--full`) | WSL/Linux, no device, no game | about 2 to 8 min (the first run compiles everything) | **45 pass, 1 xfail (`thd_resend`), 1 skip (`prepare_sync`: needs the `tools/recomp` submodule)**, exit 0. More skips (SDL3, Zydis, fmt/boost headers, JDK) mean the setup above is incomplete, not that the code is broken |
+| Device-free tests | `bash tools/dev/run-tests.sh` (runs `tests/run_all.sh` in WSL/Linux; `--only REGEX`, `--list`, `--full`) | WSL/Linux, no device, no game | about 2 to 8 min (the first run compiles everything) | **46 pass, 1 xfail (`thd_resend`), 1 skip (`prepare_sync`: needs the `tools/recomp` submodule)**, exit 0. More skips (SDL3, Zydis, fmt/boost headers, JDK) mean the setup above is incomplete, not that the code is broken |
 | Device tests | `bash tools/dev/run-device-tests.sh` (`--build-only`, `--run-only`, `--skip-check`, `--only REGEX`) | an Adreno device on adb; no game needed; uses the bundled Turnip of the test package when it is installed | build 1 to 2 min, run about 15 s | 7 of 7 pass: camera-motion, motion-shader, scene-resolution, taa-shader, translation-memory (renderer on a real GPU), online-test, sema-test |
 | Screenshot check | `bash tools/dev/shots/shotcheck.sh run\|check\|compare ...` | device with the test package, the reference save, `ffmpeg` on PATH | about 4 min per run | see below |
 | Switch registry | `python3 tools/check_switches.py` (`tests/run_all.sh` runs it as `switches`) | Python | seconds | no drift reported, exit 0 |

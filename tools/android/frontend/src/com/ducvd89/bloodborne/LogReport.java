@@ -32,7 +32,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /** The "Report a problem" zip: what a maintainer needs to read a GitHub issue (device, settings, the game's last two
- *  logs, this app's logcat, the shaders the driver rejected). Never saves, game files, Lossless.dll or Steam data.
+ *  logs, this app's logcat, the shaders the driver rejected, battery/heat and Android's record of the app's last exits).
+ *  Never saves, game files, Lossless.dll or Steam data.
  *  Blocks: runs off the UI thread. The zip is built in the app's own reports folder (shared through
  *  {@link ReportProvider}) and copied to Download when that can be written. */
 final class LogReport {
@@ -99,6 +100,7 @@ final class LogReport {
             StringBuilder text=new StringBuilder();
             if (note!=null) text.append(note).append('\n');
             text.append(summary);
+            text.append(healthLines(activity));
             text.append("Settings: ").append(settings).append('\n');
             text.append("Logcat: ").append(logcatNote).append('\n');
             text.append("Failed shaders: ").append(shaders).append('\n');
@@ -155,7 +157,9 @@ final class LogReport {
         line(s,"Game folder",f.gameFolder==null ? "not chosen" : f.gameFolder+(f.ebootFound ? " (eboot.bin found)" : " (no eboot.bin)"));
         try { // the installed native code: the app's ABI and the library's tool, ABI and time (the file names no folder)
             NativeCpu.State st=NativeCpu.state(base,NativeCpu.deviceImageHash(base,false),null,null);
+            String bundled=RecompAssets.catalogHash(a);
             line(s,"Native code","app ABI "+NativeCpu.ABI_VERSION+"; "+(st.info!=null ? st.info.tool+", ABI "+st.info.abiVersion+", made "+st.info.created
+                +", "+catalogNote(st.info.catalogHash,bundled)
                 : st.installed ? "installed but unusable ("+st.problem+")" : "not installed"));
         } catch (Exception e) { line(s,"Native code","unknown"); }
         line(s,"Mods",f.modsLine);
@@ -171,6 +175,81 @@ final class LogReport {
         return s.toString();
     }
     private static void line(StringBuilder s,String key,String value) { s.append(key).append(": ").append(value).append('\n'); }
+
+    /** "catalog 6302e7d65402dd96 (this app's)": whether the library has the hook sites this app's fixes need. */
+    static String catalogNote(String library,String bundled) {
+        if (library==null || library.isEmpty()) return "no catalog hash (an older Rebuild Tool: the Lantern fixes that need hook slots are off)";
+        if (bundled==null || bundled.isEmpty()) return "catalog "+library;
+        return "catalog "+library+(library.equalsIgnoreCase(bundled) ? " (this app's)"
+            : " (this app's is "+bundled+": a rebuild adds the hook slots the app's fixes need)");
+    }
+
+    /** report.txt only (not the issue text): battery, heat, power saving, and Android's record of how this app's
+     *  recent processes ended (the low memory killer, crashes, force stops), which a log that just stops cannot say. */
+    private static String healthLines(Activity a) {
+        StringBuilder s=new StringBuilder();
+        try {
+            android.content.Intent b=a.registerReceiver(null,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (b!=null) {
+                int level=b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1), scale=b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,100);
+                int plugged=b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0), temp=b.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE,Integer.MIN_VALUE);
+                line(s,"Battery",(level>=0 && scale>0 ? (level*100/scale)+" %" : "unknown")
+                    +(plugged!=0 ? ", charger connected" : ", on battery")
+                    +(temp!=Integer.MIN_VALUE ? String.format(Locale.ROOT,", %.1f °C",temp/10.0) : ""));
+            }
+        } catch (Exception e) { line(s,"Battery","unknown"); }
+        try {
+            android.os.PowerManager pm=(android.os.PowerManager)a.getSystemService(Context.POWER_SERVICE);
+            StringBuilder p=new StringBuilder(pm.isPowerSaveMode() ? "battery saver ON" : "battery saver off");
+            if (Build.VERSION.SDK_INT>=29) p.append(", thermal status ").append(thermalName(pm.getCurrentThermalStatus()));
+            if (Build.VERSION.SDK_INT>=30) {
+                float head=pm.getThermalHeadroom(0);
+                if (!Float.isNaN(head)) p.append(String.format(Locale.ROOT,", thermal headroom %.2f (1.0 = throttling starts)",head));
+            }
+            line(s,"Power",p.toString());
+        } catch (Exception e) { line(s,"Power","unknown"); }
+        if (Build.VERSION.SDK_INT>=30) {
+            try {
+                ActivityManager am=(ActivityManager)a.getSystemService(Context.ACTIVITY_SERVICE);
+                List<android.app.ApplicationExitInfo> exits=am.getHistoricalProcessExitReasons(a.getPackageName(),0,5);
+                SimpleDateFormat f=new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.ROOT);
+                s.append("Last app exits (Android's record, newest first):").append(exits.isEmpty() ? " none\n" : "\n");
+                for (android.app.ApplicationExitInfo e:exits) {
+                    s.append("  ").append(f.format(new Date(e.getTimestamp()))).append(' ').append(exitReason(e.getReason()))
+                        .append(", status ").append(e.getStatus())
+                        .append(String.format(Locale.ROOT,", memory %d MB (pss) / %d MB (rss)",e.getPss()>>10,e.getRss()>>10))
+                        .append(", ").append(importanceName(e.getImportance()));
+                    if (e.getDescription()!=null) s.append(" — ").append(e.getDescription());
+                    s.append('\n');
+                }
+            } catch (Exception e) { line(s,"Last app exits","unknown ("+e+")"); }
+        } else line(s,"Last app exits","not recorded before Android 11");
+        return s.toString();
+    }
+    static String exitReason(int r) {
+        switch (r) {
+            case 1: return "EXIT_SELF"; case 2: return "SIGNALED"; case 3: return "LOW_MEMORY (Android's low memory killer)";
+            case 4: return "CRASH (Java)"; case 5: return "CRASH_NATIVE"; case 6: return "ANR (not responding)";
+            case 7: return "INITIALIZATION_FAILURE"; case 8: return "PERMISSION_CHANGE"; case 9: return "EXCESSIVE_RESOURCE_USAGE";
+            case 10: return "USER_REQUESTED (force stop or update)"; case 11: return "USER_STOPPED"; case 12: return "DEPENDENCY_DIED";
+            case 13: return "OTHER"; case 14: return "FREEZER"; case 15: return "PACKAGE_STATE_CHANGE"; case 16: return "PACKAGE_UPDATED";
+            default: return "UNKNOWN ("+r+")";
+        }
+    }
+    static String thermalName(int t) {
+        switch (t) {
+            case 0: return "none"; case 1: return "light"; case 2: return "moderate"; case 3: return "severe";
+            case 4: return "critical"; case 5: return "emergency"; case 6: return "shutdown";
+            default: return "unknown ("+t+")";
+        }
+    }
+    private static String importanceName(int i) {
+        if (i<=100) return "in the foreground";
+        if (i<=200) return "visible";
+        if (i<=230) return "perceptible";
+        if (i<=300) return "a service";
+        return "in the background (importance "+i+")";
+    }
 
     /** kgsl-chip-id's first line (e.g. "0x44050001 ..."), or null when the GPU cannot be read. Blocks up to 5 s. */
     static String chipId(String base) {

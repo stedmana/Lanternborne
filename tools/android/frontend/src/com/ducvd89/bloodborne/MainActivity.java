@@ -2125,6 +2125,8 @@ public final class MainActivity extends Activity {
                         });
                     }
                     int code=launched.waitFor();
+                    // Why the log stops (a crash, Android's low memory killer, a restart): the report's reader needs it.
+                    out.println(GameExit.describe(code,game!=launched)); out.flush();
                     if (game==launched) {
                         game=null; releasePause(false);
                         error("Game stopped ("+code+")."+(stopLine!=null ? "\n"+stopLine : "")+(driverTrouble

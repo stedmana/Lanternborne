@@ -360,6 +360,12 @@ t_java_links() {
     BB_TEST_OUT=$OUT/java-links bash tests/android-links/run.sh
 }
 
+reg java_report     "app Java: GameExit (the game log's last line: a crash, a kill from outside such as the low memory killer, a restart)"
+t_java_report() {
+    command -v javac >/dev/null || { skip "no JDK"; return; }
+    BB_TEST_OUT=$OUT/java-report bash tests/android-report/run.sh
+}
+
 reg java_update     "app Java: UpdateCatalog (which GitHub release the update check offers: tag android-<n>, Bloodborne-<n>.apk, no drafts/pre-releases/foreign assets)"
 t_java_update() {
     command -v javac >/dev/null || { skip "no JDK"; return; }

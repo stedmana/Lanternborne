@@ -117,8 +117,10 @@ body:
         Download folder. The "Open GitHub issue" button opens this form with the device fields filled in and a link to the zip it
         uploaded; if there is no link, drag that zip into this box.
         The zip is made on the device and holds no saves or game files, but the logs can show folder names; look through it first if that matters to you.
-        Without the zip, the logs are in the app's data folder, `files/bbport/logs/` (`android-game.log`, `android-game.prev.log`,
-        and `aot-build.log` if you built the native code on the phone). With adb from a PC, for the log of the session that went wrong
-        (use your build's package name, for example the one shown by `adb shell pm list packages bloodborne`):
-        `adb shell run-as <package> cat files/bbport/logs/android-game.log > android-game.log`
-        Drag the file into this box rather than pasting it.
+        If the game crashed or closed, make the report right after you open the app again, before you start the game: the zip
+        keeps the last two game logs and Android's record of why the app last closed (out of memory, a crash), and starting the
+        game twice more pushes the bad run out.
+        If the app itself will not open, a zip cannot be made. With a PC and adb (USB debugging on), right after it fails:
+        `adb logcat -d > logcat.txt` and drag `logcat.txt` here. (The app's own log folder cannot be read with
+        `adb shell run-as` on release builds; that only works on debug builds.)
+        Drag files into this box rather than pasting them.
