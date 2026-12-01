@@ -1,0 +1,77 @@
+# The "Performance" look preset (Graphics settings -> Look preset), set aside 2026-11-30, not shipped.
+# Values: docs/PERF_FINDINGS_2026-11-29.md. Apply with: git apply docs/patches/performance-look-preset.patch
+diff --git a/tools/android/frontend/src/com/ducvd89/bloodborne/SettingsDialog.java b/tools/android/frontend/src/com/ducvd89/bloodborne/SettingsDialog.java
+index a424edc..11e2d55 100644
+--- a/tools/android/frontend/src/com/ducvd89/bloodborne/SettingsDialog.java
++++ b/tools/android/frontend/src/com/ducvd89/bloodborne/SettingsDialog.java
+@@ -191,6 +191,13 @@ final class SettingsDialog {
+     private static final String[][] LOOKS={
+         {"Battery","output_res=h720","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
+          "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0"},
++        // Performance: the settings that held ~30 real FPS (frame generation off) in a busy outdoor view on the Thor
++        // (docs/PERF_FINDINGS_2026-11-29.md): every heavy effect off, the scene at half size, the nearest LOD switch,
++        // light shadows and fog. Frame generation is left as it is (its own menu).
++        {"Performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
++         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=25",
++         "anisotropy=2","texture_quality=quarter","shadow_distance=0.50","sun_shadow_resolution=-1","local_shadow_resolution=-1",
++         "post_bloom=0.5","ao_strength=0.5","fog_density=0.5"},
+         {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
+          "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=75","anisotropy=2"},
+         {"Quality","output_res=h1440","upscaler=gsr2","preset=1","fps_limit=30","effect_chromatic_aberration=0","effect_dof=1",
+@@ -200,7 +207,8 @@ final class SettingsDialog {
+     };
+     /** The settings a look changes: kept in looks-previous.ini before the first look is applied ("Back to my settings"). */
+     private static final String[] LOOK_KEYS={"output_res","upscaler","preset","fps_limit","effect_chromatic_aberration","effect_dof",
+-        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy"};
++        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy",
++        "texture_quality","shadow_distance","sun_shadow_resolution","local_shadow_resolution","post_bloom","ao_strength","fog_density"};
+     private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
+ 
+     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
+@@ -284,6 +292,11 @@ final class SettingsDialog {
+         MISSING.put("old_hunters_edition","0"); MISSING.put("hdr_output","0"); MISSING.put("model_lod_range","100");
+         for (String[] c:LANTERN_CHOICES) MISSING.put(c[0],c[2]);
+     }
++    /** The LANTERN_CHOICES row of `key`, else -1. */
++    private static int lanternRow(String key) {
++        for (int i=0;i<LANTERN_CHOICES.length;++i) if (LANTERN_CHOICES[i][0].equals(key)) return i;
++        return -1;
++    }
+     /** The choice of a LANTERN_CHOICES row that holds `value` (compared as numbers: "1.00" is "1"), else the game's own. */
+     private static int lanternIndex(String[] row,String value) {
+         int game=0;
+@@ -423,7 +436,9 @@ final class SettingsDialog {
+         LinearLayout looks=new LinearLayout(activity); looks.setOrientation(LinearLayout.HORIZONTAL);
+         HorizontalScrollView lookScroll=new HorizontalScrollView(activity); lookScroll.addView(looks); box.addView(lookScroll);
+         final TextView lookNote=new TextView(activity); lookNote.setTextSize(13); lookNote.setAlpha(0.7f);
+-        lookNote.setText("Battery: 720p, 30 FPS, effects off. Balanced: 1080p, 60 FPS, shadows and ambient occlusion. Quality: up to "
++        lookNote.setText("Battery: 720p, 30 FPS, effects off. Performance: 1080p from a half-size scene, every heavy effect off, "
++            +"nearest detail switch, quarter textures, light shadows and fog (the steadiest in busy areas; turn frame generation "
++            +"off in its own menu for the most real frames). Balanced: 1080p, 60 FPS, shadows and ambient occlusion. Quality: up to "
+             +"1440p, 30 FPS, sharper. Original: the game's own effects and model detail. A preset fills in the choices below; "
+             +"Apply saves them, and your own settings are kept for Back to my settings.");
+         box.addView(lookNote);
+@@ -702,6 +717,13 @@ final class SettingsDialog {
+                 else if (key.equals("model_lod")) lods.check(lods.getChildAt(indexOf(LOD_VALUES,v,1)).getId());
+                 else if (key.equals("model_lod_range")) ranges.check(ranges.getChildAt(indexOf(RANGE_VALUES,v,0)).getId());
+                 else if (key.equals("anisotropy")) aniso.check(aniso.getChildAt(indexOf(ANISO_VALUES,v,0)).getId());
++                else if (key.equals("texture_quality")) textures.check(textures.getChildAt(indexOf(TEXTURE_VALUES,v,0)).getId());
++                else if (key.equals("shadow_distance")) {
++                    int s=2; // Game default
++                    for (int i=0;i<SHADOW_VALUES.length;++i) if (Math.abs(floatOr(v,1f)-Float.parseFloat(SHADOW_VALUES[i]))<0.01f) s=i;
++                    shadows.check(shadows.getChildAt(s).getId());
++                }
++                else if (lanternRow(key)>=0) { int r=lanternRow(key); lantern[r].check(lantern[r].getChildAt(lanternIndex(LANTERN_CHOICES[r],v)).getId()); }
+                 else for (int i=0;i<EFFECTS.length;++i) if (EFFECTS[i][0].equals(key)) effects[i].setChecked("1".equals(v));
+             }
+         };
+@@ -792,7 +814,8 @@ final class SettingsDialog {
+         for (String key:LOOK_KEYS) {
+             String fallback=key.equals("output_res") ? "1920x1080" : key.equals("upscaler") ? "gsr2" : key.equals("preset") ? "3"
+                 : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("model_lod_range") ? "100" : key.equals("anisotropy") ? "0"
+-                : key.equals("effect_ssr") ? "0" : "1";
++                : key.equals("effect_ssr") ? "0" : key.equals("texture_quality") ? "auto" : key.equals("shadow_distance") ? "1.00"
++                : MISSING.containsKey(key) ? MISSING.get(key) : "1";
+             out.add(key+"="+get(key,fallback));
+         }
+         try { SafeWrite.writeLines(previous,out); }

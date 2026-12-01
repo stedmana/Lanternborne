@@ -530,6 +530,14 @@ if [ "${BB_ONLINE:-0}" != 1 ]; then
     # shellcheck disable=SC2086
     unset $online_vars
 fi
+# Shader compile threads (compile_threads: 1-4, 1 when missing or unknown; the app: Graphics settings -> Advanced):
+# how many threads build new GPU pipelines in the background while the game plays (vk_graphics_pipeline.cpp
+# PipelineCompiler). More: new areas' pipelines are ready sooner, with less pop-in and fewer waits, but compiling
+# takes CPU time from the game. BB_ASYNC_PIPELINE_THREADS already set, or BB_PIPELINE_THREADS in bionic-local.sh, wins.
+if [ -z "${BB_ASYNC_PIPELINE_THREADS:-}" ]; then
+    case $(setting compile_threads) in 1|2|3|4) BB_ASYNC_PIPELINE_THREADS=$(setting compile_threads) ;; *) BB_ASYNC_PIPELINE_THREADS=1 ;; esac
+fi
+export BB_ASYNC_PIPELINE_THREADS
 # Advanced upscaler (the app: Graphics settings -> Advanced upscaler): bbport.ini keys turned into the switches the
 # renderer reads once at start. Only a key present in bbport.ini is exported, so a missing one keeps the renderer's
 # default (GSR 2: dilation off, box 20, min lerp 0.25, 9 taps, Catmull-Rom history; FSR 3.1: depth copy on, FP32 on,

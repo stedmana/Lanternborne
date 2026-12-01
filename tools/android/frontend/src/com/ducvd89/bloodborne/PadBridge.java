@@ -63,6 +63,10 @@ final class PadBridge {
     void bugMark(long mark,int block) {
         bugToken=String.format(java.util.Locale.ROOT,"bugarea=%08x bugmark=%d ",block,mark); write();
     }
+    /** The in-app benchmark (BenchRunner): button names or pad-file tokens the app presses for the game ("cross", "bench_go"; "" lets go),
+     *  written first in every pad-state line. The game reads them like the keys of a real pad (runtime_pad.c read_inject). Main thread. */
+    void script(String tokens) { scriptTokens=tokens==null || tokens.isEmpty() ? "" : tokens+" "; write(); }
+    private String scriptTokens="";
     /** The game answered (or will not): the token leaves the file, so a later game start does not see it. */
     void bugMarkDone() { if (!bugToken.isEmpty()) { bugToken=""; write(); } }
 
@@ -248,7 +252,7 @@ final class PadBridge {
         int[] trigger={0,0}; // left and right trigger values from the physical pad, after mapping
         boolean bugHeld=bugHeld(); // the bug-report hotkey's buttons stay out of the game while both are held
         for (String key:keys) if (!bugHeld || !(key.equals("touchpad") || key.equals("l3"))) button(all,trigger,key);
-        text.append(bugToken);
+        text.append(bugToken).append(scriptTokens);
         if (hatX<0) button(all,trigger,"left"); if (hatX>0) button(all,trigger,"right");
         if (hatY<0) button(all,trigger,"up"); if (hatY>0) button(all,trigger,"down");
         analog(all,trigger,"l2",l2); analog(all,trigger,"r2",r2);

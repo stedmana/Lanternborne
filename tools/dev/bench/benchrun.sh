@@ -6,11 +6,17 @@
 #   bash benchrun.sh NAME ["ENV ..."] [NAME "ENV" ...]    bench runs (ENV: space separated BB_X=1 pairs for the game)
 #   bash benchrun.sh --queue FILE                         NAME|ENV lines; a run is done once runs/NAME-bench.csv exists
 #   bash benchrun.sh --record cam|input|both NAME         record a route / an input sequence by hand on the device
+#   bash benchrun.sh --record stops NAME                  record a stops route (docs/BENCH_NOCLIP_PLAN.md): fly the free camera, hold L3 + Triangle
+#                                                         0.5 s to put the hunter there (one stop each), L3 + R3 saves routes/NAME.bbstops.
+#                                                         Forces the settings debug_camera=1 and cheat_health=1 (put back afterwards)
+#   STOPS=routes/NAME.bbstops bash benchrun.sh RUN        play a stops route instead of CAM / INPUT: per stop a warp, STOP_SETTLE_S (5) unmeasured,
+#                                                         then STOP_S (30) measured with the camera turning around the hunter (directly at 18 degrees a second, else the right stick at ORBIT_RX, 230); LAPS repeats
+#                                                         the list; windows stop1, stop2, ...; cheat_health=1 is forced
 #   bash benchrun.sh --check-save                         verify saves/<SAVE> (default bench-ref) against its manifest.sha256, no device
 #   bash benchrun.sh --pull-save NAME                     copy the test package's CURRENT save into saves/NAME (game stopped); a new
 #                                                         reference save: then write its manifest.sha256 and README.md (see saves/README.md)
 #
-# Files: routes/ (route.bbcam, walk.bbcam, walk.bbinput: recorded by us; boss.bbinput if you record one; CAM= / INPUT= name others),
+# Files: routes/ (route.bbcam, walk.bbcam, walk.bbinput: recorded by us; boss.bbinput if you record one; CAM= / INPUT= / STOPS= name others),
 # saves/<name>/ (the reference save: the files of savedata/1/CUSA00207/SPRJ0005; SAVE=<name>, default bench-ref, or BB_SAVE_DIR),
 # the APK (APK=<file>, else the newest *<suffix>*.apk under $BB_OUT, the output of build-apk.sh).
 # Environment: LAPS (2), SHOTS ("" or "5,12"), SHOT_HOLD_MS (2500), BOOT_S (55: title screen), NAV (button presses from
@@ -37,6 +43,7 @@ O=${BB_LOCK_OWNER:-bench}
 XO_MAX=${XO_MAX:-999000} COOL_MAX=${COOL_MAX:-0}   # no cool-down by default (faster over perfect); XO_MAX=52000 COOL_MAX=900 brings it back
 BASE_KV=${BASE_KV:-"preset=3 output_res=native upscaler=gsr2 aspect_ratio=auto fps_limit=60 frame_generation=0 gpu_driver=auto hdr_output=0 lsfg_multiplier=0 show_fps=0"}
 CAM=${CAM:-$ROUTES/route.bbcam} INPUT=${INPUT:-$ROUTES/boss.bbinput}
+STOPS=${STOPS:-} STOP_S=${STOP_S:-30} STOP_SETTLE_S=${STOP_SETTLE_S:-5} ORBIT_RX=${ORBIT_RX:-230}   # STOPS=<file.bbstops>: a stops route (BB_BENCH_STOPS)
 LAPS=${LAPS:-2} SHOTS=${SHOTS:-} SHOT_HOLD_MS=${SHOT_HOLD_MS:-2500}
 BOOT_S=${BOOT_S:-55} SETTLE_S=${SETTLE_S:-25} BENCH_TIMEOUT=${BENCH_TIMEOUT:-900}
 NAV=${NAV:-'press down; press cross; sleep 4; press cross'}
@@ -75,7 +82,7 @@ ini_set() { # key value: remembers the first value seen
 }
 ini_restore() { local k; for k in "${!ORIG[@]}"; do
   if [ "${ORIG[$k]}" = __none__ ]; then ra "sed -i /^$k=/d files/bbport/bbport.ini"; else ra "sed -i s/^$k=.*/$k=${ORIG[$k]}/ files/bbport/bbport.ini"; fi; done; ORIG=(); }
-base_settings() { local kv; for kv in $BASE_KV; do ini_set ${kv%%=*} ${kv#*=}; done; [ "$GOD" = 1 ] && ini_set cheat_health 1; return 0; }
+base_settings() { local kv; for kv in $BASE_KV; do ini_set ${kv%%=*} ${kv#*=}; done; { [ "$GOD" = 1 ] || [ -n "$STOPS" ]; } && ini_set cheat_health 1; return 0; }
 
 # --- Atlas map off for the run, put back as it was ---
 ATLAS_WAS=
@@ -143,6 +150,11 @@ prep() {
 }
 push_bench_files() { # the route and the input sequence into files/bbport/bench/
   ra "mkdir -p $BDIR"
+  if [ -n "$STOPS" ]; then
+    [ -f "$STOPS" ] || { echo "   no stops route $STOPS (record one: benchrun.sh --record stops NAME)"; return 1; }
+    push_file "$STOPS" $BDIR/stops.bbstops || return 1
+    return 0
+  fi
   if [ "${NOCAM:-0}" != 1 ]; then [ -f "$CAM" ] || { echo "   no camera path $CAM (record one: benchrun.sh --record cam route)"; return 1; }; push_file "$CAM" $BDIR/route.bbcam || return 1; fi
   if [ "${NOINPUT:-0}" != 1 ] && [ -f "$INPUT" ]; then push_file "$INPUT" $BDIR/boss.bbinput || return 1; else NOINPUT=1; fi
 }
@@ -162,9 +174,9 @@ take_lock() { # purpose
 
 csv_from_log() { # NAME: NAME-bench.log -> NAME-bench.csv, appended to bench-all.csv
   local name=$1 out=$R/$1-bench.csv
-  echo "run,window,frames,dur_s,fps,low1_fps,p99_ms,sd_ms,max_ms,gpu_busy_pct" > "$out"
+  echo "run,window,frames,dur_s,fps,low1_fps,p99_ms,sd_ms,max_ms,gpu_busy_pct,gpu_kgsl_pct,gpuclk_mhz" > "$out"
   grep -a '^bench: summary ' "$R/$name-bench.log" | awk -v run="$name" '{ for (i=3;i<=NF;i++) { split($i,kv,"="); v[kv[1]]=kv[2] }
-    printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", run, v["window"], v["frames"], v["dur_s"], v["fps"], v["low1_fps"], v["p99_ms"], v["sd_ms"], v["max_ms"], v["gpu_busy_pct"] }' >> "$out"
+    printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", run, v["window"], v["frames"], v["dur_s"], v["fps"], v["low1_fps"], v["p99_ms"], v["sd_ms"], v["max_ms"], v["gpu_busy_pct"], v["gpu_kgsl_pct"], v["gpuclk_mhz"] }' >> "$out"
   [ -f "$R/bench-all.csv" ] || head -1 "$out" > "$R/bench-all.csv"
   tail -n +2 "$out" >> "$R/bench-all.csv"
 }
@@ -176,8 +188,15 @@ run_bench() { # NAME "ENV"
   push_bench_files || return 1
   restore_save
   local benv="BB_BENCH_NOSTATS=1"  # no BB_FRAME_STATS: its 10 s memory report hitches (cpu.md); measure like normal play
-  [ "${NOCAM:-0}" != 1 ] && benv="$benv BB_BENCH_CAM=play:route.bbcam BB_BENCH_LAPS=$LAPS"
-  [ "${NOINPUT:-0}" != 1 ] && benv="$benv BB_BENCH_INPUT=play:boss.bbinput"
+  if [ -n "$STOPS" ]; then
+    benv="$benv BB_BENCH_STOPS=play:stops.bbstops BB_BENCH_LAPS=$LAPS BB_BENCH_STOP_S=$STOP_S BB_BENCH_SETTLE_S=$STOP_SETTLE_S BB_BENCH_ORBIT_RX=$ORBIT_RX"
+    # the route takes laps * stops * (settle + window); BENCH_TIMEOUT is the minimum
+    local need=$(( LAPS * $(grep -c "^stop " "$STOPS") * (STOP_S + STOP_SETTLE_S) + 180 ))
+    [ $need -gt $BENCH_TIMEOUT ] && BENCH_TIMEOUT=$need
+  else
+    [ "${NOCAM:-0}" != 1 ] && benv="$benv BB_BENCH_CAM=play:route.bbcam BB_BENCH_LAPS=$LAPS"
+    [ "${NOINPUT:-0}" != 1 ] && benv="$benv BB_BENCH_INPUT=play:boss.bbinput"
+  fi
   [ -n "$SHOTS" ] && benv="$benv BB_BENCH_SHOTS=$SHOTS BB_BENCH_SHOT_HOLD_MS=$SHOT_HOLD_MS"
   [ "${FRAME_LOG:-0}" = 1 ] && benv="$benv BB_FRAME_LOG=/data/data/$P/files/bbport/logs/frames.csv"
   # TL=input|lap1|all: BB_TIMELINE of that bench window (BB_TIMELINE_WINDOWS), pulled to runs/NAME-tl.txt
@@ -230,28 +249,38 @@ run_bench() { # NAME "ENV"
   fi
 }
 
-record_session() { # cam|input|both NAME
+record_session() { # cam|input|both|stops NAME
   local kind=${1:-} name=${2:-} benv="BB_FRAME_STATS=1" t0 want=0 got=0
   case $kind in cam|both) benv="$benv BB_BENCH_CAM=record:$name.bbcam"; want=$((want+1));; esac
   case $kind in input|both) benv="$benv BB_BENCH_INPUT=record:$name.bbinput"; want=$((want+1));; esac
-  if [ $want = 0 ] || [ -z "$name" ]; then echo "usage: benchrun.sh --record cam|input|both NAME"; exit 1; fi
+  case $kind in stops) benv="$benv BB_BENCH_STOPS=record:$name.bbstops"; want=1;; esac
+  if [ $want = 0 ] || [ -z "$name" ]; then echo "usage: benchrun.sh --record cam|input|both|stops NAME"; exit 1; fi
   take_lock "bench: recording a route by hand (test package only)"
   prep || { cleanup; exit 1; }
-  [ "${FREECAM:-0}" = 1 ] && ini_set debug_camera 1
+  [ "${FREECAM:-0}" = 1 ] || [ "$kind" = stops ] && ini_set debug_camera 1   # a stops recording flies the free camera
+  [ "$kind" = stops ] && ini_set cheat_health 1                                 # and the hunter must not die while it stands there
   stopg; sleep 3
   stage_save && restore_save
-  ra "mkdir -p $BDIR; rm -f $BDIR/$name.bbcam $BDIR/$name.bbinput"
+  ra "mkdir -p $BDIR; rm -f $BDIR/$name.bbcam $BDIR/$name.bbinput $BDIR/$name.bbstops"
   setenv "$benv" > /dev/null
   pad "lx=128 ly=128 rx=128 ry=128"
   ad shell input keyevent KEYCODE_WAKEUP
   launch
-  cat <<MSG
+  if [ "$kind" = stops ]; then cat <<MSG
+   The game is starting. On the device: load the test save and stand where the route should begin.
+   Fly with the free camera (Cross + L3 toggles it) to a spot to measure. Hold L3 + Triangle for 0.5 s: the hunter is put where the camera
+   is, the view goes back to the hunter and the spot is saved as the next stop ("bench: stop N saved", toast on screen). Cross + L3 again
+   to fly on, repeat. Hold L3 + R3 for 1.5 s and let go to finish: the stops are written ("bench: record stops stop").
+   This script waits up to 35 minutes for that line, then copies the file to $ROUTES/$name.bbstops (commit it as described in CONTRIBUTING.md).
+MSG
+  else cat <<MSG
    The game is starting. On the device: load the test save and stand where the route should begin.
    Hold L3 + R3 (both stick clicks) for 1.5 s, then let go: recording starts ("bench: recording" in the log).
    Fly the route (or play), hold L3 + R3 again for 1.5 s and let go: it stops and writes the file(s).
    With FREECAM=1 the game's free camera is available (toggle it with Cross + L3).
    This script waits up to 35 minutes for the stop line, then copies the file(s) to $ROUTES (commit them as described in CONTRIBUTING.md).
 MSG
+  fi
   t0=$(date +%s)
   while :; do
     got=$(ra 'grep -a "^bench: record .* stop" files/bbport/logs/android-game.log' | grep -c 'wrote\|nothing written\|FAILED')
@@ -263,6 +292,7 @@ MSG
   done
   ra 'grep -a "^bench: " files/bbport/logs/android-game.log' | tee "$R/record-$name.log"
   case $kind in cam|both) pull_file $BDIR/$name.bbcam "$ROUTES/$name.bbcam"; if [ -s "$ROUTES/$name.bbcam" ]; then echo "   -> $ROUTES/$name.bbcam"; else echo "   no camera file"; rm -f "$ROUTES/$name.bbcam"; fi;; esac
+  case $kind in stops) pull_file $BDIR/$name.bbstops "$ROUTES/$name.bbstops"; if [ -s "$ROUTES/$name.bbstops" ]; then echo "   -> $ROUTES/$name.bbstops"; else echo "   no stops file"; rm -f "$ROUTES/$name.bbstops"; fi;; esac
   case $kind in input|both) pull_file $BDIR/$name.bbinput "$ROUTES/$name.bbinput"; if [ -s "$ROUTES/$name.bbinput" ]; then echo "   -> $ROUTES/$name.bbinput"; else echo "   no input file"; rm -f "$ROUTES/$name.bbinput"; fi;; esac
   cleanup
 }
@@ -286,14 +316,14 @@ case "${1:-}" in
   --record) shift; record_session "$@"; exit 0;;
   --pull-save) shift; pull_save "$@"; exit 0;;
   --check-save) check_save && echo "save '$SAVE' matches its manifest.sha256" && exit 0; exit 1;;
-  -h|--help) sed -n '2,27p' "$0"; exit 0;;
+  -h|--help) sed -n '2,32p' "$0"; exit 0;;
 esac
 if [ "${1:-}" = --queue ]; then
   q=$2; set --
   while IFS='|' read -r n e; do n=$(printf %s "$n" | tr -d '\r'); e=$(printf %s "$e" | tr -d '\r'); [ -z "$n" ] && continue; [ -f "$R/$n-bench.csv" ] && continue; set -- "$@" "$n" "$e"; done < "$q"
   echo "queue: $(( $# / 2 )) runs left"
 fi
-[ $# -ge 1 ] || { sed -n '2,27p' "$0"; exit 1; }
+[ $# -ge 1 ] || { sed -n '2,32p' "$0"; exit 1; }
 while [ $# -ge 1 ]; do
   name=$1 env=${2:-}; shift; [ $# -ge 1 ] && shift
   take_lock "bench: in-game benchmark runs (test package only)"

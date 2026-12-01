@@ -40,7 +40,11 @@ void bbgpu_mouse_state(BbMouseState *state);
  * push the right stick (80 ms: it switches the lock-on target), else 0. Both do nothing without the hook slots. */
 void bbgpu_camera_turn(float right_degrees, float down_degrees);
 int bbgpu_camera_flick(float *x, float *y);
-/* The in-game benchmark (bbport_bench.cpp; BB_BENCH_CAM / BB_BENCH_INPUT, off unless set). bbgpu_bench_pad: the pad layer
+/* The benchmark orbit (bbport_bench.cpp): bbgpu_camera_direct_ready is 1 when the direct camera hooks are installed (bbgpu_camera_turn then
+ * turns the follow camera whatever the stick dead zone), bbgpu_camera_turns the number of turns the hook has applied so far. */
+int bbgpu_camera_direct_ready(void);
+unsigned bbgpu_camera_turns(void);
+/* The in-game benchmark (bbport_bench.cpp; BB_BENCH_CAM / BB_BENCH_INPUT / BB_BENCH_STOPS, off unless set). bbgpu_bench_pad: the pad layer
  * calls it with the state it is about to hand the game (buttons: the PS4 bit mask, axes: left x, left y, right x, right y,
  * l2, r2): it records that state while a recording runs and, while a recorded sequence plays, replaces it (returns 1).
  * Hold L3 + R3 for 1.2 s to start or stop a recording (or to start a playback). bbgpu_bench_go: starts a playback (the pad

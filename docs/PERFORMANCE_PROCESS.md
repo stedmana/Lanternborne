@@ -236,6 +236,8 @@ We ran many lanes at once (dozens of branches) with AI agents. What kept it mana
 
 Roughly in order of how much the notes suggest they matter. None is measured as a win.
 
+Update 2026-11-29: a busy outdoor view (`m23_00`, ~1,000 to 1,300 draws) measured with the release app, with next steps for draw recording and the main thread: [PERF_FINDINGS_2026-11-29.md](PERF_FINDINGS_2026-11-29.md).
+
 1. **The CPU chain is now the limit; all three of its parts need about 3 ms each** (guest main thread, stage B throughput, GPU) before the period reaches 20 ms. No single decode-side change does it. An overlap (guest preparing frame N+1 while the decode tail of N finishes) would make the period GPU-bound; the notes estimate about +7 FPS if it can be done, but what gates phase A (about 8 ms after the previous decode end) is still unidentified.
 2. **Guest code speed (phase A).** Recompiler tweaks gave little (section 6.2). Remaining: the game's task-system spin wait (about 1.1 ms/frame; no hook covers it, so it needs a recompiler change) and a register calling convention (ceiling about 0.7 to 1.5 ms).
 3. **Stage B throughput.** One serial thread, about 1300 packets/frame. Texture/buffer binding, buffer sync and vertex resolve are the largest parts; no function is above 4 % self time. Lantern ideas that were skipped for risk or measured gain (tile memo, lookahead, dynamic-state skip) are listed with reasons in the progress notes.

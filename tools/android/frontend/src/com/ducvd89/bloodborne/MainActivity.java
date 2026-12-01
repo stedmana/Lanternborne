@@ -136,6 +136,13 @@ public final class MainActivity extends Activity {
     private GameInstaller installer;
     private AppUpdater updater;
     private ReportDialog report;
+    /** The in-app benchmark (BenchRunner, BenchDialog): its drawer row; benchRecovered is what the start repaired after a run that did not end. */
+    private BenchRunner benchRunner;
+    private BenchDialog bench;
+    private LinearLayout benchItem;
+    private BenchAnalysis benchAnalysis;
+    private TextView benchChip;
+    private String benchRecovered;
     private LinearLayout updateItem;
     /** Runs when the Lossless.dll picker returns (the graphics settings show the new state). */
     private Runnable dllDone;
@@ -151,6 +158,14 @@ public final class MainActivity extends Activity {
         // The APK's MAKO-FG model into bbport/mako-fg (about 100 KB; a no-op once it is there with its checksums),
         // before run-bionic.sh can look for it.
         new File(BASE).mkdirs();
+        // A benchmark run that did not end (a crash, the phone restarting): the player's save and settings are put back before anything reads them.
+        benchRecovered=BenchRunner.recoverAtStart(new File(BASE));
+        // A sweep that was cut short: the run that was in progress counts as crashed (its record says so); the offer to resume comes once the screen is up.
+        if (!BenchRunner.activeRun() && !BenchStore.runUnderWay(new File(BASE))) {
+            String appVersion=null;
+            try { appVersion=getPackageManager().getPackageInfo(getPackageName(),0).versionName; } catch (Exception ignored) {}
+            BenchResume.recover(new File(BASE),appVersion);
+        }
         MakoModel.ensure(this,new File(BASE));
         drivers=new DriverManager(new File(FILES));
         atlas=new AtlasScreen(this,new File(BASE));
@@ -168,6 +183,15 @@ public final class MainActivity extends Activity {
             @Override public boolean destroyed() { return destroyed; }
         });
         report=new ReportDialog(this,reportHost());
+        benchRunner=new BenchRunner(benchRunnerHost());
+        benchAnalysis=new BenchAnalysis(this,new BenchAnalysis.Host() {
+            @Override public File base() { return new File(BASE); }
+            @Override public File downloads() { return saveStorage(false) ? MainActivity.this.downloads() : null; }
+            @Override public java.util.List<BenchSweep.Option> catalog() { return BenchCatalog.build(drivers.list()); }
+            @Override public void toast(String message) { MainActivity.this.toast(message); }
+            @Override public void closed() { if (!destroyed) immersive(); }
+        });
+        bench=new BenchDialog(this,benchDialogHost(),benchRunner,benchAnalysis);
         worker.execute(updater::cleanup); // downloads an earlier run left
         gameDir=getSharedPreferences("bloodborne",MODE_PRIVATE).getString("game_dir",null);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -193,6 +217,8 @@ public final class MainActivity extends Activity {
         audio=new AudioBridge(new File(BASE,"audio.fifo")); audio.start();
         buildScreen();
         immersive();
+        if (benchRecovered!=null) main.post(() -> { if (!destroyed) toast(benchRecovered); });
+        main.post(() -> { if (!destroyed && !BenchRunner.activeRun() && !BenchStore.runUnderWay(new File(BASE))) bench.offerResume(); });
     }
 
     private int dp(float n) { return Math.round(n*getResources().getDisplayMetrics().density); }
@@ -293,6 +319,14 @@ public final class MainActivity extends Activity {
         noticeChip.setMaxWidth(dp(560)); noticeChip.setMaxLines(2); noticeChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
         FrameLayout.LayoutParams noticeParams=frame(-2,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL); noticeParams.topMargin=dp(56);
         screen.addView(noticeChip,noticeParams);
+        // The benchmark's state (waiting for the title, loading the save, running stop 3/6, ...): the same chip look, at the top left.
+        benchChip=text("",12,0xffe8dfc9); benchChip.setPadding(dp(12),dp(5),dp(12),dp(5));
+        GradientDrawable benchBack=new GradientDrawable(); benchBack.setColor(0xcc121318); benchBack.setCornerRadius(dp(14));
+        benchBack.setStroke(dp(1),0x99c6ad76);
+        benchChip.setBackground(benchBack); benchChip.setVisibility(View.GONE); benchChip.setClickable(false); benchChip.setFocusable(false);
+        benchChip.setMaxWidth(dp(520)); benchChip.setMaxLines(2); benchChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        FrameLayout.LayoutParams benchParams=frame(-2,-2,Gravity.TOP|Gravity.LEFT); benchParams.topMargin=dp(16); benchParams.leftMargin=dp(16);
+        screen.addView(benchChip,benchParams);
         // Online badge: a tiny pill at the top edge, in the middle (clear of the game's health and soul counters); a dot
         // and a word for 5 s after every change of state, then the dot alone. It takes no touches.
         onlineBadge=text("",11,0xffe8dfc9); onlineBadge.setPadding(dp(7),dp(1),dp(7),dp(2));
@@ -434,6 +468,7 @@ public final class MainActivity extends Activity {
             if ("0".equals(setting("bug_hotkey"))) { toast("The bug report hotkey is off (Graphics settings → Advanced)"); return; }
             bugReport.hotkey();
         });
+        benchItem=menuItem("ic_tune","Benchmark","",() -> { closeDrawer(); bench.show(); });
         menuItem("ic_tune","Debug options","Performance switches for testing",() -> {
             closeDrawer();
             new DebugDialog(this,new SettingsDialog(this,new File(BASE,"bbport.ini"),this::restartGame),this::restartGame).show();
@@ -457,6 +492,7 @@ public final class MainActivity extends Activity {
     }
 
     private void restartGame() {
+        if (benchRunner!=null && benchRunner.running()) { toast("A benchmark is running: cancel it first (Menu → Benchmark)."); return; }
         closeDrawer(); status.setText("Restarting Bloodborne…"); status.setVisibility(View.VISIBLE);
         worker.execute(() -> { stopGame(); startGame(); });
     }
@@ -550,6 +586,7 @@ public final class MainActivity extends Activity {
         setDetail(cameraItem,CameraInput.summary(this));
         setDetail(keyboardItem,KeyboardMouse.summary(this));
         setDetail(iconsItem,xboxIcons() ? "Xbox" : "PlayStation (the game's)");
+        setDetail(benchItem,bench.summary());
         setDetail(saveLocationItem,customSaves()==null ? "App storage" : customSaves());
         setDetail(folderItem,gameDir==null ? "Not chosen" : gameDir);
         updatePauseUi();
@@ -1418,6 +1455,95 @@ public final class MainActivity extends Activity {
                 SaveBackup.restore(savesDir(),source);
                 return "Saves restored."+note;
             })).setOnDismissListener(d -> immersive()).show();
+    }
+    // ---- the benchmark (BenchRunner runs the game through these) ----
+    private File saveRoot() {
+        String c=customSaves();
+        if (c!=null) { File d=new File(c); if (d.isDirectory() && d.canWrite()) return d; } // as launchScript: BB_SAVEDATA_DIR only when it can be written
+        return defaultSaves();
+    }
+    private BenchRunner.Battery batteryNow() {
+        BenchRunner.Battery b=new BenchRunner.Battery();
+        try {
+            Intent i=registerReceiver(null,new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (i!=null) {
+                int level=i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1), scale=i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,100);
+                b.percent=level<0 ? -1 : Math.round(level*100f/Math.max(1,scale));
+                int st=i.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1);
+                b.charging=i.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)!=0 || st==android.os.BatteryManager.BATTERY_STATUS_CHARGING;
+                int t=i.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE,Integer.MIN_VALUE);
+                if (t!=Integer.MIN_VALUE) b.tempC=t/10.0;
+            }
+        } catch (Exception ignored) {}
+        return b;
+    }
+    private BenchRunner.Host benchRunnerHost() {
+        return new BenchRunner.Host() {
+            @Override public File base() { return new File(BASE); }
+            @Override public File saveDir() { return new File(saveRoot(),BenchStore.SAVE_REL); }
+            @Override public File downloads() { return saveStorage(false) ? MainActivity.this.downloads() : null; }
+            @Override public boolean onlinePlay() { return online.playingOnline(); }
+            @Override public boolean gameRunning() { return MainActivity.this.gameRunning(); }
+            @Override public boolean framesStarted() { return BbPresent.framesIfLoaded()>0; }
+            @Override public void startGame() { MainActivity.this.startGame(); }
+            @Override public void stopGame() { MainActivity.this.stopGame(); }
+            @Override public void pad(String tokens) { main.post(() -> { if (!destroyed) pad.script(tokens); }); }
+            @Override public void status(String text) {
+                // The chip shows the state all along (a small pill at the top left); the big centre text only before the first frame.
+                main.post(() -> {
+                    if (destroyed) return;
+                    benchChip.setText("Benchmark: "+text.replaceFirst("^Benchmark: ",""));
+                    benchChip.setVisibility(View.VISIBLE);
+                    if (game==null || BbPresent.framesIfLoaded()<=0) { status.setText(text); status.setVisibility(View.VISIBLE); }
+                });
+            }
+            @Override public BenchRunner.Battery battery() { return batteryNow(); }
+            @Override public java.util.Map<String,String> facts() { return benchFacts(); }
+            @Override public void finished(BenchRunner.Result r) {
+                main.post(() -> {
+                    if (destroyed) return;
+                    benchChip.setVisibility(View.GONE);
+                    status.setText(r.ok ? "Benchmark finished. Menu → Restart game to play." : "Benchmark ended. Menu → Restart game to play.");
+                    status.setVisibility(View.VISIBLE);
+                    bench.finished(r);
+                });
+            }
+        };
+    }
+    /** app_version, native_code and frame_generation: what a benchmark record takes from the app. */
+    private java.util.Map<String,String> benchFacts() {
+                java.util.Map<String,String> f=new java.util.LinkedHashMap<>();
+                String version="";
+                try { version=getPackageManager().getPackageInfo(getPackageName(),0).versionName; } catch (Exception ignored) {}
+                f.put("app_version",version);
+                String code="unknown";
+                try {
+                    NativeCpu.Info info=nativeCpu.quickState().info;
+                    if (info!=null) code=(info.soSha256==null ? "?" : info.soSha256.substring(0,Math.min(12,info.soSha256.length())))
+                        +" (built "+info.created+" by Rebuild Tool "+info.tool+", catalog "+info.catalogHash+")";
+                } catch (Exception ignored) {}
+                f.put("native_code",code);
+                f.put("frame_generation",FrameGenDialog.summary(setting("frame_generation"),setting("upscaler"),setting("lsfg_multiplier"),
+                    setting("lsfg_model"),frameGenReady()));
+        return f;
+    }
+    private BenchDialog.Host benchDialogHost() {
+        return new BenchDialog.Host() {
+            @Override public File base() { return new File(BASE); }
+            @Override public java.util.List<File> packFolders() {
+                java.util.List<File> folders=new java.util.ArrayList<>();
+                if (gameDir!=null) folders.add(new File(gameDir,"benchmark"));
+                folders.add(new File(MainActivity.this.downloads(),"Lanternborne-benchmark"));
+                return folders;
+            }
+            @Override public File downloads() { return saveStorage(false) ? MainActivity.this.downloads() : null; }
+            @Override public BenchRunner.Battery battery() { return batteryNow(); }
+            @Override public boolean gameRunning() { return MainActivity.this.gameRunning(); }
+            @Override public java.util.Map<String,String> facts() { return benchFacts(); }
+            @Override public java.util.List<DriverManager.Driver> drivers() { return drivers.list(); }
+            @Override public void toast(String message) { MainActivity.this.toast(message); }
+            @Override public void closed() { if (!destroyed) immersive(); }
+        };
     }
     /** What the problem report needs from the app (see {@link ReportDialog}). */
     private ReportDialog.Host reportHost() {

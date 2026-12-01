@@ -261,6 +261,9 @@ void Add(float right, float down) {
     count_down += down;
 }
 
+bool Ready() { return installed; }
+unsigned Turns() { return turns.load(std::memory_order_relaxed); }
+
 /// Lantern's MouseCamera::Flick, in degrees.
 bool Flick(float& x, float& y) {
     if (!installed) return false;
@@ -316,6 +319,14 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
 
 extern "C" void bbgpu_camera_turn(float right_degrees, float down_degrees) {
     BbInputHooks::Camera::Add(right_degrees, down_degrees);
+}
+
+extern "C" int bbgpu_camera_direct_ready(void) {
+    return BbInputHooks::Camera::Ready() ? 1 : 0;
+}
+
+extern "C" unsigned bbgpu_camera_turns(void) {
+    return BbInputHooks::Camera::Turns();
 }
 
 extern "C" int bbgpu_camera_flick(float* x, float* y) {

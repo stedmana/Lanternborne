@@ -366,6 +366,12 @@ t_java_report() {
     BB_TEST_OUT=$OUT/java-report bash tests/android-report/run.sh
 }
 
+reg java_bench      "app Java: the in-app benchmark (BenchStore: save backup and restore, the pack, the log lines, records, report, compare)"
+t_java_bench() {
+    command -v javac >/dev/null || { skip "no JDK"; return; }
+    BB_TEST_OUT=$OUT/java-bench bash tests/android-bench/run.sh
+}
+
 reg android_cache   "run-bionic.sh: the GPU caches live in <game folder>/lanternborne-cache (kept over reinstalls), an old app cache is moved once"
 t_android_cache() {
     ln -s / "$OUT/.symlink-probe" 2>/dev/null && [ -L "$OUT/.symlink-probe" ] || { rm -rf "$OUT/.symlink-probe"; skip "no symbolic links here"; return; }

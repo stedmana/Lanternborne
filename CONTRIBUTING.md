@@ -131,6 +131,28 @@ changes every number. Add a new folder instead.
   behaviour and timing vary, so compare means of several runs, not single runs.
 - Both are enabled by `BB_BENCH_CAM=play:<file>`, `BB_BENCH_INPUT=play:<file>`, `BB_BENCH_LAPS`, `BB_BENCH_SHOTS`, ... in the test
   package's `ab.env`, which `benchrun.sh` writes; see `gpu/shim/bbport_bench.cpp` and `tools/switches.tsv`.
+- **Stops route (`.bbstops`).** Places in the map that are the same every run, for comparing busy areas (design and status:
+  [docs/BENCH_NOCLIP_PLAN.md](docs/BENCH_NOCLIP_PLAN.md)). Record with `benchrun.sh --record stops NAME`: fly the free camera
+  (Cross + L3), hold L3 + Triangle for 0.5 s and the hunter is warped to the camera, the view returns to the hunter, and its landing spot
+  is saved as a stop; hold L3 + R3 to write `routes/NAME.bbstops` (text: `bbstops 1`, then `stop x y z yaw` lines). Play with
+  `STOPS=routes/NAME.bbstops bash benchrun.sh RUN`: per stop the hunter is warped there, `BB_BENCH_SETTLE_S` (5 s) passes unmeasured, then a
+  `BB_BENCH_STOP_S` (30 s) window `stopN` is measured with the controller neutral except the right stick held sideways
+  (`BB_BENCH_ORBIT_RX`, 230), so the camera orbits the standing hunter; `LAPS` repeats the list. Infinite health is forced for both.
+  It replaces `CAM=` / `INPUT=` for that run. The camera is turned directly at `BB_BENCH_ORBIT_DPS` (18 degrees a second, one turn in
+  20 s) through the direct camera hooks when they are installed (`BB_BENCH_ORBIT=auto`, the default; `stick` / `direct` force one),
+  because 170 was inside the game's stick dead zone. `BB_BENCH_AUTOSTART=1` starts the route by itself once the hunter has been readable
+  for `BB_BENCH_AUTOSTART_S` (8) seconds. Each window's line also has `gpu_kgsl_pct` and `gpuclk_mhz` (averages of the kernel driver's
+  `gpu_busy_percentage` and `gpuclk`, sampled twice a second; `na` when the process may not read them); `gpu_busy_pct` (the meter's
+  timestamps) is `na` when it produced no spans (it read 0 in every heavy window on the Thor).
+- **The in-app benchmark** (Menu → Benchmark, in the release app too). It runs the stops route without a PC: it backs up the player's
+  save, `bbport.ini` and `bionic-local.sh`, puts the pack's save in, presses Cross twice at the title through the pad file
+  (`PadBridge.script`), lets the shim start by itself (`BB_BENCH_AUTOSTART`), reads the `bench:` lines of the game log and puts everything
+  back (a marker file repairs it at the next app start after a crash). Each run is a JSON record in `files/bbport/bench-runs/`
+  (settings, GPU driver, battery, clock cap, per stop and lap); the menu lists, compares and saves them to Download. Code: `BenchStore`
+  (data; `tests/android-bench/run.sh`), `BenchRunner`, `BenchDialog`, and for sweeps and results `BenchSweep` (one-factor-at-a-time plans, tested), `BenchCatalog` (the settings dialog's tables), `BenchStats` (analysis, tested), `BenchAnalysis` (the full-screen view) and `BenchExport` (zip with JSON, CSV and a README; tested). **The app carries no save.** The pack is a folder named `benchmark`
+  inside the game folder (or `Download/Lanternborne-benchmark`) with `route.bbstops` (optional: the app's route1 is used without it) and
+  `save/`, the files of `savedata/1/CUSA00207/SPRJ0005` (`userdata0000` ... `userdata0010`, `backup0000`, `backup0010`). Make one with
+  `benchrun.sh --record stops NAME` and `--pull-save NAME`; a route must be played from the save it was recorded on.
 
 ### The standard protocol: `std.sh`
 

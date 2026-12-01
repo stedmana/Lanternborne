@@ -552,7 +552,7 @@ static void read_inject(void) {
         if (!strncmp(token,"cam_right=",10)) { camera_right=strtod(token+10,NULL); continue; }
         if (!strncmp(token,"cam_down=",9)) { camera_down=strtod(token+9,NULL); continue; }
         if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* BB_PAD_REPLAY */
-        if (!strcmp(token,"bench_go")) bbgpu_bench_go(); /* BB_BENCH_CAM / BB_BENCH_INPUT play: start (no-op when off) */
+        if (!strcmp(token,"bench_go")) bbgpu_bench_go(); /* BB_BENCH_CAM / BB_BENCH_INPUT / BB_BENCH_STOPS play: start (no-op when off) */
         /* The app's bug-report hotkey (BugReport.java): the area first, then the mark (the same mark again does nothing). */
         if (!strncmp(token,"bugarea=",8)) { bug_area=(unsigned)strtoul(token+8,NULL,16); continue; }
         if (!strncmp(token,"bugmark=",8)) { bbgpu_bug_mark((unsigned)strtoul(token+8,NULL,10),bug_area); continue; }
@@ -692,9 +692,9 @@ static void sample(PadData *d) {
         d->right_x=(uint8_t)(x<0 ? 0 : x>255 ? 255 : x);
         d->right_y=(uint8_t)(y<0 ? 0 : y>255 ? 255 : y);
     }
-    /* BB_BENCH_INPUT / BB_BENCH_CAM (bbport_bench.cpp): record the state the game gets, or replace it while a recording plays. */
+    /* BB_BENCH_INPUT / BB_BENCH_CAM / BB_BENCH_STOPS (bbport_bench.cpp): record the state the game gets, or replace it while a recording plays. */
     static int bench_on=-1;
-    if (bench_on<0) bench_on=getenv("BB_BENCH_INPUT") || getenv("BB_BENCH_CAM");
+    if (bench_on<0) bench_on=getenv("BB_BENCH_INPUT") || getenv("BB_BENCH_CAM") || getenv("BB_BENCH_STOPS");
     if (bench_on) {
         uint8_t bench_axes[4]={d->left_x,d->left_y,d->right_x,d->right_y};
         if (bbgpu_bench_pad(&d->buttons,bench_axes,&d->l2,&d->r2)) {

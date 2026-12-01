@@ -1,0 +1,8 @@
+bbstops 1
+# stop x y z yaw (the hunter's position and heading, read back about 1 s after the warp)
+stop -33.1230 -116.5429 -4.9589 2.26893
+stop 37.9155 -115.4820 -11.5536 2.55123
+stop 95.2349 -66.9101 22.0497 0.54654
+stop 36.8084 -87.1712 -47.2143 0.54654
+stop 11.4213 -46.7569 -65.1251 0.54654
+stop 67.1316 -80.3736 -51.0540 0.54654

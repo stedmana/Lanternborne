@@ -35,7 +35,7 @@ final class SettingsDialog {
     private static final double[] ASPECT_RATIOS={0,4/3.0,16/10.0,16/9.0,21/9.0,32/9.0};
     private static final int ASPECT_DEFAULT=0, OUTPUT_DEFAULT_HEIGHT=1080;
     private static final int[] OUTPUT_HEIGHTS={360,480,540,720,1080,1440};
-    private static final String[] PRESET_NAMES={"Native","Quality","Balanced","Performance","Ultra performance","Potato"};
+    static final String[] PRESET_NAMES={"Native","Quality","Balanced","Performance","Ultra performance","Potato"};
     private static final double[] PRESET_SCALES={1.0,1.5,1.7,2.0,3.0,4.0};
     private static int scene(int v,int preset) { return Math.max(2,(int)Math.rint(v/PRESET_SCALES[preset]/2)*2); }
     private static String presetName(int[] output,int preset) {
@@ -100,7 +100,7 @@ final class SettingsDialog {
         }
         return list;
     }
-    private static final String[][] EFFECTS={
+    static final String[][] EFFECTS={
         {"effect_chromatic_aberration","Chromatic aberration","1"},
         {"effect_dof","Depth of field","1"},
         {"effect_motion_blur","Motion blur","1"},
@@ -145,12 +145,12 @@ final class SettingsDialog {
         {"cheat_keep_echoes","Keep Blood Echoes on death","Dying leaves your Blood Echoes with you instead of in a bloodstain "
             +"(needs native code rebuilt with a Rebuild Tool that has this slot)","0"},
     };
-    private static final String[] UPSCALER_VALUES={"off","fsr3","gsr2"};
-    private static final String[] UPSCALER_NAMES={"Off","FSR 3.1",
+    static final String[] UPSCALER_VALUES={"off","fsr3","gsr2"};
+    static final String[] UPSCALER_NAMES={"Off","FSR 3.1",
         "Snapdragon GSR 2\nQualcomm's upscaler made for Adreno; lighter than FSR 3.1"};
     private static final int FSR3=1;
-    private static final String[] FPS_VALUES={"30","40","45","60","0"};
-    private static final String[] FPS_NAMES={"30","40","45","60","Unlimited"};
+    static final String[] FPS_VALUES={"30","40","45","60","0"};
+    static final String[] FPS_NAMES={"30","40","45","60","Unlimited"};
     /** Snapdragon 8 Gen 2: three Cortex-A510, four Cortex-A715, one Cortex-X3. */
     private static final String[] CORE_NAMES={"Core 0 · efficiency A510 2.0 GHz","Core 1 · efficiency A510 2.0 GHz",
         "Core 2 · efficiency A510 2.0 GHz","Core 3 · performance A715 2.8 GHz","Core 4 · performance A715 2.8 GHz",
@@ -170,21 +170,21 @@ final class SettingsDialog {
     }
     /** shadow_distance: the sun shadows' cascade distances x this (bbport_lantern_hooks.cpp, a native hook slot of Lantern
      *  Engine's; needs a libbbaot.so from a Rebuild Tool with that slot, else the game's). */
-    private static final String[] SHADOW_VALUES={"0.50","0.75","1.00","1.50"};
-    private static final String[] SHADOW_NAMES={"Short (faster)","Shorter","Game default","Longer"};
-    private static final String[] LOD_VALUES={"-2","0","1","2"};
-    private static final String[] LOD_NAMES={"Highest","Game default","Lower","Lowest"};
+    static final String[] SHADOW_VALUES={"0.50","0.75","1.00","1.50"};
+    static final String[] SHADOW_NAMES={"Short (faster)","Shorter","Game default","Longer"};
+    static final String[] LOD_VALUES={"-2","0","1","2"};
+    static final String[] LOD_NAMES={"Highest","Game default","Lower","Lowest"};
     /** model_lod_range: every model switches to its lower detail meshes at this percentage of the game's distances
      *  (bbport_lantern_hooks.cpp, a data write at start; near models keep full detail, nothing vanishes). */
-    private static final String[] RANGE_VALUES={"100","75","50","25"};
-    private static final String[] RANGE_NAMES={"Game default","75 %","50 %","25 % (fastest)"};
+    static final String[] RANGE_VALUES={"100","75","50","25"};
+    static final String[] RANGE_NAMES={"Game default","75 %","50 %","25 % (fastest)"};
     /** texture_quality: big mipmapped textures leave out their top levels (half: one, quarter: two); auto (the default) is half on a
      *  phone with 12 GB of RAM or less. run-bionic.sh turns it into BB_TEXTURE_QUALITY; it applies at the next start. */
-    private static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
-    private static final String[] TEXTURE_NAMES={"Auto (half up to 12 GB of RAM)","Full","Half","Quarter"};
+    static final String[] TEXTURE_VALUES={"auto","full","half","quarter"};
+    static final String[] TEXTURE_NAMES={"Auto (half up to 12 GB of RAM)","Full","Half","Quarter"};
     /** anisotropy: run-bionic.sh turns it into BB_ANISO (vk_rasterizer ForceAnisotropy); 0, the default, is the game's own. */
-    private static final String[] ANISO_VALUES={"0","2","4","8","16"};
-    private static final String[] ANISO_NAMES={"Game's own","2x","4x","8x","16x"};
+    static final String[] ANISO_VALUES={"0","2","4","8","16"};
+    static final String[] ANISO_NAMES={"Game's own","2x","4x","8x","16x"};
 
     /** Look presets (Lantern Engine's looks, S4-35, for phones): {name, key=value ...}. output_res "h720" is the largest
      *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
@@ -207,7 +207,7 @@ final class SettingsDialog {
     /** Lantern Engine's picture, shadow and camera options (bbport_lantern_hooks_visual.cpp, read at start): {key, heading, the
      *  game's own value, "value=name" ...}. They are native hook slots: they need a libbbaot.so from a Rebuild Tool that has
      *  them, else the game stays as it is. Every default is the game's own. */
-    private static final String[][] LANTERN_CHOICES={
+    static final String[][] LANTERN_CHOICES={
         {"sun_shadow_resolution","Sun shadow map","0","-1=Low (1024, lighter on the GPU)","0=Game default (2048)"},
         {"local_shadow_resolution","Lamp and spotlight shadow maps","0","-1=Low (half size)","0=Game default",
             "1=High (more GPU memory)","2=Very high (much more GPU memory)"},
@@ -224,7 +224,7 @@ final class SettingsDialog {
     /** "Advanced" (collapsed): {key, title, default, description}. On/off settings, "1" or "0". The default is what
      *  the game does without the key (bbport_settings.cpp, or run-bionic.sh's BB_* export of it); a key is written only when
      *  it differs from the default or is in the file already, so a missing key keeps following the game's default. */
-    private static final String[][] ADV_TOGGLES={
+    static final String[][] ADV_TOGGLES={
         {"object_motion","Character motion vectors","1","Tells the upscaler how characters and objects move. Without them, "
             +"moving characters look see-through. About 2-3 ms of GPU time a frame. Read only at start."},
         {"jitter","Sub-pixel jitter","1","Shifts the scene a fraction of a pixel each frame so the upscaler can rebuild fine "
@@ -246,7 +246,11 @@ final class SettingsDialog {
             +"Download. No saves. Off: the two buttons reach the game as always."},
     };
     /** "Advanced" choices: {key, title, default, description, "value=name" ...}. */
-    private static final String[][] ADV_CHOICES={
+    static final String[][] ADV_CHOICES={
+        // compile_threads: run-bionic.sh turns it into BB_ASYNC_PIPELINE_THREADS (1 when missing).
+        {"compile_threads","Shader compile threads","1","Threads that build new shaders in the background while you play. "
+            +"More: new areas settle sooner, with less pop-in and fewer hitches, but compiling takes CPU time from the game. "
+            +"Applies at the next start.","1=1 (default)","2=2","3=3","4=4"},
         {"gsr2_box","GSR 2: history clamp","20","How far an old frame may differ from the new one before it is pulled back. "
             +"Tighter: less ghosting, more flicker.","20=Original (loose)","10=Medium","6=Tight","4=Very tight"},
         {"gsr2_min_lerp","GSR 2: history kept where it no longer matches","0.25","Lower: less ghosting behind still "

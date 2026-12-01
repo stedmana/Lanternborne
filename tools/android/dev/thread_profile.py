@@ -1,12 +1,17 @@
 """Per-thread CPU profile of the running game (bb-probe) on an Android phone, over adb, no root.
 
-Samples /proc/<pid>/task/*/stat (utime, stime, last CPU) through run-as, the cpufreq of each
-policy and the battery current/voltage once a second, then prints per thread: CPU % of one core,
+Samples /proc/<pid>/task/*/stat (utime, stime, last CPU), the cpufreq of each policy, the GPU's busy
+percentage and clock (Adreno kgsl) and the battery current/voltage once a second, then prints per thread: CPU % of one core,
 the share of samples on each core class, and the CPU time split over cores (from the 'processor'
 field at each sample, weighted by the time used since the previous sample).
 
 usage: python3 -I thread_profile.py SERIAL SECONDS OUT.json
+
+adb's shell can read the game's /proc entries on the Thor (Android 13), so this works with the release app
+(not debuggable). BB_PROFILE_RUN_AS=<package> runs the loop through run-as instead (a debuggable test build on
+a phone where the shell cannot read them).
 """
+import os
 import json
 import re
 import subprocess
@@ -14,7 +19,7 @@ import sys
 import time
 
 serial, seconds, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-PKG = 'com.ducvd89.bloodborne'
+RUN_AS = os.environ.get('BB_PROFILE_RUN_AS', '')
 
 
 def sh(cmd, timeout=20):
@@ -38,16 +43,18 @@ loop = (
     "echo \"@T $(cat /proc/uptime)\"; "
     f"cat /proc/{pid}/task/*/stat 2>/dev/null; "
     "echo \"F $(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq)\"; "
+    "echo \"G $(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null | tr -d %) $(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null)\"; "
     "echo \"B $(cat /sys/class/power_supply/battery/current_now) $(cat /sys/class/power_supply/battery/voltage_now)\"; "
     "sleep 1; done"
 )
-raw = subprocess.run(['adb', '-s', serial, 'shell', f"run-as {PKG} sh -c '{loop}'"],
+command = f"run-as {RUN_AS} sh -c '{loop}'" if RUN_AS else loop
+raw = subprocess.run(['adb', '-s', serial, 'shell', command],
                      capture_output=True, text=True, errors='replace', timeout=seconds + 60).stdout
 
 samples, cur = [], None
 for line in raw.splitlines():
     if line.startswith('@T '):
-        cur = {'t': float(line.split()[1]), 'tasks': {}, 'freq': {}, 'bat': None}
+        cur = {'t': float(line.split()[1]), 'tasks': {}, 'freq': {}, 'bat': None, 'gpu': None}
         samples.append(cur)
     elif cur is None:
         continue
@@ -61,6 +68,10 @@ for line in raw.splitlines():
     elif line.startswith('F '):
         for pol, f in zip(policies, line.split()[1:]):
             cur['freq'][pol] = int(f)
+    elif line.startswith('G '):
+        parts = line.split()
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            cur['gpu'] = (int(parts[1]), int(parts[2]))
     elif line.startswith('B '):
         parts = line.split()
         if len(parts) == 3:
@@ -105,9 +116,13 @@ for s in samples:
     for pol, f in s['freq'].items():
         freq.setdefault(pol, []).append(f)
 print('average clocks: ' + ', '.join(f'{p} {sum(v) / len(v) / 1000:.0f} MHz' for p, v in sorted(freq.items())))
+gpus = [s['gpu'] for s in samples if s['gpu']]
+if gpus:
+    print(f'GPU: {sum(g[0] for g in gpus) / len(gpus):.0f}% busy on average (min {min(g[0] for g in gpus)}%, '
+          f'max {max(g[0] for g in gpus)}%), clock {sum(g[1] for g in gpus) / len(gpus) / 1e6:.0f} MHz average')
 bats = [s['bat'] for s in samples if s['bat']]
 if bats:
     # current_now is in uA (sign differs per device), voltage_now in uV
     watts = [abs(c) * v / 1e12 for c, v in bats]
     print(f'battery: {sum(watts) / len(watts):.2f} W average (current {sum(abs(c) for c, _ in bats) / len(bats) / 1000:.0f} mA)')
-json.dump({'rows': rows, 'freq': freq, 'bat': bats, 'caps': caps}, open(out_path, 'w'))
+json.dump({'rows': rows, 'freq': freq, 'bat': bats, 'gpu': gpus, 'caps': caps}, open(out_path, 'w'))
