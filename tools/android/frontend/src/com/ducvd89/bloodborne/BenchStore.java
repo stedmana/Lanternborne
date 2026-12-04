@@ -105,11 +105,18 @@ final class BenchStore {
     }
     /** Sets key=value in the file, keeping every other line; written atomically. */
     static void setIni(File ini, String key, String value) throws IOException {
+        if (key == null) return;
+        key = key.trim();
+        if (key.isEmpty()) return;
+        value = value == null ? "" : value;
+        if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) value = value.replace("\n", " ").replace("\r", " "); // no injecting lines
         List<String> lines = SafeWrite.readLines(ini);
         boolean done = false;
+        final String want = key + "=";
         for (int i = 0; i < lines.size(); ++i) {
-            String line = lines.get(i);
-            if (line.startsWith(key + "=")) { lines.set(i, key + "=" + value); done = true; }
+            String t = lines.get(i).trim();
+            if (t.startsWith("#") || t.startsWith(";")) continue; // never rewrite a commented line
+            if (t.startsWith(want)) { lines.set(i, key + "=" + value); done = true; }
         }
         if (!done) lines.add(key + "=" + value);
         SafeWrite.writeLines(ini, lines);
@@ -204,10 +211,11 @@ final class BenchStore {
             File saveDir = new File((String) dir);
             File ini = new File(base, "bbport.ini"), local = new File(base, "bionic-local.sh");
             if (Boolean.TRUE.equals(m.get("had_ini"))) restoreFile(new File(bk, "bbport.ini"), ini);
+            else if (ini.exists() && !ini.delete()) throw new IOException("Cannot remove the benchmark's bbport.ini");
             if (Boolean.TRUE.equals(m.get("had_local"))) restoreFile(new File(bk, "bionic-local.sh"), local);
             else if (local.exists() && !local.delete()) throw new IOException("Cannot remove the benchmark's bionic-local.sh");
             File route = new File(new File(base, "bench"), ROUTE_NAME);
-            if (route.exists()) route.delete();
+            if (route.exists() && !route.delete()) throw new IOException("Cannot remove the benchmark route");
             if (Boolean.TRUE.equals(m.get("had_save"))) {
                 File saved = new File(bk, "save");
                 if (!digest(saveDir).equals(digest(saved))) {
@@ -216,6 +224,7 @@ final class BenchStore {
                 }
             } else if (saveDir.exists()) {
                 SaveBackup.deleteTree(saveDir); // there was no save before: the pack's one goes
+                if (saveDir.exists()) throw new IOException("Cannot remove the benchmark's save folder");
             }
         } catch (IOException | RuntimeException e) {
             return "Putting your save and settings back failed (" + e.getMessage() + "). The backup stays in " + bk.getPath() + " and is tried again at the next start.";
@@ -360,7 +369,10 @@ final class BenchStore {
     }
     static Map<String, String> settings(Map<String, Object> run) {
         Map<String, String> out = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> e : map(run, "settings").entrySet()) out.put(e.getKey(), String.valueOf(e.getValue()));
+        for (Map.Entry<String, Object> e : map(run, "settings").entrySet()) {
+            if (e.getKey() == null || e.getValue() == null) continue; // no null key; a null value is not applied as literal "null"
+            out.put(e.getKey(), String.valueOf(e.getValue()));
+        }
         return out;
     }
     static List<String> strings(Map<String, Object> run, String key) {
@@ -372,7 +384,7 @@ final class BenchStore {
     /** The first lap that counts: 2 when there are two or more laps (the first is the warm-up: shaders, streaming), else 1. */
     static long measuredFrom(Map<String, Object> run) {
         long max = 1;
-        for (Map<String, Object> w : windows(run)) max = Math.max(max, lng(w, "lap"));
+        for (Map<String, Object> w : windows(run)) if (lng(w, "frames") > 0) max = Math.max(max, lng(w, "lap")); // a lap with no frames isn't measured
         return max >= 2 ? 2 : 1;
     }
     /** The mean of a window metric over the stops of the measured laps (every lap but the warm-up); null without data. */
@@ -512,6 +524,60 @@ final class BenchStore {
         return sb.toString();
     }
 
+    // ---- export / import settings as bbport.ini ----
+    /** A `bbport.ini`-style file of a run's effective settings: `key=value`, catalog keys + any recorded keys, credential-looking keys dropped
+     *  (BenchStore.publicSettings), order preserved; keys/values with newlines or `=` in the key skipped. The benchmark's `cheat_health=1`
+     *  (infinite health) is marked in a comment, not silently applied. */
+    static List<String> iniLines(Map<String, Object> run) {
+        List<String> out = new ArrayList<>();
+        Map<String, String> s = publicSettings(settings(run));
+        for (Map.Entry<String, String> e : s.entrySet()) {
+            String k = e.getKey() == null ? "" : e.getKey().trim(), v = e.getValue() == null ? "" : e.getValue();
+            if (k.isEmpty() || k.indexOf('=') >= 0 || k.indexOf('\n') >= 0 || k.indexOf('\r') >= 0) continue;
+            if (k.startsWith("#") || k.startsWith(";")) continue; // a commented line is not a setting
+            if (SECRET.matcher(k).matches()) continue; // re-check after trim
+            if (v.indexOf('\n') >= 0 || v.indexOf('\r') >= 0) v = v.replace("\n", " ").replace("\r", " ");
+            out.add(k + "=" + v);
+        }
+        return out;
+    }
+    static String ini(Map<String, Object> run) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# Lanternborne benchmark run ").append(run.get("id")).append(": effective bbport.ini settings used\n");
+        sb.append("# status=").append(str(run, "status")).append("; app=").append(str(run, "app_version")).append("; native=").append(str(run, "native_code")).append('\n');
+        sb.append("# gpu_driver=").append(str(run, "gpu_driver")).append("; gpu_device=").append(str(run, "gpu_device")).append("; fps_limit=").append(settings(run).getOrDefault("fps_limit", "(not set)")).append('\n');
+        sb.append("# the benchmark ran with cheat_health=1 (infinite health); review before applying; NOT applied automatically\n");
+        for (String l : iniLines(run)) sb.append(l).append('\n');
+        return sb.toString();
+    }
+    /** Apply a run's recorded settings onto a bbport.ini (setIni, atomic); every recorded non-secret key; does NOT touch keys not in the run. */
+    static void applyIni(File ini, Map<String, Object> run) throws IOException {
+        // collect every applicable key first; apply all in memory; write ONCE atomically (no partial application on error)
+        List<String[]> applied = new ArrayList<>();
+        for (String line : iniLines(run)) {
+            int eq = line.indexOf('=');
+            if (eq <= 0) continue;
+            String k = line.substring(0, eq).trim(), v = line.substring(eq + 1);
+            if (k.isEmpty() || SECRET.matcher(k).matches()) continue; // re-check
+            if (k.equalsIgnoreCase("cheat_health")) continue; // do not silently enable infinite health
+            applied.add(new String[]{k, v});
+        }
+        if (applied.isEmpty()) return;
+        List<String> lines = SafeWrite.readLines(ini);
+        for (String[] kv : applied) applyLine(lines, kv[0], kv[1]);
+        SafeWrite.writeLines(ini, lines);
+    }
+    private static void applyLine(List<String> lines, String key, String value) {
+        final String want = key + "=";
+        boolean done = false;
+        for (int i = 0; i < lines.size(); ++i) {
+            String t = lines.get(i).trim();
+            if (t.startsWith("#") || t.startsWith(";")) continue;
+            if (t.startsWith(want)) { lines.set(i, key + "=" + value); done = true; }
+        }
+        if (!done) lines.add(key + "=" + value);
+    }
+
     // ---- JSON out (MiniJson reads it back) ----
     static final class Json {
         private Json() {}
@@ -572,3 +638,4 @@ final class BenchStore {
         }
     }
 }
+

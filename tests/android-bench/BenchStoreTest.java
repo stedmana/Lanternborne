@@ -112,6 +112,25 @@ public final class BenchStoreTest {
         check(!joined.contains("! setting fps_limit"), "same settings are not flagged");
         check(BenchStore.reportText(runs.get(1)).contains("Average FPS") && BenchStore.reportLines(runs.get(1)).size() > 10, "report text");
         check(BenchStore.deleteRun(store, "20261130-150000") && BenchStore.loadRuns(store).size() == 1, "delete a run");
+        // ---- export / import settings as bbport.ini ----
+        Map<String, Object> ex = new LinkedHashMap<>(); ex.put("id", "20261201-000000"); ex.put("status", "ok"); ex.put("app_version", "3.0.2-test");
+        Map<String, Object> es = new LinkedHashMap<>(); es.put("model_lod", "1"); es.put("fps_limit", "0"); es.put("shadow_distance", "0.50"); es.put("cheat_health", "1"); es.put("api_key", "SECRET123"); es.put("gpu_driver", "turnip-gen8-v39"); ex.put("settings", es); ex.put("native_code", "abc");
+        java.util.List<String> ini = BenchStore.iniLines(ex);
+        check(ini.contains("model_lod=1") && ini.contains("fps_limit=0") && ini.contains("shadow_distance=0.50") && ini.contains("gpu_driver=turnip-gen8-v39"), "iniLines key=value");
+        boolean leaked = false; for (String l : ini) if (l.contains("SECRET123") || l.toLowerCase().contains("api_key")) leaked = true;
+        check(!leaked, "iniLines drops credential-looking keys");
+        check(ini.contains("cheat_health=1"), "iniLines includes recorded cheat_health (not silently hidden) but applyIni skips it");
+        String iniText = BenchStore.ini(ex);
+        check(iniText.contains("model_lod=1") && iniText.contains("cheat_health=1") && iniText.contains("applied automatically") && iniText.contains("status=ok"), "ini file text + comments");
+        File tmpIni = Files.createTempFile("bbport", ".ini").toFile();
+        java.nio.file.Files.write(tmpIni.toPath(), "model_lod=0\nkeep_me=42\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        BenchStore.applyIni(tmpIni, ex);
+        java.util.Map<String, String> applied = BenchStore.readIni(tmpIni);
+        check(applied.get("model_lod").equals("1") && applied.get("fps_limit").equals("0") && applied.get("gpu_driver").equals("turnip-gen8-v39"), "applyIni sets recorded keys");
+        check(applied.get("keep_me").equals("42"), "applyIni keeps unrelated keys");
+        check(applied.get("cheat_health") == null, "applyIni does NOT apply infinite health");
+        check(!applied.containsKey("api_key"), "applyIni does not add credential keys");
+
         System.out.println(checks + " checks, " + failed + " failed");
         if (failed != 0) System.exit(1);
     }
@@ -138,3 +157,6 @@ public final class BenchStoreTest {
         return r;
     }
 }
+
+
+

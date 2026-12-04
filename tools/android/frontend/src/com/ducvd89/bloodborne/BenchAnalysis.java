@@ -42,6 +42,10 @@ final class BenchAnalysis {
         List<BenchSweep.Option> catalog();
         void toast(String message);
         void closed();
+        /** Apply a run's recorded bbport.ini settings to base/bbport.ini (BenchStore.applyIni; infinite health not applied). */
+        void applyIni(Map<String, Object> run) throws Exception;
+        /** Restart the game so applied settings take effect. */
+        void restartGame();
     }
     private static final int TEXT = 0xffe8dfc9, DIM = 0xff8e9097, GOLD = 0xffd9822b, GREEN = 0xff5cb85c, RED = 0xffe5534b, BACK = 0xff121318, PANEL = 0xff1d1f26;
 
@@ -51,6 +55,8 @@ final class BenchAnalysis {
     private LinearLayout body;
     private TextView filterInfo;
     private boolean bySetting;
+    private boolean impact;
+    private double w = BenchStats.DEFAULT_W; // effective-FPS weight
     private final BenchStats.Filter filter = new BenchStats.Filter();
     private String settingKey;
     private List<Map<String, Object>> all = new ArrayList<>();
@@ -84,8 +90,9 @@ final class BenchAnalysis {
         root.addView(top);
 
         LinearLayout tabs = new LinearLayout(activity); tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.addView(button("By run", v -> { bySetting = false; render(); }), new LinearLayout.LayoutParams(0, -2, 1));
-        tabs.addView(button("By setting", v -> { bySetting = true; render(); }), new LinearLayout.LayoutParams(0, -2, 1));
+        tabs.addView(button("By run", v -> { bySetting = false; impact = false; render(); }), new LinearLayout.LayoutParams(0, -2, 1));
+        tabs.addView(button("By setting", v -> { bySetting = true; impact = false; render(); }), new LinearLayout.LayoutParams(0, -2, 1));
+        tabs.addView(button("Impact", v -> { impact = true; render(); }), new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(tabs);
 
         LinearLayout filters = new LinearLayout(activity); filters.setOrientation(LinearLayout.HORIZONTAL);
@@ -94,6 +101,19 @@ final class BenchAnalysis {
         filters.addView(button("App version", v -> pick("App version", "app")), new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(filters);
         filterInfo = text("", 12, DIM);
+        // effective-FPS weight w: 0 = raw speed, 1 = frame stability, 0.5 = even (BenchStats.DEFAULT_W)
+        android.widget.SeekBar weight = new android.widget.SeekBar(activity);
+        weight.setMax(100); weight.setProgress((int) Math.round(w * 100));
+        weight.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int progress, boolean fromUser) { w = progress / 100.0; render(); }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
+        LinearLayout weightRow = new LinearLayout(activity); weightRow.setOrientation(LinearLayout.HORIZONTAL);
+        weightRow.addView(text("w: speed", 11, DIM), new LinearLayout.LayoutParams(-2, -2));
+        weightRow.addView(weight, new LinearLayout.LayoutParams(0, -2, 1));
+        weightRow.addView(text("stability w=" + String.format(Locale.ROOT, "%.2f", w), 11, DIM), new LinearLayout.LayoutParams(-2, -2));
+        root.addView(weightRow);
         root.addView(filterInfo);
 
         ScrollView scroll = new ScrollView(activity);
@@ -135,7 +155,7 @@ final class BenchAnalysis {
         filterInfo.setText("Showing " + BenchStats.filter(all, filter).size() + " of " + all.size() + " runs"
             + (filter.sweep != null ? "  | sweep " + filter.sweep : "") + (filter.driver != null ? "  | " + filter.driver : "") + (filter.app != null ? "  | app " + filter.app : ""));
         if (all.isEmpty()) { body.addView(text("No runs yet. Run the benchmark or a sweep from Menu > Benchmark.", 14, TEXT)); return; }
-        if (bySetting) renderBySetting(); else renderByRun();
+        if (impact) renderImpacts(); else if (bySetting) renderBySetting(); else renderByRun();
     }
 
     // ---- by run ----
@@ -243,6 +263,27 @@ final class BenchAnalysis {
         if (groups.size() > 1 && firstFps != null) body.addView(text("Values are in the order the settings dialog lists them.", 11, DIM));
     }
 
+    // ---- impact report (Stage D): what each setting does to effective FPS ----
+    private void renderImpacts() {
+        List<BenchSweep.Option> catalog = host.catalog();
+        List<Map<String, Object>> shown = BenchStats.filter(all, filter);
+        body.addView(text("Impact on effective FPS = (avg_fps ^ (1-w)) * (1%_low ^ w), w=" + String.format(Locale.ROOT, "%.2f", w)
+            + ". Per setting/value, status=ok runs; mean vs baseline/reference, % change; MIXED = other settings also differ.", 11, DIM));
+        List<BenchStats.Effect> effects = BenchStats.impacts(shown, catalog, w);
+        if (effects.isEmpty()) body.addView(text("No varying setting with stored results.", 14, TEXT));
+        for (BenchStats.Effect ef : effects) {
+            BenchSweep.Option o = BenchSweep.find(catalog, ef.key);
+            String title = o == null ? ef.key : o.title;
+            String valName = o == null ? ef.value : o.nameOf(ef.value);
+            StringBuilder sb = new StringBuilder(title + ": " + valName);
+            sb.append("\n").append(ef.n).append(" result").append(ef.n == 1 ? "" : "s").append(", ").append(ef.comparable).append(" comparable");
+            sb.append("  effFPS ").append(BenchStore.f1(ef.mean));
+            sb.append("  vs base ").append(pctText(ef.deltaPct));
+            if (ef.mixed) sb.append("  MIXED");
+            TextView t = text(sb.toString(), 12, ef.mixed ? GOLD : TEXT); t.setPadding(0, dp(6), 0, dp(6)); body.addView(t);
+        }
+    }
+
     // ---- one run, two runs ----
     private View monospace(List<String> lines) {
         SpannableStringBuilder sb = new SpannableStringBuilder();
@@ -259,8 +300,11 @@ final class BenchAnalysis {
     }
     private void detail(final Map<String, Object> run) {
         final AlertDialog dlg = new AlertDialog.Builder(activity).setTitle(BenchStats.label(run) + "  " + BenchStore.date(run)).setView(monospace(BenchStore.reportLines(run)))
-            .setNeutralButton("Save report", null).setNegativeButton("Close", null).create();
-        dlg.setOnShowListener(x -> dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> saveRun(run))); // stays open after saving
+            .setNeutralButton("Save report", null).setNegativeButton("Close", null).setPositiveButton("Apply settings", null).create();
+        dlg.setOnShowListener(x -> {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> { saveRun(run); saveIni(run); }); // stays open after saving
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> applyIni(run));
+        });
         dlg.show();
     }
     private List<Map<String, Object>> ticked() {
@@ -311,6 +355,25 @@ final class BenchAnalysis {
             Files.write(text.toPath(), BenchStore.reportText(run).getBytes(StandardCharsets.UTF_8));
             host.toast("Saved " + json.getName() + " and " + text.getName() + " in Download");
         } catch (Exception e) { host.toast("Could not save the report: " + e.getMessage()); }
+    }
+    /** Export just this run's effective settings as a bbport.ini-style file to Download. */
+    private void saveIni(Map<String, Object> run) {
+        File dir = downloads();
+        if (dir == null) return;
+        try {
+            String name = "Lanternborne-bench-" + run.get("id") + ".bbport.ini";
+            Files.write(new File(dir, name).toPath(), BenchStore.ini(run).getBytes(StandardCharsets.UTF_8));
+            host.toast("Saved " + name + " in Download (review; not applied)");
+        } catch (Exception e) { host.toast("Could not save settings: " + e.getMessage()); }
+    }
+    /** Apply this run's recorded settings to the game's bbport.ini (after confirmation); infinite health is NOT applied; game restarts. */
+    private void applyIni(Map<String, Object> run) {
+        new AlertDialog.Builder(activity).setTitle("Apply this run's settings to the game?")
+            .setMessage("Copies this run's recorded bbport.ini settings onto your current ones (only keys in the run; nothing is removed). "
+                + "The benchmark's infinite-health (cheat_health=1) is NOT applied. fps_limit / frame generation / GPU driver are included if recorded. "
+                + "You can undo individual settings in Graphics settings. The game restarts.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Apply", (d, w) -> { try { host.applyIni(run); host.restartGame(); } catch (Exception e) { host.toast("Could not apply settings: " + e.getMessage()); } }).show();
     }
     private void export(List<Map<String, Object>> runs, String name, String scope) {
         File dir = downloads();

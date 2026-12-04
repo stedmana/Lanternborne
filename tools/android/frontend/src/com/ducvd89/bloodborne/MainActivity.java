@@ -190,6 +190,11 @@ public final class MainActivity extends Activity {
             @Override public java.util.List<BenchSweep.Option> catalog() { return BenchCatalog.build(drivers.list()); }
             @Override public void toast(String message) { MainActivity.this.toast(message); }
             @Override public void closed() { if (!destroyed) immersive(); }
+            @Override public void applyIni(java.util.Map<String, Object> run) throws Exception {
+                if (benchRunner!=null && benchRunner.running()) throw new java.io.IOException("A benchmark is running; cancel it first.");
+                BenchStore.applyIni(new java.io.File(BASE,"bbport.ini"),run);
+            }
+            @Override public void restartGame() { if (!destroyed) MainActivity.this.restartGame(); }
         });
         bench=new BenchDialog(this,benchDialogHost(),benchRunner,benchAnalysis);
         worker.execute(updater::cleanup); // downloads an earlier run left

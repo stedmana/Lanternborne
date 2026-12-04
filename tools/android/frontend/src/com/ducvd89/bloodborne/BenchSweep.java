@@ -92,6 +92,80 @@ final class BenchSweep {
         return plan;
     }
 
+    /** Cap on grid combinations (refuse a combinatorial explosion; the caller confirms). */
+    static final int GRID_MAX = 256;
+
+    /** Grid search (Stage B): full cartesian product over the user-selected settings (and their user-selected values), each combination one run
+     *  that is the baseline (+edits) with exactly those keys changed. Ordered by catalog order then value order; no reordering. A baseline run is
+     *  included first when includeBaseline. NOT dropping a value equal to the baseline (the grid is exactly what was ticked); {@link BenchStats#pickBest}
+     *  still only ranks status=ok results. Throws IllegalArgumentException if the product exceeds GRID_MAX. selections: setting key -> ticked values. */
+    static Plan gridPlan(List<Option> catalog, Map<String, String> base, Map<String, String> edits, Map<String, List<String>> selections,
+                         boolean includeBaseline, String existingBaselineId) {
+        Plan plan = new Plan();
+        if (includeBaseline) {
+            Item b = new Item(); b.label = "baseline"; b.baseline = true; b.changes.putAll(edits); plan.items.add(b);
+        } else plan.baselineRunId = existingBaselineId;
+
+        List<Option> chosen = new ArrayList<>();
+        List<List<String>> sets = new ArrayList<>();
+        for (Option o : catalog) {
+            List<String> want = selections.get(o.key);
+            if (want == null || want.isEmpty()) continue;
+            List<String> vals = new ArrayList<>();
+            for (String v : o.values) for (String c : want) if (same(c, v)) { vals.add(v); break; } // only offered values, in offered order
+            for (String c : want) { // a chosen value not in the offered list still counts
+                boolean known = false; for (String v : o.values) if (same(c, v)) known = true;
+                if (!known) vals.add(c);
+            }
+            if (vals.isEmpty()) continue;
+            // dedupe preserving order
+            List<String> dedup = new ArrayList<>();
+            for (String v : vals) { boolean s = false; for (String d : dedup) if (same(d, v)) s = true; if (!s) dedup.add(v); }
+            chosen.add(o); sets.add(dedup);
+        }
+
+        if (chosen.isEmpty()) return plan; // nothing ticked: no spurious empty-product run on top of the baseline
+        long combos = 1;
+        for (List<String> s : sets) { combos *= Math.max(1, s.size()); if (combos > GRID_MAX || combos <= 0) throw new IllegalArgumentException("grid has more than " + GRID_MAX + " combinations"); }
+
+        List<Map.Entry<Option, String>> acc = new ArrayList<>();
+        buildGrid(plan, edits, chosen, sets, 0, acc);
+        return plan;
+    }
+    private static void buildGrid(Plan plan, Map<String, String> edits, List<Option> chosen, List<List<String>> sets, int idx, List<Map.Entry<Option, String>> acc) {
+        if (idx == chosen.size()) {
+            Item it = new Item();
+            it.changes.putAll(edits);
+            it.baseline = false;
+            StringBuilder label = new StringBuilder();
+            for (Map.Entry<Option, String> e : acc) {
+                it.changes.put(e.getKey().key, e.getValue());
+                if (label.length() > 0) label.append(" + ");
+                label.append(e.getKey().title).append(" = ").append(e.getKey().nameOf(e.getValue()));
+            }
+            if (acc.size() == 1) { it.key = acc.get(0).getKey().key; it.value = acc.get(0).getValue(); }
+            it.label = acc.isEmpty() ? "baseline" : label.toString();
+            plan.items.add(it);
+            return;
+        }
+        Option o = chosen.get(idx);
+        for (String v : sets.get(idx)) {
+            acc.add(new java.util.AbstractMap.SimpleEntry<>(o, v));
+            buildGrid(plan, edits, chosen, sets, idx + 1, acc);
+            acc.remove(acc.size() - 1);
+        }
+    }
+
+    /** Greedy sequential (Stage C): one step. `base` = current best-so-far (+player baseline); `edits` = swept keys chosen so far; `o` = the
+     *  setting now; `values` = values to try. OFAT for `o` on top of `base`, no baseline run, drop value==base. The caller runs these, then
+     *  picks the best (BenchStats.pickBest/carryForward) and calls again for the next setting. */
+    static List<Item> greedyGroup(List<Option> catalog, Map<String, String> base, Map<String, String> edits, Option o, List<String> values, String existingBaselineId) {
+        Map<String, List<String>> variations = new LinkedHashMap<>();
+        variations.put(o.key, values == null ? new ArrayList<String>() : values);
+        Map<String, String> eff = edits == null ? new LinkedHashMap<String, String>() : new LinkedHashMap<>(edits);
+        return plan(catalog, base, eff, variations, false, existingBaselineId).items;
+    }
+
     /** About how long the plan takes, in minutes: every run restarts the game (boot, title, loading, the route), plus the end. */
     static int estimateMinutes(int runs, int stops, int betweenRunsSeconds) {
         int perRun = 55 + 45 + BenchStore.LAPS * stops * (BenchStore.STOP_S + BenchStore.SETTLE_S) + 15 + betweenRunsSeconds;

@@ -13,11 +13,13 @@ cd -- "$(dirname -- "$0")/../.."
 out=$PWD/.local-deps/android/drivers
 mkdir -p "$out"
 
-# name  sha256  url. Turnip_Gen8_V39.zip is StevenMXZ's build (https://github.com/StevenMXZ/Adreno-Tools-Drivers,
-# tag v39, the unpatched Gen8 zip), fetched from its release (not mirrored on this project's yet).
+# name  sha256  url. Turnip_Gen8_V39_Patched.zip is StevenMXZ's build (https://github.com/StevenMXZ/Adreno-Tools-Drivers,
+# tag v39 "Turnip Gen8 V39 / Turnip v27.0.0-R2", the Gen8 zip PATCHED with extra unmerged AAA/perf patches; "use unpatched if you
+# have issues" -> Turnip_Gen8_V39.zip asset on the same release, sha256 572e415c11b636ea2a4c4968c60a9b24e459302549c8ea38e814dbd07e40654d),
+# fetched from its release (not mirrored on this project's yet).
 files=(
 "Turnip-android-main-26.3.0-35b085c.zip 5d08fb35c4add918ff6e3c0e435ae0fcc7e9b848173db95377c3ff20b3e7709b https://github.com/ducvd89/Bloodborne-Android/releases/download/turnip-android-main-26.3.0-35b085c/Turnip-android-main-26.3.0-35b085c.zip"
-"Turnip_Gen8_V39.zip 572e415c11b636ea2a4c4968c60a9b24e459302549c8ea38e814dbd07e40654d https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v39/Turnip_Gen8_V39.zip"
+"Turnip_Gen8_V39_Patched.zip bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2 https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v39/Turnip_Gen8_V39_Patched.zip"
 "PanVK-android-v3.2-universal-2a9358a.zip 68d4eccc1442cb0bef08228c90127388e68bf6087898abc492c717b9a06ca61f https://github.com/ducvd89/Bloodborne-Android/releases/download/panvk-android-v3.2-2a9358a/PanVK-android-v3.2-universal-2a9358a.zip"
 "GPL-3.0.txt 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986 https://www.gnu.org/licenses/gpl-3.0.txt"
 )

@@ -52,7 +52,7 @@ if [[ ${BB_SKIP_DRIVERS:-} != 1 ]]; then
     bash tools/android/fetch_bundled_drivers.sh >/dev/null \
         || { echo "The bundled GPU drivers are missing or do not match their sha256: bash tools/android/fetch_bundled_drivers.sh (BB_SKIP_DRIVERS=1 builds without them)" >&2; exit 1; }
     mkdir -p "$out/assets/drivers"
-    cp "$drivers"/Turnip_Gen8_V39.zip "$drivers"/PanVK-android-v3.2-universal-2a9358a.zip "$out/assets/drivers/"
+    cp "$drivers"/Turnip_Gen8_V39_Patched.zip "$drivers"/PanVK-android-v3.2-universal-2a9358a.zip "$out/assets/drivers/"
     # Our Turnip 26.3.0 zip is not packed (V39 is the Adreno driver); it gives the Mesa license text.
     { cat tools/android/frontend/THIRD_PARTY_LICENSES.txt tools/android/frontend/DRIVERS_NOTICE.txt
       unzip -p "$drivers/Turnip-android-main-26.3.0-35b085c.zip" LICENSE-mesa.txt
@@ -174,3 +174,4 @@ fi
 "$build_tools/apksigner" sign "${sign_args[@]}" --out "$out/Bloodborne-Thor.apk" "$out/aligned.apk"
 "$build_tools/apksigner" verify --verbose "$out/Bloodborne-Thor.apk"
 echo "Built $out/Bloodborne-Thor.apk"
+

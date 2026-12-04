@@ -77,6 +77,16 @@ public final class BenchResumeTest {
         BenchResume.done(base2, t, 0, "20261130-110000");
         for (int k = 0; k < 2; ++k) { BenchResume.start(base2, t, 1); t = BenchResume.load(base2); BenchResume.State x = BenchResume.recover(base2, "v"); t = x == null ? t : x; }
         check(BenchResume.load(base2) == null && BenchStore.loadRuns(base2).size() == 1, "the sweep ends when only a crashing run is left");
+
+        // Stage C: adjust a pending item's changes (greedy carries bests forward) and persist
+        File base3 = Files.createTempDirectory("bbresume").toFile();
+        BenchResume.State g = BenchResume.create("sweep-g", null, 0, 2, plan(3));
+        BenchResume.save(base3, g);
+        java.util.Map<String, String> ch = new java.util.LinkedHashMap<>(); ch.put("model_lod", "1"); ch.put("gpu_driver", "turnip-gen8-v39");
+        BenchResume.setChanges(base3, g, 2, ch);
+        BenchResume.State gl = BenchResume.load(base3);
+        check(gl != null && gl.items.get(2).changes.get("model_lod").equals("1") && gl.items.get(2).changes.get("gpu_driver").equals("turnip-gen8-v39"), "setChanges persisted");
+        check(gl.items.get(2).changes.size() == 2, "setChanges replaces, not merges");
         System.out.println(checks + " checks, " + failed + " failed");
         if (failed != 0) System.exit(1);
     }

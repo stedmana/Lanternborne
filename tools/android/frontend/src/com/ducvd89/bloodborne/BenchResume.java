@@ -128,8 +128,8 @@ final class BenchResume {
         i.skip = i.crashes >= CRASH_LIMIT;
         s.inProgress = false;
         if (i.crashRunId == null) i.crashRunId = BenchStore.newId(new java.util.Date());
+        save(base, s); // persist sweep progress first, so a crash-record write cannot lose it
         BenchStore.saveRun(base, crashRecord(s, i, index, app));
-        save(base, s);
         return i.crashes;
     }
     static String note(Item i) {
@@ -154,6 +154,15 @@ final class BenchResume {
         return r;
     }
 
+    /** Replace a pending item's changes (greedy sequential sweeps adjust not-yet-run items as bests are chosen); atomic. */
+    static void setChanges(File base, State s, int index, Map<String, String> changes) throws IOException {
+        if (index < 0 || index >= s.items.size()) throw new IndexOutOfBoundsException("item " + index);
+        Item i = s.items.get(index);
+        if (!i.pending()) return; // only a pending (not done, not skipped) run can have its changes adjusted
+        i.changes.clear();
+        if (changes != null) i.changes.putAll(changes);
+        save(base, s);
+    }
     /** At the app's start, after the save and settings were put back: a run still marked in progress crashed. Returns the state (null: no sweep to resume
      *  or nothing left to run). */
     static State recover(File base, String app) {

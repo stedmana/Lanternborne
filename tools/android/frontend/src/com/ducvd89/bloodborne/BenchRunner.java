@@ -242,32 +242,37 @@ final class BenchRunner {
                 run.put("windows", new ArrayList<Object>(lf.windows));
                 run.put("bench_log", new ArrayList<Object>(lf.bench));
                 run.put("app_events", events);
-                boolean complete = out.done && lf.windows.size() >= stops * laps;
+                boolean complete = out.done && hasAllWindows(lf.windows, stops, laps);
                 boolean crashedRun = !complete && !cancel && "the game stopped".equals(why);
                 run.put("status", complete ? "ok" : cancel ? "cancelled" : "incomplete");
                 run.put("note", complete ? "" : (why == null ? "the game ended early" : why));
+                boolean saved = false; // the result file was actually written (not just the sweep state)
                 if (crashedRun && st != null) {
                     BenchResume.crashed(base, st, i, facts.get("app_version")); // the crashed run is stored as such; it is retried or skipped on resume
                 } else if (!lf.windows.isEmpty() && !cancel) {
-                    try { BenchStore.saveRun(base, run); r.runId = id; r.runIds.add(id); }
+                    try { BenchStore.saveRun(base, run); r.runId = id; r.runIds.add(id); saved = true; }
                     catch (IOException e) { r.message = "A run could not be saved: " + e.getMessage(); }
                 }
-                if (complete && st != null) BenchResume.done(base, st, i, id);
-                else if (st != null && !crashedRun) BenchResume.interrupted(base, st);
+                if (complete && st != null && saved) BenchResume.done(base, st, i, id); // mark done only if the result was saved
+                else if (st != null && !crashedRun) BenchResume.interrupted(base, st);   // a save failure is retried, not forgotten
                 if (!complete) { allComplete = false; break; }
+                if (complete && !saved) allComplete = false; // a measured run whose result could not be stored is not a finished sweep
                 if (cancel || stopAfter) break;
                 if (i + 1 < items.size() && sweep != null && sweep.cooldownC > 0) coolDown(sweep.cooldownC, prefix);
                 if (cancel || stopAfter) break;
             }
             if (st != null && st.pendingCount() == 0) BenchResume.clear(base); // every run is done or skipped
             r.cancelled = cancel;
-            r.ok = allComplete && r.runIds.size() == items.size() && !cancel;
+            // ok counts every planned run measured AND saved; a resumed sweep includes runs saved in an earlier session.
+            r.ok = allComplete && !cancel
+                && (st == null ? r.runIds.size() == items.size() : st.doneCount() == items.size()); // ok = every run measured AND saved; a skipped crashed run is not "done"
             if (r.message == null) {
                 if (r.ok) r.message = items.size() > 1 ? "The sweep finished: " + items.size() + " runs." : "The benchmark finished.";
                 else if (cancel) r.message = "The benchmark was cancelled.";
-                else if (stopAfter && r.runIds.size() < items.size() && why == null) r.message = "The sweep was stopped after " + r.runIds.size() + " of " + items.size() + " runs.";
-                else r.message = "The benchmark did not finish (" + (why == null ? "the game ended early" : why) + "); " + r.runIds.size() + " of " + items.size()
-                    + " runs were saved.";
+                else if (stopAfter && st != null && r.runIds.size() < items.size() && why == null) r.message = "The sweep was stopped after " + st.doneCount() + " of " + items.size() + " runs.";
+                else if (stopAfter && st == null && r.runIds.size() < items.size() && why == null) r.message = "The sweep was stopped after " + r.runIds.size() + " of " + items.size() + " runs.";
+                else r.message = "The benchmark did not finish (" + (why == null ? "the game ended early" : why) + "); "
+                    + (st == null ? r.runIds.size() : st.doneCount()) + " of " + items.size() + " runs were saved.";
             }
         } catch (Throwable t) {
             android.util.Log.e("Bloodborne", "benchmark: " + t, t);
@@ -370,6 +375,20 @@ final class BenchRunner {
             say(prefix + "cooling down: the battery is " + String.format(java.util.Locale.ROOT, "%.1f", t) + " C, waiting for " + String.format(java.util.Locale.ROOT, "%.0f", limit) + " C");
             sleep(10_000);
         }
+    }
+
+    /** Complete only if every stop of every lap has a measured window with frames>0 (a frames=0 summary does not count). */
+    private static boolean hasAllWindows(List<Map<String, Object>> ws, int stops, int laps) {
+        if (ws.size() < stops * laps) return false;
+        boolean[][] seen = new boolean[stops + 1][laps + 1];
+        for (Map<String, Object> w : ws) {
+            long stop = BenchStore.lng(w, "stop"), lap = BenchStore.lng(w, "lap"), frames = BenchStore.lng(w, "frames");
+            if (frames <= 0) return false; // a window with no frames is not measured
+            if (stop < 1 || stop > stops || lap < 1 || lap > laps) return false;
+            seen[(int) stop][(int) lap] = true;
+        }
+        for (int s = 1; s <= stops; ++s) for (int l = 1; l <= laps; ++l) if (!seen[s][l]) return false;
+        return true;
     }
 
     private static boolean hasLine(List<String> lines, String prefix) {

@@ -157,6 +157,82 @@ public final class BenchSweepTest {
         check(names.contains("README.txt") && names.contains("results.csv") && names.contains("runs.csv") && names.contains("results.json") && names.contains("runs/20261130-120300.json")
             && names.size() == 4 + export.size(), "zip entries: " + names);
         check(readme != null && readme.contains("gpu_kgsl_pct") && readme.contains("sweep_role") && readme.contains("setting.<key>"), "the README describes the columns");
+
+        // ---- effective FPS: weighted geometric mean of average FPS and 1% low ----
+        double w = BenchStats.DEFAULT_W;
+        check(w == 0.5, "default w=0.5 cares evenly about speed and stability");
+        Double e = BenchStats.effectiveFps(60.0, 30.0, 0.5);
+        check(e != null && Math.abs(e - Math.sqrt(60.0 * 30.0)) < 1e-9, "w=0.5: sqrt(avg*low1) = " + e);
+        check(Math.abs(BenchStats.effectiveFps(60.0, 30.0, 0.0) - 60.0) < 1e-9, "w=0: average FPS");
+        check(Math.abs(BenchStats.effectiveFps(60.0, 30.0, 1.0) - 30.0) < 1e-9, "w=1: 1% low");
+        check(BenchStats.effectiveFps(60.0, 60.0, 0.5) > BenchStats.effectiveFps(60.0, 30.0, 0.5), "a lower 1% low lowers effective FPS");
+        check(BenchStats.effectiveFps(60.0, 60.0, 0.5) <= 60.0 + 1e-9, "effective FPS never exceeds average FPS at w=0.5");
+        check(BenchStats.effectiveFps(60.0, 0.0, 0.5) == 0.0, "a zero 1% low makes effective FPS zero");
+        check(BenchStats.effectiveFps(0.0, 30.0, 0.5) == 0.0, "a zero average makes effective FPS zero");
+        check(BenchStats.effectiveFps(null, 30.0, 0.5) == null && BenchStats.effectiveFps(60.0, null, 0.5) == null, "missing rates -> null");
+        check(BenchStats.effectiveFps(Double.NaN, 30.0, 0.5) == null && BenchStats.effectiveFps(60.0, Double.POSITIVE_INFINITY, 0.5) == null, "non-finite -> null");
+        check(Math.abs(BenchStats.effectiveFps(60.0, 30.0, 9.0) - 30.0) < 1e-9 && Math.abs(BenchStats.effectiveFps(60.0, 30.0, -1.0) - 60.0) < 1e-9, "w clamped to [0,1]");
+        check(Math.abs(BenchStats.effectiveFps(60.0, 30.0, Double.NaN) - Math.sqrt(60.0 * 30.0)) < 1e-9, "NaN w -> default 0.5");
+        Map<String, Object> bad = new LinkedHashMap<>(); bad.put("status", "incomplete");
+        check(BenchStats.effectiveFps(bad, 0.5) == null, "not status=ok -> null");
+
+        // ---- grid search (Stage B) ----
+        BenchSweep.Option lodG = new BenchSweep.Option("model_lod", "Model detail", "main", "0").add("0", "Game default").add("1", "Lower").add("2", "Lowest");
+        BenchSweep.Option shG = new BenchSweep.Option("shadow_distance", "Shadow distance", "main", "1.00").add("0.00", "Shorter").add("1.00", "Normal").add("2.00", "Longer");
+        List<BenchSweep.Option> catG = new ArrayList<>(); catG.add(lodG); catG.add(shG);
+        Map<String, String> baseG = new LinkedHashMap<>(); baseG.put("model_lod", "0"); baseG.put("shadow_distance", "1.00");
+        Map<String, List<String>> sel = new LinkedHashMap<>();
+        sel.put("model_lod", java.util.Arrays.asList("1", "2"));
+        sel.put("shadow_distance", java.util.Arrays.asList("0.00", "1.00"));
+        BenchSweep.Plan grid = BenchSweep.gridPlan(catG, baseG, new LinkedHashMap<String, String>(), sel, true, null);
+        check(grid.items.size() == 1 + 4, "grid: baseline + 2x2 combinations = 5"); // 1 + 2*2
+        int multi = 0; for (BenchSweep.Item it : grid.items) if (it.changes.size() == 2) ++multi;
+        check(multi == 4, "every grid combo changes both selected settings"); // excluding baseline
+        check(grid.items.get(0).baseline && !grid.items.get(1).baseline, "baseline first, then combos");
+        check(grid.items.get(1).changes.get("model_lod").equals("1") && grid.items.get(1).changes.get("shadow_distance").equals("0.00"), "first combo = catalog+value order");
+        // not dropping a value equal to the baseline in a grid
+        Map<String, List<String>> sel2 = new LinkedHashMap<>(); sel2.put("model_lod", java.util.Arrays.asList("0", "1"));
+        check(BenchSweep.gridPlan(catG, baseG, new LinkedHashMap<String, String>(), sel2, false, null).items.size() == 2, "grid keeps value==baseline (exactly what was ticked)");
+        // 3x3=9 < GRID_MAX
+        boolean gridThrew = false;
+        try { java.util.Map<String, List<String>> big = new java.util.LinkedHashMap<>(); big.put("model_lod", java.util.Arrays.asList("0", "1", "2")); big.put("shadow_distance", java.util.Arrays.asList("0.00", "1.00", "2.00"));
+            BenchSweep.Plan grid9 = BenchSweep.gridPlan(catG, baseG, new java.util.LinkedHashMap<String, String>(), big, false, null); check(grid9.items.size() == 9, "3x3=9 grid");
+        } catch (IllegalArgumentException ex) { gridThrew = true; }
+        check(!gridThrew, "3x3 under GRID_MAX ok");
+
+        // ---- greedy sequential (Stage C) ----
+        Map<String, List<String>> gvar = new LinkedHashMap<>(); // greedyGroup builds it
+        List<BenchSweep.Item> gstep = BenchSweep.greedyGroup(catG, baseG, new LinkedHashMap<String, String>(), lodG, java.util.Arrays.asList("1", "2"), null);
+        check(gstep.size() == 2, "greedy step: 2 values, no baseline, no drop==baseline value '0' passed");
+        check(gstep.get(0).changes.get("model_lod").equals("1"), "greedy on top of current best-so-far");
+        check(!gstep.get(0).changes.containsKey("shadow_distance") || gstep.get(0).changes.get("shadow_distance").equals("1.00"), "untouched settings inherited");
+        // pickBest / carryForward on synthetic status=ok runs
+        List<Map<String, Object>> cand = new ArrayList<>();
+        cand.add(run("a", null, null, null, null, null, null, 50, 40, map("model_lod", "1"), "x"));
+        cand.add(run("b", null, null, null, null, null, null, 45, 45, map("model_lod", "2"), "x"));
+        cand.add(run("c", null, null, null, null, null, null, 90, 5, map("model_lod", "0"), "x"));
+        Map<String, Object> notOk = run("d", null, null, null, null, null, null, 999, 999, map("model_lod", "1"), "x"); notOk.put("status", "incomplete"); cand.add(notOk);
+        Map<String, Object> best = BenchStats.pickBest(cand, 0.5);
+        check(best != null && BenchStore.str(best, "status").equals("ok"), "pickBest only status=ok");
+        check(best != null && best.get("id").equals("b"), "pickBest: 1%-low-stable run beats high-fps unstable"); // sqrt(45*45)=45 vs sqrt(50*40)=44.7 vs sqrt(90*5)=21
+        Map<String, String> carried = BenchStats.carryForward(baseG, lodG, cand, 0.5);
+        check("2".equals(carried.get("model_lod")), "carryForward sets best value");
+        check("1.00".equals(carried.get("shadow_distance")), "carryForward keeps other settings");
+        // NOT_AUTO
+        BenchSweep.Option fpsLim = new BenchSweep.Option("fps_limit", "FPS limit", "main", "30").add("30", "30").add("0", "None");
+        check(BenchStats.NOT_AUTO.contains("fps_limit") && BenchStats.NOT_AUTO.contains("lsfg_multiplier"), "fps cap + frame-gen not auto-picked");
+        check(BenchStats.bestValue(cand, fpsLim, 0.5) == null, "bestValue null for NOT_AUTO key");
+
+        // ---- impact report (Stage D) ----
+        List<Map<String, Object>> imp = new ArrayList<>();
+        imp.add(run("i0", null, null, null, null, null, null, 50, 50, map("model_lod", "0"), "x"));
+        imp.add(run("i1", null, null, null, null, null, null, 50, 50, map("model_lod", "0"), "x"));
+        imp.add(run("i2", null, null, null, null, null, null, 60, 60, map("model_lod", "1"), "x"));
+        imp.add(run("i3", null, null, null, null, null, null, 30, 30, map("model_lod", "2"), "x"));
+        for (int i = 0; i < imp.size(); ++i) imp.get(i).put("sweep_role", i < 2 ? "baseline" : "variation");
+        List<BenchStats.Effect> effects = BenchStats.impacts(imp, catG, 0.5);
+        boolean any = false; for (BenchStats.Effect ef : effects) if (ef.key.equals("model_lod")) { any = true; check(ef.n >= 1 && ef.mean != null, "impact group has mean effectiveFps"); }
+        check(any, "impacts reports a varying setting");
         System.out.println(checks + " checks, " + failed + " failed");
         if (failed != 0) System.exit(1);
     }

@@ -189,8 +189,16 @@ final class SettingsDialog {
     /** Look presets (Lantern Engine's looks, S4-35, for phones): {name, key=value ...}. output_res "h720" is the largest
      *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
     private static final String[][] LOOKS={
-        {"Battery","output_res=h720","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
-         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0"},
+        // Performance: the best of 37 benchmark runs on the AYN Thor (Snapdragon 8 Gen 2, Adreno 740; 2026-11-30): 1080p from
+        // FSR 3.1 Performance, every heavy effect off, model detail distance 50 %, the bundled Turnip Gen8 V39 patched driver
+        // ("auto" installs it). Frame generation is not touched by any look.
+        {"Performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0",
+         "gpu_driver=auto"},
+        // Battery performance: Performance with the frame rate capped at 30.
+        {"Battery performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0",
+         "gpu_driver=auto"},
         {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
          "effect_motion_blur=0","effect_ssao=1","effect_game_aa=0","effect_dynamic_shadows=1","effect_ssr=0","model_lod=0","model_lod_range=75","anisotropy=2"},
         {"Quality","output_res=h1440","upscaler=gsr2","preset=1","fps_limit=30","effect_chromatic_aberration=0","effect_dof=1",
@@ -200,7 +208,8 @@ final class SettingsDialog {
     };
     /** The settings a look changes: kept in looks-previous.ini before the first look is applied ("Back to my settings"). */
     private static final String[] LOOK_KEYS={"output_res","upscaler","preset","fps_limit","effect_chromatic_aberration","effect_dof",
-        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy"};
+        "effect_motion_blur","effect_ssao","effect_game_aa","effect_dynamic_shadows","effect_ssr","model_lod","model_lod_range","anisotropy",
+        "gpu_driver"};
     private File previousLooks() { return new File(file.getParentFile(),"looks-previous.ini"); }
 
     /** What a key missing from an older bbport.ini counts as (as the app and run-bionic.sh read it). */
@@ -423,11 +432,13 @@ final class SettingsDialog {
         LinearLayout looks=new LinearLayout(activity); looks.setOrientation(LinearLayout.HORIZONTAL);
         HorizontalScrollView lookScroll=new HorizontalScrollView(activity); lookScroll.addView(looks); box.addView(lookScroll);
         final TextView lookNote=new TextView(activity); lookNote.setTextSize(13); lookNote.setAlpha(0.7f);
-        lookNote.setText("Battery: 720p, 30 FPS, effects off. Balanced: 1080p, 60 FPS, shadows and ambient occlusion. Quality: up to "
-            +"1440p, 30 FPS, sharper. Original: the game's own effects and model detail. A preset fills in the choices below; "
+        lookNote.setText("Performance: 1080p, 60 FPS, effects off, the Turnip V39 GPU driver; the best of our tests on the Snapdragon 8 Gen 2 "
+            +"(AYN Thor). Battery performance: the same, capped at 30 FPS. Balanced: 1080p, 60 FPS, shadows and ambient occlusion "
+            +"(not tested on hardware yet). Quality: up to 1440p, 30 FPS, sharper (not tested on hardware yet). Frame generation is left as it is. Original: the game's own effects and model detail. A preset fills in the choices below; "
             +"Apply saves them, and your own settings are kept for Back to my settings.");
         box.addView(lookNote);
         final boolean[] lookChosen={false}, backChosen={false};
+        final String[] lookDriver={null}; // a look's gpu_driver ("auto"), saved by Apply (the driver has no choice on this page)
         heading(box,"Aspect ratio");
         String[] aspectNames={"Auto (display, "+ratioName(display)+")","4:3","16:10","16:9","21:9","32:9"};
         final RadioGroup aspects=choices(box,aspectNames,indexOf(ASPECT_VALUES,get("aspect_ratio",""),ASPECT_DEFAULT));
@@ -702,6 +713,7 @@ final class SettingsDialog {
                 else if (key.equals("model_lod")) lods.check(lods.getChildAt(indexOf(LOD_VALUES,v,1)).getId());
                 else if (key.equals("model_lod_range")) ranges.check(ranges.getChildAt(indexOf(RANGE_VALUES,v,0)).getId());
                 else if (key.equals("anisotropy")) aniso.check(aniso.getChildAt(indexOf(ANISO_VALUES,v,0)).getId());
+                else if (key.equals("gpu_driver")) lookDriver[0]=v;
                 else for (int i=0;i<EFFECTS.length;++i) if (EFFECTS[i][0].equals(key)) effects[i].setChecked("1".equals(v));
             }
         };
@@ -710,6 +722,7 @@ final class SettingsDialog {
             b.setOnClickListener(v -> {
                 Map<String,String> m=new LinkedHashMap<>();
                 for (int i=1;i<look.length;++i) { int eq=look[i].indexOf('='); m.put(look[i].substring(0,eq),look[i].substring(eq+1)); }
+                lookDriver[0]=null; // Balanced, Quality and Original leave the driver as it is
                 setLook.accept(m);
                 lookChosen[0]=true; backChosen[0]=false;
                 lookNote.setText(look[0]+" is filled in below: Apply & restart saves it.");
@@ -726,6 +739,7 @@ final class SettingsDialog {
                         if (eq>0 && !line.startsWith("#")) m.put(line.substring(0,eq).trim(),line.substring(eq+1).trim());
                     }
                 } catch (Exception ex) { android.util.Log.e("Bloodborne","looks: "+ex); }
+                lookDriver[0]=null;
                 setLook.accept(m);
                 lookChosen[0]=false; backChosen[0]=true;
                 lookNote.setText("Your settings from before the first preset are filled in below: Apply & restart saves them.");
@@ -776,6 +790,7 @@ final class SettingsDialog {
                     String v=pick<0 ? row[2] : row[pick+4].substring(0,row[pick+4].indexOf('='));
                     if (values.containsKey(row[0]) || !v.equals(row[2])) changed.put(row[0],v);
                 }
+                if (lookDriver[0]!=null && (lookChosen[0] || backChosen[0])) changed.put("gpu_driver",lookDriver[0]);
                 keepLooks(lookChosen[0],backChosen[0]);
                 apply(changed);
             }).show();
@@ -792,7 +807,7 @@ final class SettingsDialog {
         for (String key:LOOK_KEYS) {
             String fallback=key.equals("output_res") ? "1920x1080" : key.equals("upscaler") ? "gsr2" : key.equals("preset") ? "3"
                 : key.equals("fps_limit") ? "30" : key.equals("model_lod") ? "0" : key.equals("model_lod_range") ? "100" : key.equals("anisotropy") ? "0"
-                : key.equals("effect_ssr") ? "0" : "1";
+                : key.equals("effect_ssr") ? "0" : key.equals("gpu_driver") ? "auto" : "1";
             out.add(key+"="+get(key,fallback));
         }
         try { SafeWrite.writeLines(previous,out); }

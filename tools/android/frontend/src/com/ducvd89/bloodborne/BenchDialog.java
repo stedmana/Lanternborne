@@ -294,6 +294,18 @@ final class BenchDialog {
 
         final AlertDialog dlg = dialog("Sweep", box).setNegativeButton("Back", (d, w) -> show()).setPositiveButton("Start sweep", null)
             .setOnDismissListener(d -> host.closed()).create();
+        // Stage B grid search: full cartesian product over the ticked values of the ticked settings (cap BenchSweep.GRID_MAX). OFAT "Start sweep" unchanged.
+        button(box, "Grid search (combinations)", v -> {
+            Map<String, String> base = withEdits(current);
+            String existing = BenchSweep.identicalBaseline(stored, catalog, base, facts.get("app_version"), facts.get("native_code"));
+            boolean withBaseline = !(skip.isChecked() && existing != null);
+            BenchSweep.Plan plan;
+            try { plan = BenchSweep.gridPlan(catalog, base, sweepEdits, sweepVariations, withBaseline, existing); }
+            catch (IllegalArgumentException ex) { host.toast(ex.getMessage()); return; }
+            if (plan.items.isEmpty()) { host.toast("Tick at least one value to try"); return; }
+            dlg.dismiss();
+            confirmSweep(pack, plan, stops);
+        });
         dlg.setOnShowListener(x -> dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             Map<String, String> base = withEdits(current);
             String existing = BenchSweep.identicalBaseline(stored, catalog, base, facts.get("app_version"), facts.get("native_code"));
@@ -347,7 +359,8 @@ final class BenchDialog {
     /** After a run (the app calls it when the runner is done). */
     void finished(BenchRunner.Result r) {
         StringBuilder text = new StringBuilder(r.message == null ? "" : r.message);
-        if (r.runIds.size() > 0) text.append("\n\n").append(r.runIds.size()).append(" of ").append(r.planned).append(" runs saved.");
+        // runs saved this session; on a finished (possibly resumed) sweep the message already says the total
+        if (r.runIds.size() > 0 && !r.ok) text.append("\n\n").append(r.runIds.size()).append(" saved this session of ").append(r.planned).append(" total.");
         if (r.restoreProblem != null) text.append("\n\nYOUR SAVE: ").append(r.restoreProblem);
         else text.append("\n\nYour save and settings are back as they were.");
         AlertDialog.Builder b = new AlertDialog.Builder(activity).setTitle(r.ok ? "Benchmark done" : "Benchmark").setMessage(text.toString())
