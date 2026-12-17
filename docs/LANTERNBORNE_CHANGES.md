@@ -366,6 +366,45 @@ How the port was done: hunks into the Android files, new self-contained helper f
 - Lantern's own `src/sys` runtime and the VideoOut / equeue / AvPlayer swap as wholesale replacements: individual techniques were taken instead. Android is ahead in guest memory model and UMA, guest hooks, copy-pool waits, thread pinning, signal ordering, the separate present thread and the character-id fix.
 - Skipped for risk or lack of data: image tile memo (S1-F43; stale-data risk because Android has image writers outside `Transit`); lookahead prefetch thread (S1-F69) and pipeline memo (S1-F73/F74); GX_WHOLE (about 3,300 lines, needs fields Android's `DrawPacket` lacks); lamp fog, deeper parallax (POM) and temporal SSR (a device procedure was needed first); 2K UI textures (S1-F82); widescreen menu movies; tap-to-select in menus (S4-41b); trophy sync (no trophy backend on Android); menu localisation (S4-37); tone-curve extension for HDR (S2-F13); shipped shader catalog seeding (S5-3).
 
+
+### 4.1 Review of 2026-12 (upstream 2.4.0 to 2.4.2, Lantern Engine 0.9.44 beta 1, bloodborne_pc 0.8-pre1)
+
+Branch `merge/upstream-2026-12`. Lantern's history is one squashed commit per release with no notes, so its list below is read from the file names of the diff (`5b00f48..a4b92fc`, 642 files, most of them the PC launcher, tests and RT code); no hunk of it was ported yet.
+
+**Bloodborne-Android 2.4.0 - 2.4.2 (13 commits)**
+
+| Item | Verdict | Note |
+|---|---|---|
+| The game pauses only when off screen (`notTop` dropped) | take | Our `BbPresent.requestSave` before a background stop is kept. The second screen (Atlas) no longer pauses the game |
+| Infinite Health for the player only, stall dump (#247, #249) | take | `bbport_cheats.cpp`; `probe.c` merged with our third cheat (keep Blood Echoes). The benchmark's `cheat_health=1` goes the same way (`cheats.state` -> `bbgpu_cheat_health`): the hunter stays alive; without the frame hooks it falls back to every character as before |
+| Test builds debuggable, macOS build, ThinLTO, guest_cpu_image_base for fault sites, Turnip Gen8 V39 Patched | take | V39 Patched was already bundled here |
+| Hot pages on by default, FMA in pixel shaders, UBOs off by default (2.4.1) | skip (already done) | Our Lantern ports (S1-F68 fault path, S2-F8 native shaders, FS contraction, `BB_UBO*`) cover the same and are richer; their header changes (`texture_cache.h`, `vk_rasterizer.h`, `region_manager.h`, `spirv_emit_context.h`) were left out. Their defaults agree with ours (UBO opt-in, contraction on) |
+| Driver pipeline cache on disk, prioritized compiles, parallel warm-up, host FP env, Qualcomm GPU clock floor, GPL (1f827df) | skip now, follow-up | Written against a different pipeline cache (836 lines in `vk_pipeline_cache.cpp`); we already have a driver cache (`<serial>-drv18.vkcache`), precache, `compile_threads` and async compiles. Worth a separate, benchmarked port: the **Qualcomm clock floor** (`VK_QCOM_queue_perf_hint`, `TU_KGSL_PWR_CONSTRAINT` on Turnip) and the **host FP environment** reset on host threads |
+| README, version, package | ours | |
+
+**Lantern Engine 0.9.44 beta 1 (`a4b92fc`)**
+
+| Item (from the new files) | Verdict | Note |
+|---|---|---|
+| `SkipUncompiledDraw` in `docs/pipeline_compiles.md` (scene geometry left out while its pipeline compiles: pop-in instead of a stall) | adapt, follow-up | Would help first-run shader hitches on the Thor; we have async compiles but no skip. Medium size, needs a benchmark |
+| `pipeline_library*`, `pipeline_manifest*`, `vk_pipeline_creation*` (GPL, shader database preload) | adapt, follow-up | Same area as upstream's GPL; Turnip's graphics-pipeline-library support is the question |
+| `gx_body`, `gx_skip`, `gx_dispatch_tokens`, `gx_draw_state`, `gx_constant_homes`, `const_skip`, `dispatch_census` (the GX command-stream work) | adapt, follow-up (big) | Our stage 3-5 native GX path is an older version of it; CPU-side, could matter on the Thor |
+| `gcn_float_rules.h`, `discard_kind.h`, `copy_shader.h` (shader compiler rules) | adapt, follow-up | Small each, but need the tests that came with them |
+| `crash_summary*`, `vram_release.h` / `vk_vram_owners.h` (low-VRAM release), `frame_rate_rules.h`, `camera_timing_rules.h`, `graphics_heaps*` | adapt, follow-up | Diagnostics and memory; check against our `Memory` and `Pacing` ports |
+| RT reflections, path-traced light and replace rules, point volumetric, frame probe, `vk_ssgi` | skip | Ray tracing / PC |
+| Discord status, `dcx_inflate`, launcher, setup, Windows packaging, golden logs | skip | PC only |
+
+**bloodborne_pc 0.8-pre1 (`ecc40e8`, 31 commits)**
+
+| Item | Verdict | Note |
+|---|---|---|
+| Shader translator v2, `V2Ready`, `TransitSampled` clamp, `ShaderScanner` PS coverage, GPL cache keys and sync precompile (the bine-ps4 engine) | skip | The v2 translator, ShaderScanner and TransitSampled do not exist in our tree (it descends from shadPS4 through 0.7, not from bine) |
+| GPU labels written by a CPU thread by default on all GPUs (2858a1c) | adapt (A/B first) | Ours writes them on the GPU (`BB_GPU_LABELS` default on); they found no gain and suspect heap corruption (#32). Try `BB_GPU_LABELS=0` on the Thor as an A/B before changing a default |
+| Layer memory budgets count presented frames (c7d24a9) | skip (already done) | Our `buffer_cache_layer.cpp` already reads `frame_number` |
+| Host-import memory fallback (#406), clear-shader reject log (#426), "community fork" ports (high-FPS logic, online guard) | skip for now | Different file layout (`gpu/render`, `gpu/vulkan`); the high-FPS logic and online guard are covered by Lantern's pacing ports |
+| GPL-3.0-or-later with additional terms, SPDX headers | note | We are GPL-3.0-or-later; their extra terms (attribution, name, Mod Exception) apply to their original files, keep their SPDX lines when copying |
+| Launcher, AppImage, SteamOS, MangoHud | skip | PC only |
+
 ---
 
 ## 5. Tried, reverted or found not to help
