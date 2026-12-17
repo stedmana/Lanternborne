@@ -86,7 +86,14 @@ struct FaultSite {
 };
 std::array<FaultSite, 512> fault_sites;
 std::atomic<u64> fault_sites_dropped{0};
-constexpr u64 GuestImage = 0x800000000ull, GuestImageEnd = 0x810000000ull;
+// bbport: the game's image where it is mapped (guest_cpu_image_base). It used to be taken as
+// 0x800000000, but the runtime maps it where its low allocator puts it (0x800104000 in these
+// sessions): every reported site and caller was 0x104000 past the eboot's address.
+constexpr u64 GuestImageSpan = 0x10000000ull;
+u64 GuestImageBase() {
+    const u64 base = guest_cpu_image_base();
+    return base ? base : 0x800000000ull;
+}
 constexpr u64 HostSite = 1ull << 63;
 constexpr u64 ReadSite = 1ull << 62; ///< a read fault (BB_READBACKS=2 protects GPU data from reads)
 
@@ -132,6 +139,7 @@ u64 NoteFaultSite(void* context, VAddr address) {
     if (!BbStats::enabled) {
         return rip;
     }
+    const u64 GuestImage = GuestImageBase(), GuestImageEnd = GuestImage + GuestImageSpan;
     const bool guest_code = rip >= GuestImage && rip < GuestImageEnd;
     u64 caller = 0;
     if (in_guest == GUEST_CPU_IN_HOST_CALL) {
@@ -896,7 +904,7 @@ struct PageManager::Impl {
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
     using LockType = Common::AdaptiveMutex;
 #else
-    using LockType = Common::SleepMutex;
+    using LockType = Common::SleepMutexOf<BbFault::KindPageManager>; // bbport: waits by lock
 #endif
     std::array<LockType, NUM_ADDRESS_LOCKS> locks{};
 };

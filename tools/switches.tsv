@@ -23,7 +23,7 @@ BB_ARENA_REPACK_MBPS	int	native
 BB_ASPECT_HOOKS	bool	native
 BB_ASYNC_FENCES	bool	native
 BB_ASYNC_PIPELINES	bool	native
-BB_ASYNC_PIPELINE_THREADS	int	native
+BB_ASYNC_PIPELINE_THREADS	int	native,shell
 BB_ASYNC_SUBMIT	bool	native
 BB_ATLAS_FILE	string	native,app
 BB_ATLAS_FLAGS_FILE	string	native,app
@@ -333,6 +333,7 @@ BB_LIVE_SHADOW_DISTANCE	string	native
 BB_LOADING_PACE_MS	float	native
 BB_LOCAL_SHADOW_RES	string	native
 BB_LOCAL_TEXTURE_SETS	bool	native
+BB_LOCK_HOLD_STATS	bool	native
 BB_LOW_LATENCY	bool	native,shell
 BB_LSFG	string	native
 BB_LSFG_CHAIN	int	native
@@ -414,7 +415,7 @@ BB_PEER_WAKE	bool	native
 BB_PIPELINE_CACHE	string	native
 BB_PIPELINE_STATS	bool	native
 BB_PIPELINE_TAKE	bool	native
-BB_PIPELINE_THREADS	int	native
+BB_PIPELINE_THREADS	int	native,shell
 BB_PIPE_SIGNALS	bool	native
 BB_PIPE_SPIN_US	int	native
 BB_PIPE_VERIFY	int	native
@@ -495,6 +496,7 @@ BB_SHADNET_TOKEN	string	shell
 BB_SHADNET_WEBAPI	string	shell
 BB_SHADOWS	bool	native
 BB_SHADOW_DISTANCE	string	native
+BB_SHARED_CACHE	string	shell
 BB_SHARPEN_FUSE	bool	native
 BB_SHARPEN_H16	bool	native
 BB_SIGN_TIMEOUT	int	native
@@ -510,6 +512,8 @@ BB_SPIN_US	int	native
 BB_SPIN_WAITS	bool	native
 BB_SPRINT_AT_ONCE	string	native
 BB_STAGING_KEEP_MB	string	native
+BB_STALL_DUMP	int	native
+BB_STALL_DUMP_ALWAYS	bool	native
 BB_STORE_UNWATCHED	bool	native
 BB_STREAM_BUFFER_MB	int	native
 BB_SUBMIT_AHEAD	int	native,shell

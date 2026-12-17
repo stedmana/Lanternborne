@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The GPU drivers the app carries in its APK (assets/drivers/, tools/android/build_frontend.sh), which its
 # "Automatic" GPU driver choice installs on the first start (AutoDriver.java, BundledDrivers.java):
-#   Adreno          Turnip Gen8 V39 by StevenMXZ for 6xx/7xx and 8xx alike (Mesa Turnip; the build repository
+#   Adreno          Turnip Gen8 V39 Patched by StevenMXZ for 6xx/7xx and 8xx alike (Mesa Turnip; the build repository
 #                   is GPL-3.0); other Turnip builds are download options on this project's releases
 #   Mali            PanVK v3.2 (ours, a universal CSF build; Mesa, MIT; needs Android 15)
 # plus the GPL-3.0 text of the notices and our Turnip 26.3.0 zip, not packed: build_frontend.sh takes the
