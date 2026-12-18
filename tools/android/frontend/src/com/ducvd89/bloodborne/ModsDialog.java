@@ -104,6 +104,8 @@ final class ModsDialog {
     private List<String> baselineOrder;
     private Set<String> baselineOn;
     private boolean masterWas, dirty, loading, busy;
+    /** Open the archive picker as soon as the list is loaded (showInstall). */
+    private boolean pickAfterLoad;
 
     ModsDialog(Activity activity,Host host) { this.activity=activity; this.host=host; }
 
@@ -217,9 +219,15 @@ final class ModsDialog {
         reload();
     }
 
+    /** The Mods menu with the archive picker opened straight away (a .zip, .7z or .pkg is installed as it is). */
+    void showInstall() {
+        show();
+        pickAfterLoad=host.hasStorage();
+    }
+
     /** Ends everything (also when the activity is destroyed): cancels an install, closes the dialogs. */
     void close() {
-        closed=true; cancel.set(true);
+        closed=true; cancel.set(true); pickAfterLoad=false;
         if (progress!=null) progress.dismiss();
         try { if (dialog!=null && dialog.isShowing()) dialog.dismiss(); } catch (Exception ignored) {}
     }
@@ -273,6 +281,7 @@ final class ModsDialog {
                 loading=false; shown=l;
                 if (l.error==null) merge(l);
                 render();
+                if (pickAfterLoad) { pickAfterLoad=false; if (l.error==null) pickArchive(); }
             });
         },"Mods-list");
     }

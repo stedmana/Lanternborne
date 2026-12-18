@@ -172,6 +172,10 @@ public final class MainActivity extends Activity {
         online=new OnlineSettings(this);
         GameInstaller.Host host=modsHost();
         mods=new ModsDialog(this,host); installer=new GameInstaller(this,host);
+        // Graphics settings: the mod switches, and the Potato look's "get / install the mod" steps.
+        SettingsDialog.modManagerSource=this::modManager;
+        SettingsDialog.openModsInstall=() -> mods.showInstall();
+        SettingsDialog.openMods=() -> mods.show();
         nativeCpu=new NativeCpuDialog(this,nativeCpuHost());
         rebuild=new RebuildDialog(this,rebuildHost());
         AotBuildService.listen(buildListener); // a build that ends while its dialog is closed: show how it ended
@@ -271,7 +275,8 @@ public final class MainActivity extends Activity {
         });
         // Touches on the game display send no mouse input (the game is played with a controller).
         surface.setOnTouchListener((v,e) -> true);
-        status=text("Starting Bloodborne…",18,0xffc6ad76); status.setGravity(Gravity.CENTER);
+        // The splash (SplashView): over the game and the frozen last frame from the start and each restart until the first frame.
+        status=new SplashView(this); status.setText("Starting Bloodborne…");
         screen.addView(status,frame(-1,-1,Gravity.CENTER));
         status.setClickable(false);
 
@@ -1499,7 +1504,7 @@ public final class MainActivity extends Activity {
                     if (destroyed) return;
                     benchChip.setText("Benchmark: "+text.replaceFirst("^Benchmark: ",""));
                     benchChip.setVisibility(View.VISIBLE);
-                    if (game==null || BbPresent.framesIfLoaded()<=0) { status.setText(text); status.setVisibility(View.VISIBLE); }
+                    if (game==null || !newFrames()) { status.setText(text); status.setVisibility(View.VISIBLE); }
                 });
             }
             @Override public BenchRunner.Battery battery() { return batteryNow(); }
@@ -1807,9 +1812,15 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** BbPresent's frame counter only grows (it is not reset when the game restarts): the count when the current game was
+     *  started, so that the old game's frames do not end the splash of a restart (startGame sets it, after the old game is stopped). */
+    private volatile long frameBase;
+    /** The current game has drawn a frame. */
+    private boolean newFrames() { return BbPresent.framesIfLoaded()>frameBase; }
+
     private void pollFrames() {
         if (destroyed) return;
-        if (!hadError && BbPresent.framesIfLoaded()>0) {
+        if (!hadError && newFrames()) {
             status.setVisibility(View.GONE);
             if (game!=null && !playing) { playing=true; gameState(false); }
         }
@@ -2155,6 +2166,7 @@ public final class MainActivity extends Activity {
     private void startGame() {
         if (destroyed) return;
         hadError=false;
+        frameBase=BbPresent.framesIfLoaded(); // the old game (a restart) is stopped: its frames do not count for this one
         // A native code build is running (the app was opened again, or the display came up): the game cannot start meanwhile; its progress shows.
         if (AotBuildService.active()) {
             main.post(() -> { if (!destroyed) { status.setVisibility(View.GONE); nativeRequired.show("The native code is being built."); rebuild.showProgress(); } });
@@ -2194,6 +2206,7 @@ public final class MainActivity extends Activity {
         try {
             // The game folder with the mods merged over it: the launch script takes it from BB_APP0_DIR.
             java.util.List<String> modsLog=new java.util.ArrayList<>();
+            main.post(() -> { if (!destroyed) { status.setText("Setting up the game folder and mods…"); status.setVisibility(View.VISIBLE); } });
             String app0=prepareMods(modsLog);
             for (String line:modsLog) android.util.Log.i("Bloodborne",line);
             java.util.List<String> extra=new java.util.ArrayList<>();

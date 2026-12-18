@@ -189,14 +189,20 @@ final class SettingsDialog {
     /** Look presets (Lantern Engine's looks, S4-35, for phones): {name, key=value ...}. output_res "h720" is the largest
      *  offered output up to 720 lines. Original is the game's own picture and leaves size and frame rate alone. */
     private static final String[][] LOOKS={
-        // Performance: the best of 37 benchmark runs on the AYN Thor (Snapdragon 8 Gen 2, Adreno 740; 2026-11-30): 1080p from
-        // FSR 3.1 Performance, every heavy effect off, model detail distance 50 %, the bundled Turnip Gen8 V39 patched driver
-        // ("auto" installs it). Frame generation is not touched by any look.
-        {"Performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
+        // Potato: Performance, plus the Potatoborne mod (very low detail) that the player installs: the look's button
+        // takes them to its download page and the archive picker (potatoStep), and switches the mod on. Every other look
+        // switches that mod off.
+        {"Potato","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
          "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0",
          "gpu_driver=auto"},
         // Battery performance: Performance with the frame rate capped at 30.
         {"Battery performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=30","effect_chromatic_aberration=0","effect_dof=0",
+         "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0",
+         "gpu_driver=auto"},
+        // Performance: the best of 37 benchmark runs on the AYN Thor (Snapdragon 8 Gen 2, Adreno 740; 2026-11-30): 1080p from
+        // FSR 3.1 Performance, every heavy effect off, model detail distance 50 %, the bundled Turnip Gen8 V39 patched driver
+        // ("auto" installs it). Frame generation is not touched by any look.
+        {"Performance","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
          "effect_motion_blur=0","effect_ssao=0","effect_game_aa=0","effect_dynamic_shadows=0","effect_ssr=0","model_lod=0","model_lod_range=50","anisotropy=0",
          "gpu_driver=auto"},
         {"Balanced","output_res=h1080","upscaler=gsr2","preset=3","fps_limit=60","effect_chromatic_aberration=0","effect_dof=0",
@@ -312,6 +318,53 @@ final class SettingsDialog {
 
     SettingsDialog(Activity activity,File file,Runnable restart) {
         this.activity=activity; this.file=file; this.restart=restart;
+    }
+
+    // ---- Mods inside Graphics settings (set by MainActivity) ----
+    /** The mods folder and mods.json, as the game reads them. */
+    static java.util.function.Supplier<ModManager> modManagerSource;
+    /** The Mods menu with the archive picker open (installs a .zip as it is), and the Mods menu. */
+    static Runnable openModsInstall, openMods;
+    /** The Potatoborne mod's page (Nexus Mods; downloading there needs a free login, so the app cannot fetch it itself). */
+    static final String POTATO_URL="https://www.nexusmods.com/bloodborne/mods/387";
+
+    /** The Potato look needs Potatoborne: when a mod of that name is installed its switch is turned on; when not, says where to
+     *  get it and offers the archive picker. */
+    private void potatoStep(Map<String,Switch> switches,boolean loaded) {
+        for (Map.Entry<String,Switch> e:switches.entrySet())
+            if (e.getKey().toLowerCase(Locale.ROOT).contains("potato")) { e.getValue().setChecked(true); return; }
+        AlertDialog.Builder b=new AlertDialog.Builder(activity).setTitle("Potato needs the Potatoborne mod")
+            .setMessage("Potato is the Performance look plus the Potatoborne mod's very low detail. Get Potatoborne from its page "
+                +"(downloading needs a free Nexus Mods login), then pick the downloaded .zip: it is installed as it is, no need to "
+                +"unpack it. The Potatoborne switch appears under Mods below; turn it off there any time."
+                +(loaded ? "" : "\n\n(The mods list could not be read yet.)"))
+            .setNegativeButton("Later",null);
+        b.setPositiveButton("Get Potatoborne",(d,w) -> {
+            try { activity.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(POTATO_URL))); }
+            catch (Exception ex) { android.widget.Toast.makeText(activity,"No browser: "+POTATO_URL,android.widget.Toast.LENGTH_LONG).show(); }
+        });
+        if (openModsInstall!=null) b.setNeutralButton("I have the zip…",(d,w) -> openModsInstall.run());
+        b.show();
+    }
+
+    /** Writes mods.json when a switch of the Mods section was changed (same format as the Mods menu); turning a mod on also turns
+     *  "Use mods" on. */
+    private boolean saveModSwitches(List<String> order,java.util.Set<String> usable,Map<String,Switch> switches,Map<String,Boolean> was,
+                                    Map<String,String> changed) {
+        boolean differs=false, turnedOn=false;
+        for (Map.Entry<String,Switch> e:switches.entrySet()) {
+            boolean now=e.getValue().isChecked();
+            if (now!=was.get(e.getKey())) { differs=true; if (now) turnedOn=true; }
+        }
+        if (!differs) return false;
+        try {
+            org.json.JSONArray o=new org.json.JSONArray(), d=new org.json.JSONArray();
+            for (String n:order) { o.put(n); Switch s=switches.get(n); if (usable.contains(n) && s!=null && !s.isChecked()) d.put(n); }
+            org.json.JSONObject j=new org.json.JSONObject(); j.put("order",o); j.put("disabled",d);
+            SafeWrite.write(new File(file.getParentFile(),"mods.json"),j.toString());
+            if (turnedOn && "0".equals(values.get("mods_enabled"))) changed.put("mods_enabled","1");
+            return true;
+        } catch (Exception ex) { android.util.Log.e("Bloodborne","mod switches: "+ex); return false; }
     }
 
     private int dp(float n) { return Math.round(n*activity.getResources().getDisplayMetrics().density); }
@@ -433,12 +486,55 @@ final class SettingsDialog {
         HorizontalScrollView lookScroll=new HorizontalScrollView(activity); lookScroll.addView(looks); box.addView(lookScroll);
         final TextView lookNote=new TextView(activity); lookNote.setTextSize(13); lookNote.setAlpha(0.7f);
         lookNote.setText("Performance: 1080p, 60 FPS, effects off, the Turnip V39 GPU driver; the best of our tests on the Snapdragon 8 Gen 2 "
-            +"(AYN Thor). Battery performance: the same, capped at 30 FPS. Balanced: 1080p, 60 FPS, shadows and ambient occlusion "
+            +"(AYN Thor). Battery performance: the same, capped at 30 FPS. Potato: Performance plus the Potatoborne mod's very low detail (it takes you to the mod's page, then to the zip picker). Balanced: 1080p, 60 FPS, shadows and ambient occlusion "
             +"(not tested on hardware yet). Quality: up to 1440p, 30 FPS, sharper (not tested on hardware yet). Frame generation is left as it is. Original: the game's own effects and model detail. A preset fills in the choices below; "
             +"Apply saves them, and your own settings are kept for Back to my settings.");
         box.addView(lookNote);
         final boolean[] lookChosen={false}, backChosen={false};
         final String[] lookDriver={null}; // a look's gpu_driver ("auto"), saved by Apply (the driver has no choice on this page)
+
+        // Mods: one switch per installed mod (the Mods menu's switches), the Potato look's mod among them. Saved by Apply.
+        heading(box,"Mods");
+        final LinearLayout modRows=new LinearLayout(activity); modRows.setOrientation(LinearLayout.VERTICAL);
+        final TextView modNote=new TextView(activity); modNote.setTextSize(13); modNote.setAlpha(0.7f);
+        box.addView(modNote); box.addView(modRows);
+        final Map<String,Switch> modSwitches=new LinkedHashMap<>();
+        final Map<String,Boolean> modWas=new LinkedHashMap<>();
+        final List<String> modOrder=new ArrayList<>();
+        final java.util.Set<String> modUsable=new java.util.HashSet<>();
+        final boolean[] modsLoaded={false};
+        LinearLayout modButtons=new LinearLayout(activity); modButtons.setOrientation(LinearLayout.HORIZONTAL);
+        android.widget.Button modInstall=new android.widget.Button(activity); modInstall.setAllCaps(false); modInstall.setText("Install mod (.zip)…");
+        modInstall.setOnClickListener(v -> { if (openModsInstall!=null) openModsInstall.run(); });
+        android.widget.Button modManage=new android.widget.Button(activity); modManage.setAllCaps(false); modManage.setText("Manage mods…");
+        modManage.setOnClickListener(v -> { if (openMods!=null) openMods.run(); });
+        modButtons.addView(modInstall); modButtons.addView(modManage); box.addView(modButtons);
+        if (modManagerSource==null) modNote.setText("Mods are in the Mods menu.");
+        else {
+            modNote.setText("Loading the mods…");
+            Thread loader=new Thread(() -> {
+                ModManager.Listing l=null; String problem=null;
+                try { l=modManagerSource.get().list(); } catch (Exception ex) { problem=String.valueOf(ex.getMessage()); }
+                final ModManager.Listing listing=l; final String failed=problem;
+                activity.runOnUiThread(() -> {
+                    if (activity.isFinishing()) return;
+                    if (listing==null || listing.error!=null) { modNote.setText("The mods could not be read ("+(listing==null ? failed : listing.error)+")."); return; }
+                    for (ModManager.Mod m:listing.mods) {
+                        modOrder.add(m.name);
+                        if (m.valid) modUsable.add(m.name);
+                        Switch s=new Switch(activity); s.setText(m.name+(m.valid ? "" : " (not usable)")); s.setTextSize(15);
+                        s.setChecked(m.enabled && m.valid); s.setEnabled(m.valid); s.setPadding(0,dp(4),0,dp(4));
+                        modSwitches.put(m.name,s); modWas.put(m.name,s.isChecked()); modRows.addView(s);
+                    }
+                    modsLoaded[0]=true;
+                    boolean masterOff="0".equals(values.get("mods_enabled"));
+                    modNote.setText((listing.mods.isEmpty() ? "No mods installed. " : "")
+                        +(masterOff ? "Mods are off (Manage mods → Use mods); turning a mod on here turns them on. " : "")
+                        +"Switches apply at Apply & restart.");
+                });
+            },"Settings-mods");
+            loader.setDaemon(true); loader.start();
+        }
         heading(box,"Aspect ratio");
         String[] aspectNames={"Auto (display, "+ratioName(display)+")","4:3","16:10","16:9","21:9","32:9"};
         final RadioGroup aspects=choices(box,aspectNames,indexOf(ASPECT_VALUES,get("aspect_ratio",""),ASPECT_DEFAULT));
@@ -726,6 +822,9 @@ final class SettingsDialog {
                 setLook.accept(m);
                 lookChosen[0]=true; backChosen[0]=false;
                 lookNote.setText(look[0]+" is filled in below: Apply & restart saves it.");
+                if (look[0].equals("Potato")) potatoStep(modSwitches,modsLoaded[0]);
+                else for (Map.Entry<String,Switch> e:modSwitches.entrySet()) // the other looks are without the Potatoborne mod
+                    if (e.getKey().toLowerCase(Locale.ROOT).contains("potato")) e.getValue().setChecked(false);
             });
             looks.addView(b);
         }
@@ -792,7 +891,8 @@ final class SettingsDialog {
                 }
                 if (lookDriver[0]!=null && (lookChosen[0] || backChosen[0])) changed.put("gpu_driver",lookDriver[0]);
                 keepLooks(lookChosen[0],backChosen[0]);
-                apply(changed);
+                boolean modsChanged=modsLoaded[0] && saveModSwitches(modOrder,modUsable,modSwitches,modWas,changed);
+                apply(changed,modsChanged);
             }).show();
     }
 
@@ -819,8 +919,10 @@ final class SettingsDialog {
     }
 
     /** Saves the changed keys and restarts the game when any differs from the file. */
-    private void apply(Map<String,String> changed) {
-        boolean same=true;
+    private void apply(Map<String,String> changed) { apply(changed,false); }
+    /** forceRestart: something outside bbport.ini changed (the mod switches), so the game restarts although no key differs. */
+    private void apply(Map<String,String> changed,boolean forceRestart) {
+        boolean same=!forceRestart;
         // A key an older bbport.ini lacks counts as its default (speed_floor: 20, as run-bionic.sh reads it).
         // (language: 1, English US).
         for (Map.Entry<String,String> e:changed.entrySet()) {
