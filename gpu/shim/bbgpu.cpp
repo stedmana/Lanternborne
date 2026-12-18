@@ -13,6 +13,7 @@
 #include "bbport_lantern_hooks_engine.h"
 #include "bbport_lantern_hooks_visual.h"
 #include "bbport_lantern_hooks_leftovers.h"
+#include "bbport_cheats.h"
 #include "bbport_gnm_hooks.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
@@ -399,6 +400,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbLanternEngineHooks::PatchImage(image, size);
     BbLanternVisual::PatchImage(image, size);
     BbLanternLeftovers::PatchImage(image, size);
+    BbCheats::SetImage(image);
 }
 
 extern "C" void bbgpu_exit_report(void) {
@@ -407,6 +409,10 @@ extern "C" void bbgpu_exit_report(void) {
 
 extern "C" int bbgpu_frame_hooks_installed(void) {
     return BbFrameRate::Unlocked() ? 1 : 0;
+}
+
+extern "C" uint64_t bbgpu_flip_count(void) {
+    return BbStats::flips.load(std::memory_order_relaxed);
 }
 
 extern "C" unsigned bbgpu_symbol_count(void) {

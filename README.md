@@ -197,7 +197,7 @@ On **Automatic** the app uses its bundled driver for your GPU:
 
 | GPU | Driver |
 |---|---|
-| Adreno 6xx / 7xx / 8xx | Turnip Gen8 V39 by StevenMXZ |
+| Adreno 6xx / 7xx / 8xx | Turnip Gen8 V39 Patched by StevenMXZ |
 | Mali G610+ (Android 15+) | PanVK V3.2, **testing only** |
 
 The phone's own Adreno driver does not run the game yet (black screen). You can also download other drivers (our Turnip 26.3.0, StevenMXZ's 26.3.0-R6 and R6 One UI) or install any adrenotools driver zip from the menu.
@@ -247,6 +247,8 @@ Set the project repo for update checks and issue links with `tools/android/build
 `BB_PROJECT_REPO`). Day-to-day development (compile checks, test APKs beside the release app, the test suites and the
 in-game benchmark) uses the scripts in [tools/dev/](tools/dev/): see **[CONTRIBUTING.md](CONTRIBUTING.md)**. The APK carries
 the Rebuild Tool's Android package, pinned by sha256 in `tools/android/fetch_recomp_android.sh`.
+
+On a Mac (Apple Silicon or Intel): `bash tools/android/macos/setup.sh` once (Homebrew packages, the Android SDK and NDK, header-only libraries), then `bash tools/android/macos/build.sh` (or `deps`, `bionic`, `apk`, `release`).
 
 More in [docs/ANDROID_THOR.md](docs/ANDROID_THOR.md). The Linux PC build: [bbport's README](https://github.com/deadinside28/bloodborne_pc).
 

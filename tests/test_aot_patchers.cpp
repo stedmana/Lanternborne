@@ -9,6 +9,9 @@
 #include <cmath>
 #include <map>
 
+// The cheats (bbport_cheats.cpp) are not part of this test: the frame step only calls its per-frame hook.
+#include "../gpu/shim/bbport_cheats.h"
+namespace BbCheats { void OnFrame() {} }
 #include "../gpu/shim/bbport_frame_rate.cpp"
 #include "../gpu/shim/bbport_display.cpp"
 #include "../gpu/shim/bbport_guest_guards.cpp"

@@ -15,6 +15,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -z $repo || $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "--repo must look like owner/name, got: $repo" >&2; exit 2; }
 cd -- "$(dirname -- "$0")/../.."
+. tools/android/host.sh
 sdk=${BB_ANDROID_SDK:-"$PWD/.local-deps/android/sdk"}
 build_tools="$sdk/build-tools/35.0.0"
 android_jar="$sdk/platforms/android-35/android.jar"
@@ -114,7 +115,7 @@ fi
 # NDK at minSdk 28 (the API 29 calls are looked up at run time). NEEDED: libandroid, liblog,
 # libnativewindow and libc/libm/libdl only.
 ndk=${BB_NDK:-$PWD/.local-deps/android/sdk/ndk/29.0.14206865}
-ndk_host=linux-x86_64; [[ -d $ndk/toolchains/llvm/prebuilt/$ndk_host ]] || ndk_host=darwin-x86_64 # the NDK's macOS build
+ndk_host=$(basename "$(ndk_llvm "$ndk")")
 [[ -x $ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android28-clang ]] \
     || { echo "No NDK: $ndk (tools/android/build_bionic_deps.sh)" >&2; exit 1; }
 "$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android28-clang" -fuse-ld=lld -std=c11 -O2 -g \
@@ -140,7 +141,11 @@ if [[ -n ${BB_VERSION_NAME:-} ]]; then
     sed "s/android:versionName=\"[^\"]*\"/android:versionName=\"$BB_VERSION_NAME\"/" tools/android/frontend/AndroidManifest.xml > "$manifest"
     grep -q "android:versionName=\"$BB_VERSION_NAME\"" "$manifest" || { echo "BB_VERSION_NAME did not apply to the manifest" >&2; exit 1; }
 fi
-"$build_tools/aapt" package -f -M "$manifest" \
+# BB_DEBUGGABLE=1 (test builds, build_release_apk.sh): android:debuggable, so `adb shell run-as` can read
+# the game's logs in the app's files. Never for a release.
+debug_args=()
+[[ ${BB_DEBUGGABLE:-0} == 1 ]] && debug_args=(--debug-mode)
+"$build_tools/aapt" package -f -M "$manifest" "${debug_args[@]}" \
     -S "$out/res" -A "$out/assets" -I "$android_jar" -0 payload -0 zip -F "$out/unsigned.apk"
 python3 - "$out" <<'PY'
 import sys, zipfile

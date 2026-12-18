@@ -250,10 +250,10 @@ to time, and port what helps: bug fixes, performance work, game compatibility fi
 
 | Project | What we take from it | Last reviewed |
 |---|---|---|
-| [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) by ducvd89 ([releases](https://github.com/ducvd89/Bloodborne-Android/releases)) | The whole port: runtime, renderer, app, drivers, Bloodframe | Android 2.3.0 (`1600cc0`), the fork point |
+| [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) by ducvd89 ([releases](https://github.com/ducvd89/Bloodborne-Android/releases)) | The whole port: runtime, renderer, app, drivers, Bloodframe | Android 2.4.2 (`d975090`, 2026-12-16 merge; fork point 2.3.0 `1600cc0`) |
 | [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) by ducvd89 ([releases](https://github.com/ducvd89/Bloodborne-android-rebuild-tool/releases)) | The native-code compiler; our fork [Lanternborne-rebuild-tool](https://github.com/stedmana/Lanternborne-rebuild-tool) only adds catalog entries | 1.3.0 (`6ebb33b`) |
-| [Lantern Engine](https://github.com/Awakenchan/LanternEngine) by Awaken ([releases](https://github.com/Awakenchan/LanternEngine/releases)) | Renderer, shader, pacing, engine and online fixes (PC) | `5b00f48` (2026-11-17) |
-| [bloodborne_pc](https://github.com/deadinside28/bloodborne_pc) by deadinside28 ([releases](https://github.com/deadinside28/bloodborne_pc/releases)) | The PC port both Android and Lantern descend from | 0.7 (`0fc2921`, 2026-10-29) |
+| [Lantern Engine](https://github.com/Awakenchan/LanternEngine) by Awaken ([releases](https://github.com/Awakenchan/LanternEngine/releases)) | Renderer, shader, pacing, engine and online fixes (PC) | `a4b92fc` (0.9.44 beta 1, 2026-12-16; earlier `5b00f48`) |
+| [bloodborne_pc](https://github.com/deadinside28/bloodborne_pc) by deadinside28 ([releases](https://github.com/deadinside28/bloodborne_pc/releases)) | The PC port both Android and Lantern descend from | 0.8-pre1 (`ecc40e8`, 2026-12-16; earlier 0.7 `0fc2921`) |
 
 How to review a new release:
 
